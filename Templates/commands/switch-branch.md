@@ -1,5 +1,5 @@
 ---
-version: "v0.123.0"
+version: "v0.124.0"
 allowed-tools: Bash
 description: Switch the branch context, using the IDPF framework.
 argument-hint: "[branch-name] [--help]"

@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  * measure-report.js
  *
  * Report generation for `/idpf-measure` (#2794). `--stop` and `--report` both
@@ -37,6 +37,8 @@
  */
 
 'use strict';
+
+const { CREATED_EMPTY_LOG_HINT } = require('./measure-wiring.js');
 
 /**
  * Fallback per-call spawn cost in ms, used only when the caller supplies none.
@@ -355,17 +357,20 @@ function timelineLabel(tl) {
 }
 
 /** Render an analysis. Every absent figure says why rather than printing a zero. */
-function formatReport(a) {
+function formatReport(a, opts) {
   // A main thread with no calls is not an empty run when an agent's timeline
   // (or a pre-attribution group) recorded some — #3914 review finding.
   const recordedElsewhere = a ? (a.timelines || []).filter((x) => x.kind !== 'main').reduce((n, x) => n + x.calls, 0) : 0;
   if (!a || (a.calls === 0 && recordedElsewhere === 0)) {
-    return [
-      'idpf-measure report',
-      '',
-      'No events were collected. Either nothing ran between --start and now, or',
-      'the tap was never wired — check that --start reported success.',
-    ].join('\n');
+    // #4037: when --start created the settings file, that is the likely
+    // cause, and the generic hint pointed away from it.
+    const hint = opts && opts.settingsCreated === true
+      ? CREATED_EMPTY_LOG_HINT
+      : [
+        'No events were collected. Either nothing ran between --start and now, or',
+        'the tap was never wired — check that --start reported success.',
+      ];
+    return ['idpf-measure report', ''].concat(hint).join('\n');
   }
 
   const lines = [];

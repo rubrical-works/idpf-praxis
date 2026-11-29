@@ -30,7 +30,7 @@ Stories: 1.1, 1.2, 1.3
 
 | Epic | Diagram | Description |
 |------|---------|-------------|
-| Epic 1 | `Diagrams/Epic-1/use-case-desc.drawio.svg` | Actor interactions |
+| Epic 1 | `Diagrams/Epic-1/use-case-desc.md` | Actor interactions |
 
 > **Traceability:** Diagram elements cite source (story ID, AC number).
 

@@ -1,5 +1,5 @@
 ---
-version: "v0.123.0"
+version: "v0.124.0"
 description: Resolve an issue's review findings, using the IDPF framework.
 argument-hint: "#issue [--prior-art] [--accept] [--help]"
 copyright: "Rubrical Works (c) 2026"

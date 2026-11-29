@@ -1,5 +1,5 @@
 ---
-version: "v0.123.0"
+version: "v0.124.0"
 description: Instrument an IDPF command run and report where its time went.
 argument-hint: "--start | --stop | --report [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -33,7 +33,7 @@ node .claude/scripts/shared/idpf-measure.js --stop
 node .claude/scripts/shared/idpf-measure.js --report
 ```
 Parse the JSON envelope. `ok: false` → report `errors[0].message` and **STOP**. `ok: true` → print `report` when present, then relay every `warnings` entry verbatim — the only channel for a stale marker or an already-wired tap; never summarize them away.
-**Report the tracked-file caveat on `--start` in this repository:** `.claude/settings.local.json` is git-tracked here, so arming produces a tracked diff `--stop` reverts. In a deployed project the file is absent and `--start` creates it — nothing to warn about.
+**Report the tracked-file caveat on `--start` in this repository:** `.claude/settings.local.json` is git-tracked here, so arming produces a tracked diff `--stop` reverts. In a deployed project the file is usually absent and `--start` creates it, with its own warning (#4037): the file did not exist when `--start` ran, and if it was also absent at session start Claude Code may not load hooks from it, so collection may not begin until the session is restarted. Relay it, and suggest one tool call and a `--report` before the run to be measured.
 ## What the report separates, and why it can
 The tap records one event per tool call at `PostToolUse`, each carrying the harness's own `duration_ms`.
 | Figure | Derived from |
@@ -74,7 +74,7 @@ The report names each excluded session and its call count, so a filtered report 
 | A live marker from another session | Left in place, and said so. This session's `--stop` must not strand a concurrent one |
 | `--start` when already wired | Idempotent; reported, wiring unchanged. **Stores no restore baseline** — it did not add the tap and holds no pre-tap contents (#2807) |
 | `--stop` after such a `--start` | Removes the tap **surgically** and says so, never a clean verbatim restore. Storing the tapped file as baseline made the wired state a fixed point no arm/disarm cycle could clean. Co-tenant hooks survive; unrelated formatting may be normalized, and the warning states that |
-| Empty log | "No events were collected", with likely causes — never a report of zeros |
+| Empty log | "No events were collected", with likely causes — never a report of zeros. When the marker records that `--start` created the settings file, `--stop` and `--report` name that as the likely cause and point to a restart instead of the generic hint (#4037) |
 | A call with no `duration_ms` | Counted, excluded from the total, surfaced as making the figure partial. A missing duration is the harness declining to report, not a 0ms call |
 | Fewer than two events | Model generation **not measurable**, not zero |
 | No marker at report time | **Coverage** qualified: collection had already stopped, so figures cover only up to the last recorded call. The marker's absence suffices — no timestamp threshold, since any bare timeout would be invented (#2800) |

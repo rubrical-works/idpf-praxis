@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
- * @description Consolidate /paths command setup into a single JSON response. Parses flags (--quick, --dry-run, --categories, --from-code), validates category names, detects flag conflicts, fetches issue metadata, validates issue type (proposal/enhancement), detects partial analysis state, and returns structured JSON envelope.
+ * @framework-script 0.124.0
+ * @description Consolidate /paths command setup into a single JSON response. Parses flags (--quick, --dry-run, --auto, --categories, --from-code), validates category names, detects flag conflicts, fetches issue metadata, validates issue type (proposal/enhancement), detects partial analysis state, and returns structured JSON envelope.
  * @checksum sha256:placeholder
  *
  * This script is provided by the framework and may be updated.
@@ -16,6 +16,7 @@
 const { execTimedAsync } = require('./lib/exec.js');
 const fs = require('fs');
 const path = require('path');
+const { parsePathMarker } = require('./lib/paths-marker.js');
 
 const execAsync = execTimedAsync;
 const SCHEMA_VERSION = 1;
@@ -56,12 +57,13 @@ async function execJSON(cmd, errorCode, errorMsg) {
 
 function parseArgs(args) {
   if (args.length === 0) {
-    return { error: { code: 'MISSING_ARGUMENT', message: 'No arguments provided. Usage: node paths-preamble.js <issue-number> [--quick] [--dry-run] [--categories IDs] [--from-code path]' } };
+    return { error: { code: 'MISSING_ARGUMENT', message: 'No arguments provided. Usage: node paths-preamble.js <issue-number> [--quick] [--dry-run] [--auto] [--categories IDs] [--from-code path]' } };
   }
 
   let issue = null;
   let quick = false;
   let dryRun = false;
+  let auto = false;
   let categories = null;
   let fromCode = null;
 
@@ -73,6 +75,9 @@ function parseArgs(args) {
       i += 1;
     } else if (arg === '--dry-run') {
       dryRun = true;
+      i += 1;
+    } else if (arg === '--auto') {
+      auto = true;
       i += 1;
     } else if (arg === '--categories') {
       const val = args[i + 1];
@@ -109,6 +114,7 @@ function parseArgs(args) {
   const result = { issue };
   if (quick) result.quick = true;
   if (dryRun) result.dryRun = true;
+  if (auto) result.auto = true;
   if (categories) result.categories = categories;
   if (fromCode) result.fromCode = fromCode;
   return result;
@@ -159,6 +165,28 @@ function detectFlagConflicts(flags) {
   return null;
 }
 
+// ─── Context Flags ───
+
+/**
+ * The `context.flags` block /paths reads. `--auto` (#4001) composes with
+ * `--dry-run`, `--quick` and `--categories`: it changes how candidates are
+ * confirmed (one consolidated, scored review at Step 5), not which categories
+ * run, so it adds no conflict of its own. The existing `--quick` conflicts
+ * still apply beside it.
+ *
+ * @param {object} args - parseArgs result.
+ * @returns {{quick: boolean, dryRun: boolean, auto: boolean, categories: string[]|null, fromCode: string|null}}
+ */
+function buildFlags(args) {
+  return {
+    quick: args.quick || false,
+    dryRun: args.dryRun || false,
+    auto: args.auto || false,
+    categories: args.categories || null,
+    fromCode: args.fromCode || null
+  };
+}
+
 // ─── Partial Analysis Detection ───
 
 function parsePartialMarker(content) {
@@ -169,6 +197,34 @@ function parsePartialMarker(content) {
   const total = parseInt(match[2], 10);
   if (isNaN(completed) || isNaN(total) || completed < 0 || completed > total) return null;
   return { completed, total };
+}
+
+/**
+ * Resume state for /paths Step 3 (#4002).
+ *
+ * The `**Path Analysis:**` marker line /paths Step 6b writes on the issue is
+ * authoritative: read through `parsePathMarker`, beside the writer that owns
+ * its format, so detector and writer cannot drift apart again. Only a
+ * `partial` run resumes — a full or quick-pass marker is a finished run. The
+ * legacy `## Path Analysis (Partial — N/M categories)` heading is read only
+ * when no marker line is present: the implemented /paths UX proposal documents
+ * that form, so an older body may still carry it.
+ *
+ * @param {string} body - Issue body.
+ * @returns {{partial: {completed: number, total: number}|null, resumeFrom: number|null}}
+ */
+function detectPartialState(body) {
+  const marker = parsePathMarker(body);
+  let partial = null;
+  if (marker) {
+    const { kind, categoriesDone, categoriesTotal } = marker;
+    if (kind === 'partial' && categoriesDone >= 0 && categoriesDone <= categoriesTotal) {
+      partial = { completed: categoriesDone, total: categoriesTotal };
+    }
+  } else {
+    partial = parsePartialMarker(body || '');
+  }
+  return { partial, resumeFrom: partial ? partial.completed + 1 : null };
 }
 
 // ─── Envelope Builders ───
@@ -289,7 +345,7 @@ async function main() {
   }
 
   // Detect partial analysis
-  const partial = parsePartialMarker(issue.body || '');
+  const { partial, resumeFrom } = detectPartialState(issue.body || '');
 
   // Determine active categories
   let activeCategories = config.categories;
@@ -307,15 +363,10 @@ async function main() {
       allCategories: config.categories,
       fromCodeHint: config.fromCodeHint
     },
-    flags: {
-      quick: args.quick || false,
-      dryRun: args.dryRun || false,
-      categories: args.categories || null,
-      fromCode: args.fromCode || null
-    },
+    flags: buildFlags(args),
     proposalFile,
     partial,
-    resumeFrom: partial ? partial.completed + 1 : null
+    resumeFrom
   };
 
   const warnings = [];
@@ -346,7 +397,9 @@ module.exports = {
   loadConfig,
   validateCategories,
   detectFlagConflicts,
+  buildFlags,
   parsePartialMarker,
+  detectPartialState,
   buildSuccessEnvelope,
   buildErrorEnvelope
 };

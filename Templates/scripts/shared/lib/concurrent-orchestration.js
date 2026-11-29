@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  * concurrent-orchestration.js — The parent's step sequence for
  * `/work --concurrent` (#3129, PRD Concurrent-Work Story 1.12)
  *
@@ -76,6 +76,10 @@ const SUITE_REUSE_FLAGS = ' --member-tier1-sha <N>=<its tier1 --out sha256> per 
 /** How a post-merge step reports the suite reuse (#3774). */
 const SUITE_REUSE_NOTE = 'Report outcome.suiteReuse when present: the suites Tier 1 ran were reused, not re-run, over the tree it names; a conflict, a regenerated path or a different tree re-runs them (tier1.suiteReuse.reason), and deferred suites always run.';
 const ORCH_CLI = 'node .claude/scripts/shared/lib/concurrent-orchestration.js';
+/** The nonstop summary's fix list (#4035): printed even when empty. */
+const FIX_LIST = 'Print the summary of `announce-ledger.js fix-attempt --root <root> --list` verbatim.';
+/** A plan with no recorded maxAgents: concurrency-plan.js's default --agents, never a copy. */
+const { DEFAULT_MAX_AGENTS: DEFAULT_FIX_SLOTS } = require('./concurrency-plan.js');
 
 /**
  * merge-back's reclaim (#3799): after a clean merge it tears each merged
@@ -105,6 +109,50 @@ const STEP_INSTRUCTION_EXEMPT = Object.freeze({
   stop: 'Rule 08 Step 6 defines the STOP sequence: prune, report, event 2, STOP.',
   summary: 'Rule 08 Steps 6 and 6a define the run summary — the nonstop summary, or under the groups schedule the run report in `text` (#3846); `repeats` names what it repeats.',
 });
+
+/**
+ * What `/work --nonstop` does with each failure (#4035): FIX it (bounded by
+ * `nonstopFixes.attempts`, counted by announce-ledger.js `fix-attempt`),
+ * RETRY it ONCE, or HALT. Default mode is unchanged: a human steps in at every
+ * STOP. The conditional spec's § Step 6 table is this list in prose, and a
+ * contract test keeps the two in step.
+ */
+const NONSTOP_FAILURE_CLASSES = Object.freeze({
+  fix: Object.freeze([
+    Object.freeze({ id: 'red-phase-test', description: 'A test failing inside an AC\'s TDD cycle where RED expects it: expected, not a failure — the cycle continues to GREEN, exactly as in default mode.' }),
+    Object.freeze({ id: 'scoped-test-after-green', description: 'A scoped test failing after GREEN: TDD failure recovery, then a fix commit under the issue\'s Refs #N — bounded by nonstopFixes.attempts, each attempt recorded with announce-ledger.js fix-attempt.' }),
+    Object.freeze({ id: 'end-of-run-sweep', description: 'A failing end-of-run Step 4f sweep: each failing test attributed to its owning member (attribute-sweep), fixed under Refs #<owner>, Step 4c for that owner, the sweep re-run — bounded by nonstopFixes.attempts.' }),
+  ]),
+  retryOnce: Object.freeze([
+    Object.freeze({ id: 'gh-pmu', description: 'A failed gh pmu call: retried once, unchanged; a second failure halts (gh-pmu-retry-failed).' }),
+  ]),
+  halt: Object.freeze([
+    Object.freeze({ id: 'second-review-gate-fail', description: 'A second Step 4g or Merge-Back Review Gate fail, a failed post-review-fix re-review among them: the one fix cycle is spent.' }),
+    Object.freeze({ id: 'findings-pending', description: 'A Review-State Gate findings-pending verdict: unresolved review findings need /resolve-review, a human decision.' }),
+    Object.freeze({ id: 'residual-merge-conflict', description: 'A merge conflict left after the json-merge driver and reconciliation: every worktree is kept for inspection.' }),
+    Object.freeze({ id: 'worktree-creation-failed', description: 'A member worktree that could not be created: the run cannot place the member anywhere safe.' }),
+    Object.freeze({ id: 'unattributable-sweep-failure', description: 'An end-of-run sweep failure no single member owns: a fix the run cannot assign to a Refs #N is never committed.' }),
+    Object.freeze({ id: 'fix-attempts-exhausted', description: 'A failure still failing after nonstopFixes.attempts fixes: the halt report lists every attempt made.' }),
+    Object.freeze({ id: 'gh-pmu-retry-failed', description: 'A gh pmu call that failed again on its one retry.' }),
+    // Unchanged from before #4035, which reclassified only test and gh pmu failures.
+    Object.freeze({ id: 'ac-unverified', description: 'An unchecked AC carrying no gate marker at Step 4b: unfinished work, never forced past.' }),
+    Object.freeze({ id: 'qa-filing-failed', description: 'A QA sub-issue Step 4a could not file: the gate it would hold is missing.' }),
+  ]),
+});
+
+/**
+ * The run-level Step 4f's onFailure under --nonstop (#4035): the bounded fix
+ * loop in place of the halt. `slots` (a concurrent run's --agents) is set when
+ * a fix may be handed to an agent; a sequential run fixes inline.
+ */
+function sweepFixOnFailure({ slots = null } = {}) {
+  const where = slots ? ` On the tracker after merge-back; a fix agent takes an --agents slot (at most ${slots}).` : '';
+  // Commands by script name: the conditional file § Step 4f carries the rest.
+  return 'FIX, not halt: `concurrent-orchestration.js attribute-sweep --input <root .tmp- file>` (halt verdict halts); per owner '
+    + '`announce-ledger.js fix-attempt --issue <owner> --root <root> --failure sweep:<test>` (halt halts), the same with `--begin`, a `Refs #<owner>` fix, `--attach <id> --commit <sha>`, Step 4c, '
+    + '`merge-back-gate.js record-post-review-fix`, a post-review fix Step 4g if workReview applies (a fail halts), re-run the sweep.'
+    + where;
+}
 
 /**
  * The per-member gate instructions, emitted once per run (#3280). A step
@@ -178,6 +226,137 @@ function normalizeRoot(root) {
 }
 
 /**
+ * The `CommandsSrc/` sources the given members touched or declared (#3998),
+ * de-duplicated in member order: first each member's touched paths — the
+ * `touched` map the parent records with `next-steps --touched N=<path>` from
+ * the member's Tier 1 `scope.touched`, or `members[N].touched` — then its
+ * declared scope. Before merge-back only the declaration is known; the
+ * minimize-source step prose covers a source neither names.
+ */
+function commandSourcesOf(members = {}, issues = [], touched = {}) {
+  const out = [];
+  const isSource = (p) => typeof p === 'string' && /^CommandsSrc\/.+\.md$/.test(p);
+  for (const n of issues) {
+    const m = members[n] || {};
+    const seen = [
+      ...(Array.isArray(touched[n]) ? touched[n] : []),
+      ...(Array.isArray(m.touched) ? m.touched : []),
+      ...briefDataOf(members, n).declaredScope,
+    ];
+    for (const p of seen) if (isSource(p) && !out.includes(p)) out.push(p);
+  }
+  return out;
+}
+
+/**
+ * Why a no-argument /fw-minimize-files is not enough (#3998) — said only when
+ * per-source steps follow, so a run touching no command source pays nothing.
+ */
+const minimizeNote = (sources) => (sources.length === 0 ? '' : ' A no-argument /fw-minimize-files entry never stands in for the per-source minimize-source steps that follow: it trusts the minimize record, which a hand edit stamped with `minimize-helper.js record` makes read as fresh.');
+
+/**
+ * One explicit `/fw-minimize-files CommandsSrc/<file>` step per touched
+ * command source (#3998), run in the parent after the deferred skills.
+ */
+function minimizeSourceSteps(sources, where) {
+  return sources.map((source) => ({
+    kind: 'minimize-source', step: 'deferred-skills', owner: 'parent', ...where,
+    skill: 'fw-minimize-files', args: source,
+    invoke: `Skill(${JSON.stringify('fw-minimize-files')}, ${JSON.stringify(source)})`,
+    instruction: `Run /fw-minimize-files ${source} through the Skill tool in the parent — a generative regeneration of its Stage 1 and Stage 2 outputs, never a script, a hand edit or a \`record\` stamp. Carry the paths it rewrote into regenerateAfterSkills and the regenerated-commit step. Do the same for any other CommandsSrc/ source a member's diff touched that no member declared.`,
+  }));
+}
+
+/**
+ * A declared scope split into the paths a member edits and the minimize
+ * byproducts only the parent regenerates (#3998): the derived command outputs
+ * Tier 1 fails on, plus whatever minimize-byproducts.js `resolveByproducts`
+ * names for the declared `CommandsSrc/` sources (the extension registry, and
+ * the targets file for an untracked source) — that helper is the one owner of
+ * the byproduct mapping, so no sidecar path is restated here. It reads the
+ * minimize sidecars under `root`; a project without the minimize chain (a
+ * user project, whose .claude/commands are hand-written) has no byproducts. Declaration order is kept in each list.
+ *
+ * @param {string[]} declaredScope
+ * @param {{root?: string|null}} [opts] - The project root; default the cwd.
+ * @returns {{edit: string[], byproducts: string[]}}
+ */
+function splitDeclaredScope(declaredScope = [], { root = null } = {}) {
+  const { derivedOutputPaths, hasMinimizeChain } = require('../scope-drift-check.js');
+  if (!hasMinimizeChain(root || process.cwd())) return { edit: [...declaredScope], byproducts: [] };
+  const { resolveByproducts } = require('./minimize-byproducts.js');
+  const sources = declaredScope.filter((p) => /^CommandsSrc\/.+\.md$/.test(p));
+  const byproductSet = new Set([
+    ...derivedOutputPaths(declaredScope),
+    ...(sources.length ? resolveByproducts(sources, root ? { root } : {}) : []),
+  ]);
+  const isByproduct = (p) => byproductSet.has(p);
+  return { edit: declaredScope.filter((p) => !isByproduct(p)), byproducts: declaredScope.filter(isByproduct) };
+}
+
+/**
+ * A re-spawn brief's Resume section (#3882): the ACs `Refs #N` commits on the
+ * branch already cover, those commits, and the AC to start at. Empty for a
+ * first spawn (no `resume`, or nothing covered).
+ *
+ * @param {number} issue
+ * @param {{coveredAcs?: string[], commits?: Array<{sha: string, subject: string}>}|null} resume
+ * @param {string[]} acceptanceCriteria
+ * @returns {string[]}
+ */
+function resumeLines(issue, resume, acceptanceCriteria = []) {
+  const covered = resume && Array.isArray(resume.coveredAcs) ? resume.coveredAcs : [];
+  if (covered.length === 0) return [];
+  const commits = Array.isArray(resume.commits) ? resume.commits : [];
+  const next = acceptanceCriteria.find((ac) => !covered.includes(ac));
+  const lines = ['### Resume', `This is a re-spawn. These acceptance criteria are already covered by \`Refs #${issue}\` commits on the branch — do not redo them:`];
+  lines.push(...covered.map((ac) => `- [x] ${ac}`));
+  if (commits.length > 0) {
+    lines.push('Commits already on the branch:');
+    lines.push(...commits.map((c) => `- ${c.sha} ${c.subject}`));
+  }
+  lines.push(next
+    ? `Start at the first uncovered acceptance criterion: ${next}. List the covered ones in \`acVerification\` with these commits as evidence, and their commits first in \`commits\`.`
+    : 'Every acceptance criterion is covered: verify each against the branch, and name anything still missing in `unfinished`.');
+  lines.push('');
+  return lines;
+}
+
+/**
+ * The verification mode the parent resolved (#3882), so the member applies
+ * the same RED/GREEN evidence rule. Empty when the caller passed none.
+ */
+function verificationModeLines(verificationMode, rootPath = null) {
+  if (!verificationMode) return [];
+  const conditional = `${rootPath !== null ? `${rootPath}/` : ''}Reference/work-execution-conditional.md`;
+  const rule = verificationMode === 'host-process'
+    ? `RED and GREEN evidence come from the host process, not from an automated test run: read \`${conditional}\` § Step 3-host and apply it in place of the RED and GREEN evidence below.`
+    : 'The strict gate: RED is a test run seen to fail, GREEN the same run passing.';
+  return ['### Verification mode', `\`${verificationMode}\` (resolved by the parent for this run). ${rule}`, ''];
+}
+
+/**
+ * An existing brief with its Resume section added, or an earlier one replaced
+ * (#3882) — for a re-spawn whose brief file already exists. The issue number
+ * is read from the brief's `## Work #N` heading.
+ *
+ * @param {string} text - the brief
+ * @param {{coveredAcs?: string[], commits?: object[]}} resume
+ * @param {string[]} acceptanceCriteria - the issue's ACs, in body order
+ * @returns {string}
+ */
+function withResume(text, resume, acceptanceCriteria = []) {
+  const m = String(text).match(/^## Work #(\d+)/m);
+  const issue = m ? Number(m[1]) : null;
+  const stripped = String(text).replace(/### Resume\n[\s\S]*?\n\n(?=### )/, '');
+  const section = resumeLines(issue, resume, acceptanceCriteria).join('\n');
+  if (!section) return stripped;
+  const anchor = stripped.search(/^### (?:Verification mode|TDD cycle)/m);
+  if (anchor === -1) return `${stripped}\n\n${section}`;
+  return `${stripped.slice(0, anchor)}${section}\n${stripped.slice(anchor)}`;
+}
+
+/**
  * The inline brief a member agent receives. It carries everything the member
  * needs and names what it must not do, because the parent owns those steps
  * and a member doing them would double a gate or an announcement.
@@ -200,7 +379,7 @@ function normalizeRoot(root) {
  *   lines (specialist, domains, frameworkPath) the caller resolved once per run (#3561).
  * @returns {string}
  */
-function buildMemberBrief({ issue, title, acceptanceCriteria = [], tddChecklist, root, description = '', proposedSolution = '', declaredScope = [], briefContext = null } = {}) {
+function buildMemberBrief({ issue, title, acceptanceCriteria = [], tddChecklist, root, description = '', proposedSolution = '', declaredScope = [], briefContext = null, verificationMode = null, resume = null } = {}) {
   const rootPath = normalizeRoot(root);
   const skillsRoot = rootPath !== null ? `${rootPath}/.claude/skills/` : null;
   const resolveSkills = (line) => (skillsRoot ? line.replace(/(^|[\s`'"(])\.claude\/skills\//g, `$1${skillsRoot}`) : line);
@@ -217,8 +396,36 @@ function buildMemberBrief({ issue, title, acceptanceCriteria = [], tddChecklist,
   if (description) lines.push('### Description', description, '');
   lines.push('### Proposed solution', proposedSolution || 'No proposed solution was found in the issue body — derive the approach from the acceptance criteria and the code.', '');
   lines.push('### Declared scope');
-  if (declaredScope.length > 0) {
+  // #3998: the minimize byproducts stay in `Files to modify:` so the parent's
+  // Step 4d commit passes the scope check, but a member that saw them listed
+  // beside the source hand-edited them. They are named apart, as never-touch.
+  const { edit, byproducts } = splitDeclaredScope(declaredScope, { root: rootPath });
+  if (byproducts.length > 0) {
+    lines.push('Files you edit:');
+    lines.push(...(edit.length > 0 ? edit.map((p) => `- \`${p}\``) : ['- (none besides the byproducts below)']));
+    lines.push('Byproducts the parent regenerates — never touch:');
+    lines.push(...byproducts.map((p) => `- \`${p}\``));
+    lines.push('These are written only by rule 08 Step 4d in the parent (`/fw-minimize-files CommandsSrc/<file>.md` or `carry-frontmatter`), after merge-back. Never edit them, and never stamp them with `minimize-helper.js record`.');
+    // #4010, #4017: Tier 1 fails only the derived command outputs, judged
+    // commit by commit (merge-back-gate.js memberDerivedOutputs(git, range):
+    // the union of derivedOutputPaths(c.touched) over the member's commits).
+    // A path derived on its own fails unconditionally; one derived only beside
+    // a command-chain path (the minimize records file) fails only when the same
+    // commit touches such a path; a resolveByproducts sidecar is never failed.
+    // The brief's wording below ("the same commits") is no looser than that.
+    const { derivedOutputPaths } = require('../scope-drift-check.js');
+    const derived = new Set(derivedOutputPaths(declaredScope));
+    const tier1 = byproducts.filter((p) => derivedOutputPaths([p]).length > 0);
+    const conditional = byproducts.filter((p) => derived.has(p) && !tier1.includes(p));
+    const sidecars = byproducts.filter((p) => !derived.has(p));
+    const list = (ps) => ps.map((p) => `\`${p}\``).join(', ');
+    if (tier1.length > 0) lines.push(`Tier 1 fails a member whose commits touch a derived command output: ${list(tier1)}.`);
+    if (conditional.length > 0) lines.push(`Tier 1 fails a member whose commits touch ${list(conditional)} only when the same commits also touch a \`CommandsSrc/\`, \`.claude/commands/\` or \`.min-mirror/Templates/commands/\` path — leave it untouched either way: the parent's Step 4d regeneration writes it.`);
+    if (sidecars.length > 0) lines.push(`Tier 1 does not check ${list(sidecars)} — nothing at merge-back fails an edit to them, so leave them untouched yourself: the parent's Step 4d regeneration rewrites them.`);
+  } else if (declaredScope.length > 0) {
     lines.push(...declaredScope.map((p) => `- \`${p}\``));
+  }
+  if (declaredScope.length > 0) {
     // #3272: a path outside this list is reported, not refused — except one
     // another member of the group also changed, which halts its merge-back.
     lines.push('Change only these paths. A path outside them is reported in the merge comment; if another member of your group also changes it, the merge-back halts.');
@@ -234,6 +441,12 @@ function buildMemberBrief({ issue, title, acceptanceCriteria = [], tddChecklist,
     lines.push(...acceptanceCriteria.map((ac) => `- [ ] ${ac}`));
   }
   lines.push('');
+  // #3882: a re-spawn after a failed or interrupted implementer starts at the
+  // first AC no `Refs #N` commit covers; the parent resolved which those are.
+  lines.push(...resumeLines(issue, resume, acceptanceCriteria));
+  // #3882: the parent resolves the verification mode once per run
+  // (resolveVerificationModeDetail), so the member applies the same rule.
+  lines.push(...verificationModeLines(verificationMode, rootPath));
 
   lines.push('### TDD cycle (per AC)');
   if (tddChecklist && tddChecklist.red && tddChecklist.green && tddChecklist.refactor) {
@@ -310,7 +523,7 @@ function briefPathOf(root, issue) {
  *   briefPath?: string, onNotFound: string}} `onNotFound` is the parent's fallback step that
  *   subagent-fallback.js `withFallback` adds (#3500); buildRun strips it into a run template.
  */
-function buildSpawnRequest({ issue, title, acceptanceCriteria, tddChecklist, root, description, proposedSolution, declaredScope, briefPath, briefContext } = {}) {
+function buildSpawnRequest({ issue, title, acceptanceCriteria, tddChecklist, root, description, proposedSolution, declaredScope, briefPath, briefContext, verificationMode, resume } = {}) {
   const base = { description: `Work #${issue}: ${title || `#${issue}`}`, subagent_type: 'idpf-implementer', isolation: 'worktree' };
   // A typed request carries the parent's fallback step (#3500).
   const { withFallback } = require('./subagent-fallback.js');
@@ -322,7 +535,7 @@ function buildSpawnRequest({ issue, title, acceptanceCriteria, tddChecklist, roo
       briefPath,
     });
   }
-  return withFallback({ ...base, prompt: buildMemberBrief({ issue, title, acceptanceCriteria, tddChecklist, root, description, proposedSolution, declaredScope, briefContext }) });
+  return withFallback({ ...base, prompt: buildMemberBrief({ issue, title, acceptanceCriteria, tddChecklist, root, description, proposedSolution, declaredScope, briefContext, verificationMode, resume }) });
 }
 
 /**
@@ -332,14 +545,95 @@ function buildSpawnRequest({ issue, title, acceptanceCriteria, tddChecklist, roo
  *
  * @returns {Array<{issue: number, path: string, text: string}>}
  */
-function memberBriefs({ plan = {}, members = {}, tddChecklist = null, root, briefContext = null } = {}) {
+function memberBriefs({ plan = {}, members = {}, tddChecklist = null, root, briefContext = null, verificationMode = null } = {}) {
   if (normalizeRoot(root) === null) throw new Error('memberBriefs: a project root is required to place the brief files');
   const groups = Array.isArray(plan.groups) ? plan.groups : [];
   return groups.flat().map((n) => ({
     issue: n,
     path: briefPathOf(root, n),
-    text: buildMemberBrief({ issue: n, title: titleOf(members, n), acceptanceCriteria: acsOf(members, n), tddChecklist, root, ...briefDataOf(members, n), briefContext }),
+    // #3882: the parent-resolved verification mode, as on a non-concurrent run.
+    text: buildMemberBrief({ issue: n, title: titleOf(members, n), acceptanceCriteria: acsOf(members, n), tddChecklist, root, ...briefDataOf(members, n), briefContext, verificationMode }),
   }));
+}
+
+/**
+ * The notice a run gives once when the session has no Agent tool (#3882).
+ */
+const NO_AGENT_NOTICE = 'No Agent tool is available in this session, so /work implements in the main session for this run (inline path); '
+  + 'the mid-AC commit checkpoint applies, and with no agent output for the Sub-Agent Review Gate to read, Step 4\'s re-read of every changed file carries the verification.';
+
+/**
+ * Whether one /work issue is implemented by a spawned `idpf-implementer` or
+ * inline in the main session (#3882). Spawning is the default on every run —
+ * a single issue, and each sub-issue of an epic or branch tracker in default
+ * and `--nonstop` mode. `--inline` opts the run out; a session with no Agent
+ * tool is inline too and says so (`notice`). No config key decides it.
+ *
+ * @param {{inline?: boolean, agentAvailable?: boolean}} [input]
+ * @returns {{path: 'spawn'|'inline', reason: 'default'|'inline-flag'|'no-agent-tool', notice: string|null}}
+ */
+function decideImplementationPath({ inline = false, agentAvailable = true } = {}) {
+  if (inline) return { path: 'inline', reason: 'inline-flag', notice: null };
+  if (agentAvailable === false) return { path: 'inline', reason: 'no-agent-tool', notice: NO_AGENT_NOTICE };
+  return { path: 'spawn', reason: 'default', notice: null };
+}
+
+/**
+ * The issues a non-concurrent /work run hands to idpf-implementer (#3882): a
+ * standard issue is its own target; an epic or branch tracker works one
+ * sub-issue per invocation in default mode (the first in processing order)
+ * and every remaining one under `--nonstop`.
+ */
+function implementerTargets({ type = 'standard', issue, order = [], nonstop = false } = {}) {
+  if (type === 'epic' || type === 'branch') {
+    const remaining = Array.isArray(order) ? order : [];
+    return nonstop ? [...remaining] : remaining.slice(0, 1);
+  }
+  return [issue];
+}
+
+/**
+ * What the parent does when a non-concurrent implementer returns (#3882). With
+ * no sibling members, merge-back is a fast-forward of the worktree branch and
+ * Tiers 1 and 3 of the Merge-Back Review Gate do not run: Step 4f and Step 4g
+ * already cover the issue. The result is copied and validated as a
+ * `--concurrent` member's is (`member-result`).
+ */
+function implementerOnReturn(n) {
+  return `On #${n}'s return: rm -f .tmp-gate-${n}-member.json, then cp "<#${n}'s worktree path>/.tmp-gate-${n}-member.json" .tmp-gate-${n}-member.json and run node .claude/scripts/shared/lib/subagent-result.js validate --role idpf-implementer --file .tmp-gate-${n}-member.json `
+    + `— a failed copy or ok: false is #${n}'s error: no merge-back, the worktree and brief kept for a re-spawn. `
+    + `Run the Sub-Agent Review Gate: read every file git show --name-only names for each commit in the result, against #${n}'s acceptance criteria. `
+    + 'A non-empty unfinished is acted on before merge-back (a scope concern: STOP → REPORT → ASK). '
+    + `Merge back with git merge --ff-only <#${n}'s wt/* branch> on the current branch — no siblings, so Tiers 1 and 3 of the Merge-Back Review Gate do not run; Steps 4f and 4g cover the issue. `
+    + `A fast-forward fails → halt with the worktree kept and git's error reported, never a merge commit or a rebase. `
+    + `Otherwise tear it down with \`${TEARDOWN_CLI} --root <project-root> --worktree <#${n}'s worktree path>\` (never git worktree remove), then rm -f .tmp-gate-${n}-member.json and the brief.`;
+}
+
+/**
+ * One `idpf-implementer` spawn per worked issue for a non-concurrent /work
+ * run (#3882), reusing the `--concurrent` brief and request builders. The
+ * request carries no `model`: the agent definition's `model:` frontmatter
+ * decides it. Each entry is `{ issue, request, brief, onReturn }`; `brief` is
+ * the `{ path, text }` the caller writes (null without a root — the brief is
+ * then inline in the prompt). Pure: the caller owns the disk.
+ *
+ * @param {object} input
+ * @param {'standard'|'epic'|'branch'} [input.type]
+ * @param {number} [input.issue] - The issue /work was given.
+ * @param {number[]} [input.order] - The remaining sub-issues, in processing order (epic/branch).
+ * @param {boolean} [input.nonstop]
+ * @param {object} [input.members] - Per-issue brief data, keyed by number (title, acceptanceCriteria, description, proposedSolution, declaredScope, and on a re-spawn resume { coveredAcs, commits }).
+ * @param {string|null} [input.verificationMode] - resolveVerificationModeDetail().mode, resolved once by the parent.
+ * @returns {Array<{issue: number, request: object, brief: {path: string, text: string}|null, onReturn: string}>}
+ */
+function buildImplementerRequests({ type = 'standard', issue, order = [], nonstop = false, members = {}, tddChecklist = null, root = null, briefContext = null, verificationMode = null } = {}) {
+  const rootPath = normalizeRoot(root);
+  return implementerTargets({ type, issue, order, nonstop }).map((n) => {
+    const resume = (members[n] && members[n].resume) || null;
+    const input = { issue: n, title: titleOf(members, n), acceptanceCriteria: acsOf(members, n), tddChecklist, root, ...briefDataOf(members, n), briefContext, verificationMode, resume };
+    const brief = rootPath !== null ? { path: briefPathOf(root, n), text: buildMemberBrief(input) } : null;
+    return { issue: n, request: buildSpawnRequest({ ...input, ...(brief ? { briefPath: brief.path } : {}) }), brief, onReturn: implementerOnReturn(n) };
+  });
 }
 
 /**
@@ -469,7 +763,7 @@ function extractBriefSections(body) {
  *   inside a group, `group` (1-based). Implementer and reviewer spawns carry
  *   the member's `slot` (1-based within its group).
  */
-function buildRun({ plan = {}, members = {}, nonstop = false, tddChecklist = null, noReview = false, reviewStopped = [], notStarted = [], excluded = [], root = null, inlineBriefs = false, stateFile = null, ledgerFile = null, briefContext = null } = {}) {
+function buildRun({ plan = {}, members = {}, nonstop = false, tddChecklist = null, noReview = false, reviewStopped = [], notStarted = [], excluded = [], root = null, inlineBriefs = false, stateFile = null, ledgerFile = null, briefContext = null, verificationMode = null } = {}) {
   const groups = Array.isArray(plan.groups) ? plan.groups : [];
   const tail = (Array.isArray(plan.tail) ? plan.tail : []).map((t) => t.number);
   // #3264: members a resumed run found already merged on the tracker.
@@ -499,7 +793,7 @@ function buildRun({ plan = {}, members = {}, nonstop = false, tddChecklist = nul
   const haltResume = nonstop ? {} : { epic: '<root>', resumeFlags: '--concurrent' };
   const halt = (fields, reportArgs) => {
     steps.push({
-      kind: 'halt', step: 'halt', owner: 'parent', ...fields, unswept: haltUnswept(),
+      kind: 'halt', step: 'halt', owner: 'parent', failureClass: 'halt', ...fields, unswept: haltUnswept(),
       report: haltReport({ ...reportArgs, ...haltResume, processed: swept.length, total, unswept: haltUnswept() }),
     });
     return { steps, total, templates: runTemplates(), specialistNotice };
@@ -638,7 +932,7 @@ function buildRun({ plan = {}, members = {}, nonstop = false, tddChecklist = nul
     groupMembers.forEach((n, j) => {
       steps.push({
         kind: 'spawn', step: 'spawn', owner: 'parent', issue: n, group, slot: j + 1,
-        request: stripFallback(buildSpawnRequest({ issue: n, title: titleOf(members, n), acceptanceCriteria: acsOf(members, n), tddChecklist, root, briefContext, ...briefDataOf(members, n), ...(root && !inlineBriefs ? { briefPath: briefPathOf(root, n) } : {}) })),
+        request: stripFallback(buildSpawnRequest({ issue: n, title: titleOf(members, n), acceptanceCriteria: acsOf(members, n), tddChecklist, root, briefContext, verificationMode, ...briefDataOf(members, n), ...(root && !inlineBriefs ? { briefPath: briefPathOf(root, n) } : {}) })),
         ...(stateFile ? { onFailure: `If #${n}'s worktree cannot be created, run ${replan(`--not-started ${n}[=<half-made worktree path>]`)} and continue from #${n}'s not-started step in the steps it prints.` } : {}),
         ...(ledgerFile ? { onSpawned: spawnRecord(ledgerFile, n) } : {}),
         onReturn: 'member-result',
@@ -700,8 +994,9 @@ function buildRun({ plan = {}, members = {}, nonstop = false, tddChecklist = nul
     });
     steps.push({
       kind: 'deferred-skills', step: 'deferred-skills', owner: 'parent', group,
-      instruction: 'For every deferred-to-session entry the runner returned (deferredSkillInvocations in regeneration-runner.js), invoke that generator through the Skill tool in the parent before the group continues — a script cannot run a Skill-invoked generator. Then run regenerateAfterSkills({cwd, changedPaths}) over the paths they rewrote (#3272): it rebuilds what reads them, e.g. the extension registry, without deferring the skill again. Carry both sets of paths forward.',
+      instruction: `For every deferred-to-session entry the runner returned (deferredSkillInvocations in regeneration-runner.js), invoke that generator through the Skill tool in the parent before the group continues — a script cannot run a Skill-invoked generator.${minimizeNote(commandSourcesOf(members, groupMembers))} Then run regenerateAfterSkills({cwd, changedPaths}) over the paths they rewrote (#3272): it rebuilds what reads them, e.g. the extension registry, without deferring the skill again. Carry both sets of paths forward.`,
     });
+    steps.push(...minimizeSourceSteps(commandSourcesOf(members, groupMembers), { group }));
     steps.push(regeneratedCommit({ group }, stateFile));
     // After reconciliation (#3272): the exclusive suites test the reconciled
     // tree, not one side's copy of a derived artifact.
@@ -781,11 +1076,16 @@ function buildRun({ plan = {}, members = {}, nonstop = false, tddChecklist = nul
   // --nonstop: the run's only full sweep, over every processed member's
   // changed files, after the last member and before the summary (#3202). A
   // failure halts the run with every processed member left in_review.
+  // #4035: a failure there is fixed, bounded, before anything halts.
   if (nonstop && swept.length > 0) {
-    steps.push({ kind: 'step', step: '4f', owner: 'parent', scope: 'run', cwd: 'tracker', members: [...swept] });
+    const slots = groups.length > 0 ? (plan.maxAgents || DEFAULT_FIX_SLOTS) : null;
+    steps.push({
+      kind: 'step', step: '4f', owner: 'parent', scope: 'run', cwd: 'tracker', members: [...swept],
+      failureClass: 'fix', ...(slots ? { fixSlots: slots } : {}), onFailure: sweepFixOnFailure({ slots }),
+    });
   }
   if (nonstop && total > 0) {
-    steps.push({ kind: 'summary', step: '6', owner: 'parent', processed: swept.length, repeats: groups.length > 0 ? ['leftover-worktrees'] : [] });
+    steps.push({ kind: 'summary', step: '6', owner: 'parent', processed: swept.length, repeats: groups.length > 0 ? ['leftover-worktrees'] : [], fixes: FIX_LIST });
   }
   return { steps, total, templates: runTemplates(), specialistNotice };
 }
@@ -811,7 +1111,10 @@ function buildRun({ plan = {}, members = {}, nonstop = false, tddChecklist = nul
  *                        error}); either halts the run (#3269);
  *   stateFile          — where the CLI keeps this state; named in the stop
  *                        and failed-creation instructions;
- *   ended              — the end-of-run steps (or a halt) were emitted.
+ *   ended              — the end-of-run steps (or a halt) were emitted;
+ *   owedTier1          — an earlier run's tier1 cleanup the preamble issued
+ *                        as this run's first steps (#4076); dropped here, as
+ *                        the parent's next call comes after those steps ran.
  * A batch is every merged member not yet batched: teardown, reconcile and
  * the post-merge pass over that batch's own range, then each member's Steps
  * 4–5. The exclusive and cannot-narrow suites wait for the run's end, after
@@ -821,9 +1124,11 @@ function buildRun({ plan = {}, members = {}, nonstop = false, tddChecklist = nul
  * @returns {{start: number[], batch: {id: number, members: number[]}|null,
  *   steps: object[], done: boolean, state: object}}
  */
-function nextSteps(runState = {}) {
+function nextSteps(input = {}) {
+  // eslint-disable-next-line no-unused-vars
+  const { owedTier1: _cleared, ...runState } = input;
   const {
-    layers = [], dependsOn = {}, maxAgents = 3, members = {}, tddChecklist = null, root = null, noReview = false,
+    layers = [], dependsOn = {}, maxAgents = DEFAULT_FIX_SLOTS, members = {}, tddChecklist = null, root = null, noReview = false,
     merged = [], passed: recordedPassed = [],
   } = runState;
   let passed = recordedPassed;
@@ -878,7 +1183,7 @@ function nextSteps(runState = {}) {
     // and is never reported as not started — as at the run's end.
     const tailNotStarted = tail;
     steps.push({
-      kind: 'halt', step: 'halt', owner: 'parent', issue: halting, reason: failed ? 'worktree-creation-failed' : 'review-state-gate',
+      kind: 'halt', step: 'halt', owner: 'parent', failureClass: 'halt', issue: halting, reason: failed ? 'worktree-creation-failed' : 'review-state-gate',
       neverStarted, tailNotStarted: [...tailNotStarted], unswept: [...passed],
       report: haltReport({
         reason: `${cause}; never started: ${list(neverStarted)}`, processed: passed.length, total, unswept: passed,
@@ -907,7 +1212,9 @@ function nextSteps(runState = {}) {
   const ledgerFile = runState.ledgerFile || null;
   const pendingTier1 = { ...(runState.pendingTier1 || {}) };
   for (const [k, holders] of Object.entries(pendingTier1)) {
-    if (!holders.every((m) => mergedSet.has(m) || passed.includes(m))) continue;
+    // #4068: a holder the selection review gate excluded never runs its
+    // outcome in this run, so it no longer holds the file.
+    if (!holders.every((m) => mergedSet.has(m) || passed.includes(m) || excludedSet.has(m))) continue;
     steps.push(memberClear(Number(k), { mode: 'tier1-only', ledgerFile }));
     delete pendingTier1[k];
   }
@@ -937,8 +1244,9 @@ function nextSteps(runState = {}) {
     });
     steps.push({
       kind: 'deferred-skills', step: 'deferred-skills', owner: 'parent', batch: id,
-      instruction: 'For every deferred-to-session entry the runner returned (deferredSkillInvocations in regeneration-runner.js), invoke that generator through the Skill tool in the parent before the batch continues — a script cannot run a Skill-invoked generator. Then run regenerateAfterSkills({cwd, changedPaths}) over the paths they rewrote (#3272): it rebuilds what reads them, e.g. the extension registry, without deferring the skill again. Carry both sets of paths forward.',
+      instruction: `For every deferred-to-session entry the runner returned (deferredSkillInvocations in regeneration-runner.js), invoke that generator through the Skill tool in the parent before the batch continues — a script cannot run a Skill-invoked generator.${minimizeNote(commandSourcesOf(members, fresh, runState.touched || {}))} Then run regenerateAfterSkills({cwd, changedPaths}) over the paths they rewrote (#3272): it rebuilds what reads them, e.g. the extension registry, without deferring the skill again. Carry both sets of paths forward.`,
     });
+    steps.push(...minimizeSourceSteps(commandSourcesOf(members, fresh, runState.touched || {}), { batch: id }));
     steps.push(regeneratedCommit({ batch: id }, runState.stateFile || null));
     // #3284: each member's 4–4c before the pass, so its 4d/4e commits are in
     // the range the pass reviews; Step 5 onward and the report follow it.
@@ -1020,7 +1328,7 @@ function nextSteps(runState = {}) {
     }
     steps.push({
       kind: 'spawn', step: 'spawn', owner: 'parent', issue: n, slot,
-      request: stripFallback(buildSpawnRequest({ issue: n, title: titleOf(members, n), acceptanceCriteria: acsOf(members, n), tddChecklist, root, briefContext: runState.briefContext || null, ...briefDataOf(members, n), ...(root && !runState.inlineBriefs ? { briefPath: briefPathOf(root, n) } : {}) })),
+      request: stripFallback(buildSpawnRequest({ issue: n, title: titleOf(members, n), acceptanceCriteria: acsOf(members, n), tddChecklist, root, briefContext: runState.briefContext || null, verificationMode: runState.verificationMode || null, ...briefDataOf(members, n), ...(root && !runState.inlineBriefs ? { briefPath: briefPathOf(root, n) } : {}) })),
       ...(runState.ledgerFile ? { onSpawned: spawnRecord(runState.ledgerFile, n) } : {}),
       onReturn: 'member-result',
       ...(runState.stateFile ? { onFailure: `If #${n}'s worktree cannot be created, run ${report(`--not-started ${n}[=<half-made worktree path>]`)} — it halts the run — and execute the steps it prints.` } : {}),
@@ -1037,7 +1345,7 @@ function nextSteps(runState = {}) {
     });
     steps.push({
       kind: 'merge-back', step: 'merge-back', owner: 'parent', issue: n, order: [n],
-      instruction: `When #${n}'s outcome is merge: on the tracker branch, run \`${GATE_CLI} merge-back --tracker <tracker branch> --member ${n}:<#${n}'s wt/* branch>:<#${n}'s worktree path>${holdTier1([n])}${unswept}\` onto the current tip. ${RECLAIM_NOTE} Exit 1 → print report: a residual conflict halts the run, nothing later merges, every worktree is kept. Otherwise record #${n} as merged and call nextSteps again — its slot is free.`,
+      instruction: `When #${n}'s outcome is merge: on the tracker branch, run \`${GATE_CLI} merge-back --tracker <tracker branch> --member ${n}:<#${n}'s wt/* branch>:<#${n}'s worktree path>${holdTier1([n])}${unswept}\` onto the current tip. ${RECLAIM_NOTE} Exit 1 → print report: a residual conflict halts the run, nothing later merges, every worktree is kept. Otherwise record #${n} as merged — with \`--touched ${n}=<path>\` for each CommandsSrc/ path in its Tier 1 scope.touched (#3998) — and call nextSteps again — its slot is free.`,
     });
   }
 
@@ -1067,9 +1375,13 @@ function nextSteps(runState = {}) {
         members: [...order], scope: 'run-union', deferredReasons: ['exclusive', 'cannot-narrow'],
         instruction: 'Now that no member worktree exists, run deferredInvocations({suites, changedFiles, cannotNarrow}) (test-runner.js) with changedFiles = the union of every member\'s changed files plus every reconcile step\'s regenerated paths, and cannotNarrow = every suiteId a member\'s Tier 1 deferredSuites lists with reason cannot-narrow (#3159). Run each returned run once, serially, on the tracker branch: the exclusive suites, then the cannot-narrow ones. Name manualOnly, invalid, unmatchedExclusive, unmatchedCannotNarrow and every warning.',
       });
-      steps.push({ kind: 'step', step: '4f', owner: 'parent', scope: 'run', cwd: 'tracker', members: [...passed, ...tail] });
+      const slots = maxAgents;
+      steps.push({
+        kind: 'step', step: '4f', owner: 'parent', scope: 'run', cwd: 'tracker', members: [...passed, ...tail],
+        failureClass: 'fix', fixSlots: slots, onFailure: sweepFixOnFailure({ slots }),
+      });
     }
-    steps.push({ kind: 'summary', step: '6', owner: 'parent', processed: passed.length + tail.length, repeats: ['leftover-worktrees'] });
+    steps.push({ kind: 'summary', step: '6', owner: 'parent', processed: passed.length + tail.length, repeats: ['leftover-worktrees'], fixes: FIX_LIST });
     const runFiles = [runState.stateFile, ledgerFile].filter(Boolean);
     if (runFiles.length) steps.push(runClear(runFiles));
   }
@@ -1110,18 +1422,56 @@ function teardownReport(label) {
  * scope; 'tier1-only' removes it once they have all merged. `--ledger` lets
  * clear-member keep all five when teardown kept the member's worktree.
  */
-function memberClear(n, { mode = 'all', ledgerFile = null, holders = [], where = {} } = {}) {
+function memberClear(n, { mode = 'all', ledgerFile = null, holders = [], where = {}, owed = false } = {}) {
   const args = ['clear-member', '--issue', String(n), ...(ledgerFile ? ['--ledger', ledgerFile] : []),
     ...(mode === 'keep-tier1' ? ['--keep-tier1'] : mode === 'tier1-only' ? ['--tier1-only'] : [])];
-  const why = mode === 'keep-tier1'
-    ? `it keeps .tmp-gate-${n}-tier1.json, since ${list(holders)} ran beside #${n} and an outcome naming it as --sibling reads that file; a later step removes it once they have merged`
-    : mode === 'tier1-only'
-      ? `every member that ran beside #${n} has merged, so no outcome reads its tier1 file any more`
-      : `#${n} is merged and In review, so its gate files and brief have no reader left`;
+  const why = owed
+    ? `an earlier run on this key halted before it cleared .tmp-gate-${n}-tier1.json, and ${holders.length ? `${list(holders)}, which it was held for, ${holders.length === 1 ? 'runs' : 'run'} no gate outcome in this run (absent, or worked in the sequential tail)` : 'it recorded no member it was held for'}, so no outcome here reads it (#4068)`
+    : mode === 'keep-tier1'
+      ? `it keeps .tmp-gate-${n}-tier1.json, since ${list(holders)} ran beside #${n} and an outcome naming it as --sibling reads that file; a later step removes it once they have merged`
+      : mode === 'tier1-only'
+        ? `every member that ran beside #${n} has merged, so no outcome reads its tier1 file any more`
+        : `#${n} is merged and In review, so its gate files and brief have no reader left`;
   return {
     kind: 'scratch-clear', step: 'scratch-clear', owner: 'parent', issue: n, ...where, args,
     instruction: `Run \`${GATE_CLI} ${args.join(' ')}\` — ${why}. It keeps every file while the ledger's worktree for #${n} still exists (teardown kept it), so a resumed run finds them. Never remove them by hand.`,
   };
+}
+
+/**
+ * The owed tier1 cleanup an earlier rolling run on the same key left in its
+ * state file (#4068). A re-run rewrites `.tmp-rolling-<key>.json`, so the
+ * preamble reconciles the earlier `pendingTier1` first rather than drop it:
+ * an entry whose holders are all members of the new run is carried forward —
+ * nextSteps clears it once they have merged, passed or been excluded — and an
+ * entry with a holder outside the new run, which never merges in it, gets its
+ * `--tier1-only` scratch-clear step now. clear-member keeps the file while the
+ * ledger's worktree for the member still exists, so the step is always safe.
+ * The entries cleared now are returned in `clearing` (#4076): the preamble
+ * keeps them in the state it writes as `owedTier1` until the parent's next
+ * next-steps call, which runs after the clear step, so a run interrupted
+ * before that step re-issues it here — `owedTier1` is read like pendingTier1.
+ * @param {{prior?: object|null, runMembers?: number[], ledgerFile?: string|null}} input
+ * @returns {{carried: Object<string, number[]>, clearing: Object<string, number[]>, steps: object[]}}
+ */
+function carryOwedTier1({ prior = null, runMembers = [], ledgerFile = null } = {}) {
+  const field = (name) => (prior && prior[name] && typeof prior[name] === 'object' ? prior[name] : {});
+  const owed = { ...field('owedTier1'), ...field('pendingTier1') };
+  const inRun = new Set(runMembers.map(Number));
+  const carried = {};
+  const clearing = {};
+  const steps = [];
+  for (const [k, holders] of Object.entries(owed)) {
+    const held = (Array.isArray(holders) ? holders : []).map(Number);
+    const absent = held.filter((m) => !inRun.has(m));
+    if (held.length && !absent.length) {
+      carried[k] = held;
+      continue;
+    }
+    clearing[k] = held;
+    steps.push(memberClear(Number(k), { mode: 'tier1-only', ledgerFile, holders: absent, owed: true }));
+  }
+  return { carried, clearing, steps };
 }
 
 /** The run's last cleanup (#3360): the rolling state and ledger, after the run-level sweep passed. */
@@ -1382,6 +1732,105 @@ function attributionOf(run) {
 }
 
 /**
+ * A repository-relative path in one form: forward slashes, no leading ./, and
+ * — given `root` — no repository-root prefix, matched without regard to case
+ * (#4035 review: Jest and node --test name failing files by absolute path).
+ * A path outside `root` is left as given.
+ */
+function normPath(p, root = null) {
+  let out = String(p || '').replace(/\\/g, '/');
+  if (root) {
+    const prefix = `${String(root).replace(/\\/g, '/').replace(/\/+$/, '')}/`;
+    if (out.toLowerCase().startsWith(prefix.toLowerCase())) out = out.slice(prefix.length);
+  }
+  return out.replace(/^(\.\/)+/, '');
+}
+
+/**
+ * Attribute each failing test of an end-of-run Step 4f sweep to the member
+ * that owns it (#4035), so --nonstop can fix the failure under that member's
+ * Refs #N instead of halting. Evidence only, never a guess:
+ *   1. one member changed the failing test file → that member (changed-test);
+ *   2. otherwise one member's scoped selection (test-runner.js
+ *      selectorInvocations, tier 'scoped', over its changed files) names the
+ *      test → that member (selected).
+ * No member, or several, is unattributable; a member whose selector could not
+ * narrow (`selected: null`) is named in `unknown`, never chosen. Any
+ * unattributable failure makes the verdict `halt`: the run cannot commit a
+ * fix it cannot assign. Pure.
+ *
+ * @param {{failing?: Array<{test: string, suite?: string}>,
+ *   members?: Object<number, {changedFiles?: string[], selected?: string[]|null}>,
+ *   root?: string}} input  `root` strips the repository root from absolute paths.
+ * @returns {{verdict: 'fix'|'halt'|'none', attributed: object[], unattributed: object[], byOwner: Object<number, string[]>}}
+ */
+function attributeSweepFailures({ failing = [], members = {}, root = null } = {}) {
+  const norm = (p) => normPath(p, root);
+  const entries = Object.entries(members).map(([n, m]) => ({
+    issue: Number(n),
+    changed: new Set(((m && m.changedFiles) || []).map(norm)),
+    selected: m && Array.isArray(m.selected) ? new Set(m.selected.map(norm)) : null,
+  }));
+  const attributed = [];
+  const unattributed = [];
+  const byOwner = {};
+  for (const f of failing) {
+    const test = norm(f && f.test);
+    const suite = f && f.suite ? { suite: f.suite } : {};
+    const direct = entries.filter((e) => e.changed.has(test)).map((e) => e.issue);
+    const selecting = entries.filter((e) => e.selected && e.selected.has(test)).map((e) => e.issue);
+    let owner = null;
+    let via = null;
+    if (direct.length === 1) { owner = direct[0]; via = 'changed-test'; }
+    // A member whose selector could not narrow may select this test too, so a
+    // sole selecting member is only the owner when every other selector
+    // narrowed (#4035 review). A changed test file needs no selector.
+    const unknown = entries.filter((e) => e.selected === null && !direct.includes(e.issue) && !selecting.includes(e.issue)).map((e) => e.issue);
+    if (direct.length === 0 && selecting.length === 1 && unknown.length === 0) { owner = selecting[0]; via = 'selected'; }
+    if (owner !== null) {
+      attributed.push({ test, ...suite, owner, via });
+      (byOwner[owner] = byOwner[owner] || []).push(test);
+      continue;
+    }
+    const candidates = [...new Set([...direct, ...selecting])].sort((a, b) => a - b);
+    const reason = candidates.length > 1 ? `several members (${list(candidates)}) changed or select it`
+      : candidates.length === 1 ? `${list(candidates)} selects it, but ${list(unknown)} could not narrow and may select it too`
+        : 'no member changed or selects it';
+    unattributed.push({ test, ...suite, candidates, unknown, reason });
+  }
+  const verdict = failing.length === 0 ? 'none' : unattributed.length ? 'halt' : 'fix';
+  return { verdict, attributed, unattributed, byOwner };
+}
+
+/**
+ * `attribute-sweep --input F` (#4035): F is {failing, members} as
+ * attributeSweepFailures takes it. Exit 1 on a halt verdict or bad input.
+ */
+function runAttributeSweepCli(argv) {
+  const valueOf = (flag) => { const at = argv.indexOf(flag); return at === -1 ? undefined : argv[at + 1]; };
+  const file = valueOf('--input');
+  if (!file) return { code: 1, envelope: { ok: false, error: 'attribute-sweep needs --input <file> holding {failing, members}' } };
+  const root = require('path').resolve(valueOf('--root') || process.cwd());
+  // A CLI-named path is contained in the root before any read (#4035 review),
+  // as merge-back-gate.js group-tier1 contains its own.
+  let resolved;
+  try {
+    resolved = require('./input-validation.js').safePath(root, file);
+  } catch (e) {
+    return { code: 1, envelope: { ok: false, error: `--input ${e.message}; write it as a .tmp- file in the root` } };
+  }
+  let input;
+  try {
+    input = JSON.parse(require('fs').readFileSync(resolved, 'utf8'));
+  } catch (e) {
+    return { code: 1, envelope: { ok: false, error: `cannot read ${file}: ${e.message}` } };
+  }
+  // Absolute test paths are made repository-relative against the root.
+  const r = attributeSweepFailures({ ...input, root });
+  return { code: r.verdict === 'halt' ? 1 : 0, envelope: { ok: true, ...r } };
+}
+
+/**
  * The agent slot a group member holds, or null for a tail member (worked by
  * the parent, no agent). Implementer, reviewer and any fix-cycle re-spawn
  * all use this one slot, which is what keeps a run within `--agents`.
@@ -1488,12 +1937,21 @@ module.exports = {
   MEMBER_TEMPLATES,
   instructionOf,
   buildMemberBrief,
+  splitDeclaredScope,
   buildSpawnRequest,
+  decideImplementationPath,
+  NO_AGENT_NOTICE,
+  implementerTargets,
+  buildImplementerRequests,
+  withResume,
+  runResumeBriefCli,
+  runDecidePathCli,
   briefPathOf,
   memberBriefs,
   extractBriefSections,
   buildRun,
   nextSteps,
+  carryOwedTier1,
   mergeBack,
   createWorktrees,
   haltReport,
@@ -1501,6 +1959,10 @@ module.exports = {
   unsweptLine,
   expectedLedger,
   attributionOf,
+  attributeSweepFailures,
+  runAttributeSweepCli,
+  NONSTOP_FAILURE_CLASSES,
+  sweepFixOnFailure,
   slotOf,
   fixCycleSlot,
   memberTasks,
@@ -1624,6 +2086,7 @@ const addNotStarted = (list, more) => [...(list || []), ...more.filter((f) => is
  * `next-steps` CLI (#3274) — the parent's handle on nextSteps between events.
  *   node .claude/scripts/shared/lib/concurrent-orchestration.js next-steps --state F
  *     [--merged N ...] [--passed N ...] [--stopped N ...] [--not-started N[=<path>] ...] [--excluded N ...]
+ *     [--touched N=<path> ...]   (#3998, a merged member's Tier 1 scope.touched)
  *   ... next-steps --state F --show-batch <id> | --show-start <N>   (#3349, read-only replay)
  * Reads the run state the preamble wrote, adds the merges, passes, gate stops
  * and failed worktree creations (#3269) the parent records, prints {ok, start, batch, steps, done, templates} and
@@ -1632,11 +2095,18 @@ const addNotStarted = (list, more) => [...(list || []), ...more.filter((f) => is
  */
 function runNextStepsCli(argv) {
   const fs = require('fs');
-  const opts = { merged: [], passed: [], stopped: [], notStarted: [], excluded: [] };
+  const opts = { merged: [], passed: [], stopped: [], notStarted: [], excluded: [], touched: [] };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--state') opts.state = argv[++i];
-    else if (a === '--merged' || a === '--passed' || a === '--stopped' || a === '--excluded') {
+    else if (a === '--touched') {
+      // #3998: a merged member's touched path, from its Tier 1 scope.touched,
+      // so the batch's minimize-source steps follow what it actually changed.
+      const v = argv[++i];
+      const f = parseNotStarted(v);
+      if (!f || !f.path) return { code: 1, envelope: { ok: false, error: `--touched needs <N>=<path> with a positive issue number; got ${JSON.stringify(v === undefined ? '' : v)}` } };
+      opts.touched.push(f);
+    } else if (a === '--merged' || a === '--passed' || a === '--stopped' || a === '--excluded') {
       const v = argv[++i];
       const n = parseIssueFlag(v);
       if (n === null) return { code: 1, envelope: { ok: false, error: issueFlagError(a, v) } };
@@ -1674,6 +2144,14 @@ function runNextStepsCli(argv) {
     stopped: addNums(state.stopped, opts.stopped), notStarted: addNotStarted(state.notStarted, opts.notStarted),
     excluded: addNums(state.excluded, opts.excluded),
   };
+  if (opts.touched.length || state.touched) {
+    const touched = { ...(state.touched || {}) };
+    for (const { issue, path: p } of opts.touched) {
+      touched[issue] = [...(touched[issue] || [])];
+      if (!touched[issue].includes(p)) touched[issue].push(p);
+    }
+    recorded.touched = touched;
+  }
   const r = nextSteps({ ...state, ...recorded });
   fs.writeFileSync(opts.state, JSON.stringify({ ...r.state, ...recorded }, null, 2));
   return { code: 0, envelope: { ok: true, start: r.start, batch: r.batch, steps: r.steps, done: r.done, templates: { ...MEMBER_TEMPLATES } } };
@@ -1773,6 +2251,70 @@ function runRecordRegeneratedCli(argv, seams = {}) {
   return { code: 0, envelope: { ok: true, state: opts.state, recorded: next.regeneratedCommits.find((e) => e.sha === sha) } };
 }
 
+/**
+ * `resume-brief --brief <file> --covered "<AC text>" ... [--commit "<sha> <subject>" ...] [--root <dir>]`
+ * (#3882): before re-spawning an implementer that failed or was interrupted,
+ * the parent rewrites its brief with the ACs already covered by Refs #N
+ * commits on the branch, so the new implementer starts at the first uncovered
+ * one. The ACs are read from the brief's own Acceptance criteria section; a
+ * --covered text that is not one of them is refused, as is an unexpected argument
+ * or a --brief path outside the root (default the cwd). `seams.fs` and
+ * `seams.cwd` are injectable.
+ */
+function runResumeBriefCli(argv, seams = {}) {
+  const fsx = seams.fs || require('fs');
+  const opts = { covered: [], commits: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--brief') opts.brief = argv[++i];
+    else if (a === '--root') opts.root = argv[++i];
+    else if (a === '--covered') opts.covered.push(argv[++i]);
+    else if (a === '--commit') {
+      const v = String(argv[++i] || '');
+      const sp = v.indexOf(' ');
+      opts.commits.push(sp === -1 ? { sha: v, subject: '' } : { sha: v.slice(0, sp), subject: v.slice(sp + 1) });
+    } else {
+      // As runReplanCli: a mistyped flag is refused, never dropped.
+      return { code: 1, envelope: { ok: false, error: `unexpected argument: ${a}` } };
+    }
+  }
+  if (!opts.brief) return { code: 1, envelope: { ok: false, error: 'resume-brief needs --brief <file>' } };
+  // A CLI-named path is contained in the root before any read or write, as
+  // runAttributeSweepCli contains its --input (#4035 review).
+  const root = require('path').resolve(opts.root || seams.cwd || process.cwd());
+  let resolved;
+  try {
+    resolved = require('./input-validation.js').safePath(root, opts.brief);
+  } catch (e) {
+    return { code: 1, envelope: { ok: false, error: `--brief ${e.message}` } };
+  }
+  const text = fsx.readFileSync(resolved, 'utf8');
+  // The AC lines come from checkbox-scan.js, the one owner of the AC heading (#2616).
+  const acs = require('./checkbox-scan.js').extractAcceptanceCriteria(text).items.filter((i) => !i.checked).map((i) => i.text);
+  const unknown = opts.covered.filter((c) => !acs.includes(c));
+  if (unknown.length > 0) return { code: 1, envelope: { ok: false, error: `not an acceptance criterion of this brief: ${unknown.map((u) => JSON.stringify(u)).join(', ')}` } };
+  fsx.writeFileSync(resolved, withResume(text, { coveredAcs: opts.covered, commits: opts.commits }, acs));
+  return { code: 0, envelope: { ok: true, brief: opts.brief, covered: opts.covered, next: acs.find((ac) => !opts.covered.includes(ac)) || null } };
+}
+
+/**
+ * `decide-path [--inline] [--no-agent]` (#3882): the spawn-or-inline decision
+ * as a command the parent can run. The preamble cannot see the session's
+ * tools, so a session with no Agent tool runs `decide-path --no-agent` and
+ * reports the envelope's `notice` once for the run. A mistyped flag is
+ * refused, never dropped.
+ */
+function runDecidePathCli(argv = []) {
+  let inline = false;
+  let agentAvailable = true;
+  for (const a of argv) {
+    if (a === '--inline') inline = true;
+    else if (a === '--no-agent') agentAvailable = false;
+    else return { code: 1, envelope: { ok: false, error: `unexpected argument: ${a}` } };
+  }
+  return { code: 0, envelope: { ok: true, ...decideImplementationPath({ inline, agentAvailable }) } };
+}
+
 if (require.main === module) {
   const argv = process.argv.slice(2);
   // One JSON envelope even when a run*Cli throws (a failed state or ledger
@@ -1780,9 +2322,12 @@ if (require.main === module) {
   let result;
   try {
     result = argv[0] === 'replan' ? runReplanCli(argv)
+      : argv[0] === 'resume-brief' ? runResumeBriefCli(argv.slice(1))
+      : argv[0] === 'decide-path' ? runDecidePathCli(argv.slice(1))
       : argv[0] === 'record-spawn' ? runRecordSpawnCli(argv)
         : argv[0] === 'record-regenerated' ? runRecordRegeneratedCli(argv)
-          : runNextStepsCli(argv);
+          : argv[0] === 'attribute-sweep' ? runAttributeSweepCli(argv)
+            : runNextStepsCli(argv);
   } catch (e) {
     result = { code: 1, envelope: { ok: false, error: e.message } };
   }

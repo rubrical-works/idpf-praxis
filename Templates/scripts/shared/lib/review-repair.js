@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  * review-repair.js — Which review findings carry a deterministic fix, decided
  * by criterion id (#3544).
  *
@@ -83,10 +83,16 @@ function repairEntry(id, ctx = {}) {
  * <path> …`, `conventions-unreadable: …`, `no-test-path: …`) and the finding
  * goes to /resolve-review Pass 2; an accepted one returns `files`.
  *
+ * A `deployment-impact` entry given `ctx.body` (#3986) is decided by
+ * `deriveDeploymentImpact` alone: repairable with the derived line as `fix`
+ * whether or not the finding carries one; a failed derivation is not
+ * repairable (`unclassified: <paths>` with `unknown`, or `underivable`).
+ *
  * @param {{ id?: string, status?: string, fix?: string, files?: string[] }} finding
- * @param {object} ctx - see repairEntry; plus `readConventions(root)` and
- *   `resolveSuites(root)` injection points for the test-ac guard
- * @returns {{ repairable: boolean, id: string|null, kind: string|null, reason: string|null, files?: string[] }}
+ * @param {object} ctx - see repairEntry; plus `body` (the issue body, for
+ *   derived kinds), and `readConventions(root)` and `resolveSuites(root)`
+ *   injection points for the test-ac guard
+ * @returns {{ repairable: boolean, id: string|null, kind: string|null, reason: string|null, files?: string[], fix?: string, unknown?: string[] }}
  */
 function classifyRepair(finding, ctx = {}) {
   const id = finding && finding.id ? String(finding.id) : null;
@@ -95,6 +101,18 @@ function classifyRepair(finding, ctx = {}) {
   const entry = repairEntry(id, ctx);
   if (!entry) return no('not-repairable');
   if (!entry.preFinalize) return no('not-pre-finalize', entry.kind);
+  if (entry.kind === 'deployment-impact' && typeof ctx.body === 'string') {
+    // #3986: a derived kind — the derivation is the fix, so no reviewer-written
+    // `fix` is required, and a reviewer's `fix` cannot rescue a failed derivation.
+    // Same presence test as the helper, so classify and write never disagree.
+    if (hasImpactSection(ctx.body.split(/\r?\n/))) return no('already-present', entry.kind);
+    const d = deriveDeploymentImpact(ctx.body, { root: ctx.root });
+    if (!d.line) {
+      const reason = d.unknown.length ? `unclassified: ${d.unknown.join(', ')}` : 'underivable';
+      return { ...no(reason, entry.kind), unknown: d.unknown };
+    }
+    return { repairable: true, id, kind: entry.kind, reason: null, fix: d.line };
+  }
   if (typeof finding.fix !== 'string' || finding.fix.trim() === '') return no('no-concrete-fix', entry.kind);
   if (entry.kind === 'test-ac') {
     const guard = checkTestAc(finding, ctx);
@@ -465,7 +483,101 @@ function deriveDeploymentImpact(body, opts = {}) {
   return { classification: 'deployed', areas: sorted, unknown: [], line: `**Deployment Impact:** deployed (${sorted.join(', ')})` };
 }
 
+// A body already assessed carries a section marker, never a mere mention: a
+// `**Deployment Impact:**` bold label (optionally bulleted), a Deployment
+// Impact heading, or the 'Impact: dev-only|deployed' shorthand the
+// deployment-impact-assessed criterion also accepts. A prose line naming the
+// phrase is not a section (#3986 review: its own body mentions it).
+// Tested against the line with its indent, any blockquote markers and any
+// bullet or numbered-list marker removed. A plain unbolded label and a table
+// row whose first cell is the label, with or without a leading pipe, count too (#3992): the autoCheck accepts
+// any Deployment Impact section, so a form missed here gets a second line.
+// Every GFM emphasis wrapper counts, alone or combined — `**`, `__`, `*`, `_`,
+// `***`, `**_` — in the label, the Impact shorthand and a table row's first
+// cell alike, with the colon inside or outside. An emphasized label with no
+// colon counts only when an impact value or the end of the line follows, so
+// emphasized prose ('**Deployment Impact** is pending') is still a mention.
+// A task-list box or a tab after the list marker is removed too (#3997).
+const IMPACT_PRESENT = [
+  /^[*_]{1,3}Deployment Impact(?::[*_]{1,3}|[*_]{1,3}:)/i,
+  /^[*_]{1,3}Deployment Impact[*_]{1,3}(?: *(?:dev-only|deployed)\b| *$)/i,
+  /^Deployment Impact:/i,
+  /^#{1,6} +Deployment Impact\b/i,
+  /^(?:[*_]{1,3}Impact(?::[*_]{1,3}|[*_]{1,3}:)|Impact:) *(?:dev-only|deployed)\b/i,
+  // The leading pipe is optional in a GFM table row.
+  /^\|? *[*_]{0,3}Deployment Impact:?[*_]{0,3}:? *\|/i,
+];
+
+function isImpactMarker(line) {
+  const { matchCheckboxLine } = require('./checkbox-scan.js');
+  let t = line.trimStart();
+  while (/^>/.test(t)) t = t.slice(1).trimStart();
+  const unlisted = t.replace(/^(?:[-*+]|\d+[.)])[ \t]+/, '');
+  if (unlisted !== t) {
+    // A task-list item: the shared checkbox matcher yields the text after the box.
+    const box = matchCheckboxLine(`- ${unlisted}`);
+    t = box ? box.text : unlisted;
+  }
+  return IMPACT_PRESENT.some((re) => re.test(t));
+}
+
+/** Whether any unfenced line is a Deployment Impact section marker. */
+function hasImpactSection(lines) {
+  const { computeFenceMask } = require('./checkbox-scan.js');
+  const mask = computeFenceMask(lines);
+  return lines.some((l, i) => !mask[i] && isImpactMarker(l));
+}
+
+/**
+ * Write the derived `**Deployment Impact:**` line into the body — the only
+ * writer of that line in the review flow (#3986), so every reviewer reaches
+ * the same verdict from the same body. Placed before the Acceptance Criteria
+ * section (the /bug and /enhancement template order), else appended.
+ *
+ * Writes nothing — `applied: false`, body unchanged — when the body already
+ * carries the section (so a second application is a no-op) or when the
+ * derivation fails; `unknown` then names the paths that could not be classified.
+ *
+ * @param {string} body
+ * @param {{ root?: string, criterion?: string }} [opts]
+ * @returns {{ applied: boolean, body: string, repair: {criterion: string|null, before: string, after: string}|null, reason: string|null, unknown: string[] }}
+ */
+function applyDeploymentImpactRepair(body, opts = {}) {
+  const text = typeof body === 'string' ? body : '';
+  const none = (reason, unknown = []) => ({ applied: false, body: text, repair: null, reason, unknown });
+  let lines = text.split(/\r?\n/);
+  if (hasImpactSection(lines)) {
+    return none('already-present: the body already carries a Deployment Impact section');
+  }
+
+  const derived = deriveDeploymentImpact(text, opts);
+  if (!derived.line) {
+    return derived.unknown.length
+      ? none(`unclassified: ${derived.unknown.join(', ')} cannot be classified against deploymentFiles`, derived.unknown)
+      : none('underivable: no Files to modify declaration, or no framework-manifest.json deploymentFiles');
+  }
+
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const loc = locateAcInsert(lines);
+  if (loc) {
+    // A blank line before as well when the AC heading directly follows text,
+    // so the new line never joins the previous paragraph or list.
+    const lead = loc.start > 0 && lines[loc.start - 1].trim() !== '' ? [''] : [];
+    lines.splice(loc.start, 0, ...lead, derived.line, '');
+  } else {
+    while (lines.length && lines[lines.length - 1].trim() === '') lines.pop();
+    lines = [...lines, '', derived.line, ''];
+  }
+  return {
+    applied: true,
+    body: lines.join(eol),
+    repair: { criterion: opts.criterion || null, before: '', after: derived.line },
+    reason: null,
+    unknown: [],
+  };
+}
+
 module.exports = {
-  loadRepairs, isDevRepo, repairEntry, classifyRepair, deriveDeploymentImpact, DATA_PATH,
+  loadRepairs, isDevRepo, repairEntry, classifyRepair, deriveDeploymentImpact, applyDeploymentImpactRepair, DATA_PATH,
   checkTestAc, pathsInText, applyTestAcRepair, addDeclaredFiles, CONVENTIONS_PATH,
 };

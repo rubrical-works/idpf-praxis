@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  * @description Consolidate /review-issue setup into a single JSON response. Fetches issue metadata, detects type for routing (redirects to /review-proposal, /review-prd, /review-test-plan as needed), loads review mode and criteria (common + type-specific + domain extensions), and computes review sequence number. Pass --no-redirect to suppress redirect and load criteria directly (used by redirected review commands to avoid infinite loops).
  * @checksum sha256:placeholder
  *
@@ -281,14 +281,7 @@ function loadCriteria(issueType, projectDir, modeOverride) {
   // Read project config once — it drives both review mode and environment.
   // Unreadable or absent leaves it null, which resolveEnvironment treats as
   // deployed (the safe direction).
-  let projectConfig = null;
-  try {
-    projectConfig = JSON.parse(
-      fs.readFileSync(path.join(projectDir, 'framework-config.json'), 'utf-8')
-    );
-  } catch (_e) {
-    projectConfig = null;
-  }
+  const projectConfig = readProjectConfig(projectDir);
   const environment = resolveEnvironment(projectConfig);
 
   // Load common (cross-cutting) criteria filtered by review mode
@@ -742,11 +735,27 @@ async function selectByStatus(input) {
  * runs the preamble once per member, as for typed numbers. An empty selection
  * is an early exit: reported, nothing reviewed.
  *
+ * #3987: the context also echoes the parsed `--agents` (or null) and
+ * `--accept` (boolean), and carries `concurrency` — the
+ * `resolveReviewConcurrency()` result for this selection — so the parent reads
+ * the cap here instead of re-parsing the command line and calling the resolver.
+ *
  * @param {object} selection - selectByStatus() result
+ * @param {object} [opts]
+ * @param {number|null} [opts.agents] - parsed `--agents`, null when not passed
+ * @param {boolean} [opts.accept] - `--accept` passed
+ * @param {object|null} [opts.config] - parsed framework-config.json
  * @returns {object}
  */
-function buildSelectionEnvelope(selection) {
-  const context = { selection };
+function buildSelectionEnvelope(selection, opts = {}) {
+  const { resolveReviewConcurrency } = require('./lib/framework-config.js');
+  const agents = Number.isInteger(opts.agents) ? opts.agents : null;
+  const concurrency = resolveReviewConcurrency({
+    agents: agents === null ? undefined : agents,
+    config: opts.config || null,
+    issueCount: selection.issues.length,
+  });
+  const context = { selection, agents, accept: opts.accept === true, concurrency };
   if (selection.empty) {
     context.earlyExit = true;
     context.message = `No open issues in status "${selection.statusName}" (${selection.status}); nothing to review.`;
@@ -819,6 +828,21 @@ function planStatusSelection(input) {
 }
 
 /**
+ * framework-config.json parsed, or null when absent or unreadable — the
+ * resolver then applies its default.
+ *
+ * @param {string} projectDir
+ * @returns {object|null}
+ */
+function readProjectConfig(projectDir) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(projectDir, 'framework-config.json'), 'utf-8'));
+  } catch (_e) {
+    return null;
+  }
+}
+
+/**
  * The `--status` run main() takes: the envelope and the exit code.
  *
  * @param {object} args - parseArgs() result carrying `status`
@@ -828,7 +852,11 @@ function planStatusSelection(input) {
 async function runStatusSelection(args, deps = {}) {
   const selection = await selectByStatus({ status: args.status, typedIssues: args.typedIssues, ...deps });
   if (selection.error) return { envelope: buildErrorEnvelope([selection.error]), exitCode: 1 };
-  const envelope = buildSelectionEnvelope(selection);
+  const envelope = buildSelectionEnvelope(selection, {
+    agents: args.agents,
+    accept: args.accept,
+    config: readProjectConfig(deps.projectDir || process.cwd()),
+  });
   reportUnrecognizedFlags(envelope, args);
   return { envelope, exitCode: 0 };
 }

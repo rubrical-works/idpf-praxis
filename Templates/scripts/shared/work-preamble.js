@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  * @description Consolidate deterministic setup for the /work command into a single script invocation. Replaces 7-9 sequential tool round-trips. Fetches issue metadata, validates state and labels, detects epic vs story vs branch tracker, checks branch assignment, and returns structured JSON envelope for LLM workflow routing.
  * @checksum sha256:placeholder
  *
@@ -18,20 +18,20 @@ const { normalizeEol } = require('./lib/normalize-eol.js');
 const { findRetired, wantsHelp, helpEnvelope } = require('./lib/command-args.js');
 // Relative path under shared/lib, per the runtime dependency contract —
 // never an external package (#2418).
-const { REDIRECT_LABELS } = require('./lib/issue-type.js');
+const { REDIRECT_LABELS, resolveIssueType } = require('./lib/issue-type.js');
 // #3126: --agents validation at parse time, and the --concurrent grouping plan.
-const { parseAgentsValue, buildPlan, resolveWorktreeHook, classifyResume, parseWorktreeList, matchKeptWorktrees, isFrameworkWorktree, classifyReclaim, normalizeWorktreePath } = require('./lib/concurrency-plan.js');
+const { parseAgentsValue, buildPlan, resolveWorktreeHook, classifyResume, parseWorktreeList, matchKeptWorktrees, isFrameworkWorktree, classifyReclaim, normalizeWorktreePath, declaredScopeOf } = require('./lib/concurrency-plan.js');
 const { issueRefGrepPattern } = require('./lib/issue-ref-match.js');
 // #3811: shared with review-preamble.js --status — one definition, not a copy.
 const { resolveStatusIssues, classifyError } = require('./lib/status-selection.js');
 // #3128: processing order is a topological sort of the **Depends on:** graph.
 const { topoOrder } = require('./lib/topo-order.js');
 // #3129: the parent's step sequence and member spawn requests for --concurrent.
-const { buildRun, nextSteps, memberTasks, memberBriefs, extractBriefSections, MEMBER_TEMPLATES, pruneRunLedger, reclaimOfferStep } = require('./lib/concurrent-orchestration.js');
+const { buildRun, nextSteps, carryOwedTier1, memberTasks, memberBriefs, extractBriefSections, MEMBER_TEMPLATES, pruneRunLedger, reclaimOfferStep, decideImplementationPath, buildImplementerRequests } = require('./lib/concurrent-orchestration.js');
 // #3259: the status move waits on the Review-State Gate's decision, computed
 // from the same classifier and aggregator the gate itself uses.
-// #3632/#3666: required as a module so classifyAndRelabel is called through
-// it (tests observe the calls); a stale issue is relabeled reviewed → pending.
+// #3666: required as a module so classifyAndRelabel is called through it
+// (tests observe the calls). A stale issue keeps its `reviewed` label (#4030).
 const reviewState = require('./review-state.js');
 const { evaluateBranchReviewGate } = require('./lib/branch-review-gate.js');
 const { dirtyTrackerPaths } = require('./lib/merge-back-gate.js');
@@ -60,28 +60,30 @@ function loadGateActions() {
  *   the epic (classified) or the tracker (dropped) plus its active members;
  * - branch tracker without --nonstop: no up-front gate, so no deferral.
  *
- * Not side-effect free: a stale-reviewed issue is relabeled reviewed → pending
- * through `execFn` (#3632, #3666) — pass a recording execFn to observe it.
+ * Not side-effect free: an issue an earlier stale swap (#3632) left on
+ * `pending` whose body matches its Ready review again is restored to
+ * `reviewed` through `execFn` (#3666) — pass a recording execFn to observe it.
+ * A stale-reviewed issue makes no label write (#4030).
  *
  * @returns {{ defer: boolean, state?: string, action?: string, reason?: string }}
  */
 function decideStartMove({ type, issue, active = [], skipped = [], nonstop = false, unreviewed = false, execFn }) {
   // --unreviewed (#3537) waives the gate, so nothing waits on it.
   if (unreviewed) return { defer: false, waived: true };
-  // #3632: every issue classified stale-reviewed here is relabeled
-  // reviewed → pending; `relabeled` lists the swaps, `relabelWarnings` the
-  // failures. Neither changes the state classified.
-  const relabeled = [];
-  const relabelWarnings = [];
+  // #3666: a swapped issue whose cause is gone is restored pending → reviewed;
+  // `restored` lists the restores, `restoreWarnings` the failures. Neither
+  // changes the state classified. A stale review is never relabeled (#4030).
+  const restored = [];
+  const restoreWarnings = [];
   // #3666: review-state's one shared rule; the label write goes through
   // `execFn` (review-state's execTimed when omitted), an explicit dependency.
   const classify = (iss) => {
     const { verdict, relabel } = reviewState.classifyAndRelabel(iss, execFn);
-    if (relabel && relabel.swapped) relabeled.push({ number: iss.number, removed: relabel.removed, added: relabel.added });
-    if (relabel && relabel.warning) relabelWarnings.push(relabel.warning);
+    if (relabel && relabel.swapped) restored.push({ number: iss.number, removed: relabel.removed, added: relabel.added });
+    if (relabel && relabel.warning) restoreWarnings.push(relabel.warning);
     return verdict.state;
   };
-  const done = (decision) => ({ ...decision, relabeled, relabelWarnings });
+  const done = (decision) => ({ ...decision, restored, restoreWarnings });
   if (type === 'epic' || (type === 'branch' && nonstop)) {
     const members = [
       { number: issue.number, state: classify(issue), boardStatus: null, isTracker: type === 'branch' },
@@ -246,6 +248,9 @@ function parseArgs(args) {
   // --unreviewed (#3537) waives the clean-review requirement (never-reviewed,
   // stale-reviewed, findings-pending). Not --no-review, which skips Step 4g.
   const hasUnreviewed = args.includes('--unreviewed');
+  // --inline (#3882) opts one run out of the idpf-implementer spawn: the
+  // main session implements, as before. No config key decides it.
+  const hasInline = args.includes('--inline');
 
   // The modifier flags attach identically to every mode. One place, so a
   // flag added later cannot be carried by two modes and dropped by the third
@@ -258,6 +263,7 @@ function parseArgs(args) {
     if (hasConcurrent) result.concurrent = true;
     if (hasNoReview) result.noReview = true;
     if (hasUnreviewed) result.unreviewed = true;
+    if (hasInline) result.inline = true;
     if (maxAgents !== undefined) {
       result.maxAgents = maxAgents;
       result.maxAgentsSource = 'flag';
@@ -996,7 +1002,9 @@ function deriveProposedOrder(activeSubIssues, processingOrder) {
     result = engine.analyzeInterdependence(eligible.map(s => ({
       number: s.number,
       title: s.title,
-      type: (s.labels || [])[0],
+      // resolveIssueType, as the /review-issue path derives it (#4011) — not
+      // labels[0], which made a bug labeled ['reviewed','bug'] lose fix-first.
+      type: resolveIssueType({ labels: s.labels || [] }),
       labels: s.labels || [],
       body: s.body || ''
     })));
@@ -1205,6 +1213,21 @@ function writeResumeLedgerToDisk(tracker, ledger) {
 }
 
 /**
+ * An earlier run's rolling state file (#4068): null when there is none; any
+ * other read or parse failure throws, for the caller to report.
+ */
+function readRunStateFromDisk(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return null;
+    throw err;
+  }
+  return JSON.parse(text);
+}
+
+/**
  * The run's project context, resolved once (#3561): the specialist, domains
  * and absolute frameworkPath every member brief carries (#3501), plus the
  * rendered brief lines and the notice the parent reports once for the run —
@@ -1249,9 +1272,10 @@ function resolveRunBriefContext(root = process.cwd()) {
  *   returns no `stateFile` (#3867); `noReview` (`--no-review`, #3269) turns every Tier 3 spawn into a review-skip;
  *   `briefContext` (#3570) is the resolveRunBriefContext() result, injectable so a
  *   test never reads the real framework-config.json or specialist file — absent, it is resolved from disk;
- *   `deferStart` (#3846): `rolling-start` is the only step — nothing starts until the selection review gate has run
+ *   `deferStart` (#3846): `rolling-start` is the only step — nothing starts until the selection review gate has run;
+ *   `readRunState` (#4068) reads an earlier rolling state file on the same key (null when absent), injectable for tests
  */
-function buildConcurrentRun(plan, active, nonstop, { writeBrief = (p, text) => fs.writeFileSync(p, text), warnings = [], tracker, noReview = false, briefContext: injectedBriefContext, deferStart = false } = {}) {
+function buildConcurrentRun(plan, active, nonstop, { writeBrief = (p, text) => fs.writeFileSync(p, text), readRunState = readRunStateFromDisk, warnings = [], tracker, noReview = false, briefContext: injectedBriefContext, deferStart = false } = {}) {
   const members = {};
   const scopeOf = (n) => {
     const info = ((plan && plan.members) || []).find(m => m.number === n);
@@ -1271,8 +1295,11 @@ function buildConcurrentRun(plan, active, nonstop, { writeBrief = (p, text) => f
   // Called through module.exports so a test can observe the default path
   // (#3570); an injected io.briefContext skips it and reads no disk.
   const briefContext = injectedBriefContext || module.exports.resolveRunBriefContext();
+  // #3882: the parent resolves the verification mode once per run and every
+  // member brief carries it — the brief files and the inline fallback alike.
+  const verificationMode = require('./lib/framework-config.js').resolveVerificationModeDetail(process.cwd()).mode;
   let inlineBriefs = false;
-  for (const brief of memberBriefs({ plan, members, tddChecklist, root: process.cwd(), briefContext })) {
+  for (const brief of memberBriefs({ plan, members, tddChecklist, root: process.cwd(), briefContext, verificationMode })) {
     try {
       writeBrief(brief.path, brief.text);
     } catch (err) {
@@ -1288,18 +1315,36 @@ function buildConcurrentRun(plan, active, nonstop, { writeBrief = (p, text) => f
     const stateFile = `${rootDir}/.tmp-rolling-${tracker}.json`;
     const input = {
       layers: plan.layers || [], dependsOn: plan.dependsOn || {}, maxAgents: plan.maxAgents, members, tddChecklist,
-      root: process.cwd(), inlineBriefs, noReview, tail: (plan.tail || []).map(t => t.number), stateFile, ledgerFile, finishOnly: plan.finishOnly || [], briefContext,
+      root: process.cwd(), inlineBriefs, noReview, tail: (plan.tail || []).map(t => t.number), stateFile, ledgerFile, finishOnly: plan.finishOnly || [], briefContext, verificationMode,
     };
+    // #4068: the write below replaces an earlier run's state file on this
+    // key, so the tier1 cleanup it still owed (pendingTier1) is reconciled
+    // first — carried forward, or cleared now — never silently dropped.
+    let prior = null;
+    try {
+      prior = readRunState(stateFile);
+    } catch (err) {
+      warnings.push({ code: 'RUN_STATE_READ_FAILED', message: `Could not read the earlier run state ${stateFile} (${err && err.message ? err.message : String(err)}); any .tmp-gate-<N>-tier1.json it owed cleanup is not cleared by this run — remove it with \`node .claude/scripts/shared/lib/merge-back-gate.js clear-member --issue <N> --tier1-only\`.` });
+    }
+    // The tail is left out: a tail member is worked in the root at the end
+    // of the run and never reaches passed, so an entry carried for it would
+    // be dropped by the run's clear-run step — it is cleared now instead.
+    const owed = carryOwedTier1({ prior, runMembers: [...input.layers.flat(), ...input.finishOnly], ledgerFile });
+    if (Object.keys(owed.carried).length) input.pendingTier1 = owed.carried;
     // #3846: a selection's review gate decides before anything starts, so the
     // first next-steps call is the parent's, with --excluded for its drops.
     let first = deferStart ? { start: [], state: input, steps: [] } : nextSteps(input);
+    // #4076: the entries cleared now stay in the written state (owedTier1)
+    // until the parent's next next-steps call, which runs after their clear
+    // steps; a run interrupted before then re-issues them on a re-run.
+    const withOwed = (state) => (Object.keys(owed.clearing).length ? { ...state, owedTier1: owed.clearing } : state);
     // #3867: a failed write returns no stateFile, as the groups branch does,
     // so no step (nor planSelection's gate text) names a file never written.
     // The state written is nextSteps' own output, so the steps are built
     // first; on a failed write they are rebuilt without the file (#3893).
     let written = true;
     try {
-      writeBrief(stateFile, JSON.stringify(first.state, null, 2));
+      writeBrief(stateFile, JSON.stringify(withOwed(first.state), null, 2));
     } catch (err) {
       written = false;
       const effect = deferStart
@@ -1309,6 +1354,7 @@ function buildConcurrentRun(plan, active, nonstop, { writeBrief = (p, text) => f
       // nextSteps is pure, so the rebuild matches the first call bar the file.
       if (!deferStart) first = nextSteps({ ...input, stateFile: null });
     }
+    first.steps.unshift(...owed.steps);
     if (deferStart) {
       first.steps.push({
         kind: 'rolling-start', step: 'rolling-start', owner: 'parent', scope: 'run',
@@ -1324,7 +1370,7 @@ function buildConcurrentRun(plan, active, nonstop, { writeBrief = (p, text) => f
   // worktree creation decide after this plan is built, and a re-plan drops a
   // stopped or never-started member's later steps. A failed write leaves the
   // steps without re-plan instructions rather than naming a missing file.
-  const inputs = { plan, members, nonstop: !!nonstop, tddChecklist, root: process.cwd(), inlineBriefs, noReview, ledgerFile, briefContext };
+  const inputs = { plan, members, nonstop: !!nonstop, tddChecklist, root: process.cwd(), inlineBriefs, noReview, ledgerFile, briefContext, verificationMode };
   let stateFile = `${rootDir}/.tmp-run-${tracker}.json`;
   try {
     writeBrief(stateFile, JSON.stringify(inputs, null, 2));
@@ -1411,6 +1457,7 @@ async function planConcurrentRun({ active, processingOrder, dependencyGraph, run
   };
   const concurrentRun = buildConcurrentRun(concurrencyPlan, active, nonstop, {
     ...(options.writeBrief ? { writeBrief: options.writeBrief } : {}),
+    ...(options.readRunState ? { readRunState: options.readRunState } : {}),
     ...(options.briefContext ? { briefContext: options.briefContext } : {}),
     warnings,
     tracker: runKey,
@@ -2176,6 +2223,11 @@ async function runSingleIssue(issueNum, options) {
       context.concurrencyPlan = planned.concurrencyPlan;
       context.concurrentRun = planned.concurrentRun;
     }
+    // #3882: without a concurrent plan each worked sub-issue is implemented
+    // by a spawned idpf-implementer (default and --nonstop alike).
+    if (!context.concurrencyPlan) {
+      context.implementation = planImplementation(options, { type, issue: issueNum, issues: statusResult.active, order: context.resumeOrder, warnings });
+    }
 
     // Branch tracker with all sub-issues complete: suggest next step
     if (type === 'branch' && subNums.length > 0 && statusResult.active.length === 0) {
@@ -2199,6 +2251,8 @@ async function runSingleIssue(issueNum, options) {
     // #2614: report which empty case this is, before Step 3 begins.
     const acWarning = buildAcSectionWarning(autoTask, issueNum);
     if (acWarning) warnings.push(acWarning);
+    // #3882: a single issue is implemented by a spawned idpf-implementer.
+    context.implementation = planImplementation(options, { issue: issueNum, issues: [dataResult.issue], warnings });
   }
 
   // 5a. #3259: when the review gate will stop, nothing moves. Accepting the
@@ -2206,7 +2260,7 @@ async function runSingleIssue(issueNum, options) {
   //     root exactly as found; a decline is moved by the Step 3 Pre-Work
   //     Status Gate, which also moves `moveDeferred.prdTracker` when set.
   const prdTrackerNum = parsePrdTracker(dataResult.issue.body);
-  // #3632: a `pending` issue may be a stale one relabeled earlier; only its
+  // #3632: a `pending` issue may be a stale one swapped before #4030; only its
   // latest review's recommendation tells, so its comments are read — for the
   // issue and, where the tree gate runs, each active member. Only `pending`
   // issues cost the read; a failed read warns and `pending` decides.
@@ -2229,7 +2283,7 @@ async function runSingleIssue(issueNum, options) {
       iss,
       warning: {
         code: 'COMMENTS_UNREAD',
-        message: `Could not read comments on #${iss.number}, so a stale review relabeled pending cannot be told from unresolved findings; it is treated as findings-pending.`
+        message: `Could not read comments on #${iss.number}, so a stale review swapped to pending cannot be told from unresolved findings; it is treated as findings-pending.`
       }
     };
   };
@@ -2242,11 +2296,11 @@ async function runSingleIssue(issueNum, options) {
     type, issue: gateIssue, active: gateActive, skipped: treeSkipped, nonstop: !!(options && options.nonstop),
     unreviewed: !!(options && options.unreviewed)
   });
-  // Every relabel attempt is one `gh issue edit` — a swap made or one that
+  // Every restore attempt is one `gh issue edit` — a restore made or one that
   // failed — and is a round trip like any other (#3666).
-  roundTrips += (startMove.relabeled || []).length + (startMove.relabelWarnings || []).length;
-  for (const message of startMove.relabelWarnings || []) warnings.push({ code: 'RELABEL_FAILED', message });
-  const relabeledGate = startMove.relabeled && startMove.relabeled.length ? { relabeled: startMove.relabeled } : {};
+  roundTrips += (startMove.restored || []).length + (startMove.restoreWarnings || []).length;
+  for (const message of startMove.restoreWarnings || []) warnings.push({ code: 'RESTORE_FAILED', message });
+  const restoredGate = startMove.restored && startMove.restored.length ? { restored: startMove.restored } : {};
   if (startMove.defer) {
     const envelope = buildSuccessEnvelope(context, {
       assigned: assignGate,
@@ -2260,7 +2314,7 @@ async function runSingleIssue(issueNum, options) {
         reason: startMove.reason,
         prdTracker: prdTrackerNum || null
       },
-      ...relabeledGate
+      ...restoredGate
     }, autoTask, warnings);
     envelope.roundTrips = roundTrips;
     return envelope;
@@ -2278,7 +2332,7 @@ async function runSingleIssue(issueNum, options) {
     prdTrackerMoved: false,
     // #3265: --reopen names the status it reopened, so the move is reported.
     ...(finished && moveResult.moved ? { reopenedFrom: priorStatus } : {}),
-    ...relabeledGate
+    ...restoredGate
   };
   if (moveResult.error) {
     return failAfterAssign([moveResult.error]);
@@ -2449,6 +2503,8 @@ async function runSingleIssueWithShared(issueNum, shared, options) {
   // in a batch than alone, and a batch offers less opportunity to notice it.
   const acWarning = buildAcSectionWarning(autoTask, issueNum);
   if (acWarning) warnings.push(acWarning);
+  // #3882: each selection member is implemented by a spawned idpf-implementer.
+  context.implementation = planImplementation(options, { issue: issueNum, issues: [issueResult.issue], warnings });
 
   return {
     ok: true,
@@ -2460,6 +2516,64 @@ async function runSingleIssueWithShared(issueNum, shared, options) {
     warnings,
     roundTrips
   };
+}
+
+/**
+ * How /work implements its worked issues (#3882): one spawned idpf-implementer
+ * per worked issue by default — a standard issue, or each sub-issue an epic or
+ * branch tracker works this invocation (one in default mode, every remaining
+ * one under --nonstop) — and inline under --inline. The preamble cannot see
+ * the session's tools, so a session with no Agent tool re-decides with
+ * concurrent-orchestration.js decideImplementationPath({ agentAvailable: false }).
+ *
+ * The spawn path writes each brief to .tmp-brief-<N>.md, as --concurrent does
+ * (#3280); a failed write warns BRIEF_WRITE_FAILED and puts that brief inline.
+ *
+ * @param {object} [options] - inline, nonstop, and the injectable writeBrief / briefContext.
+ * @param {{type?: string, issue?: number, issues?: object[], order?: number[], warnings?: object[]}} [target]
+ * @returns {{path: string, reason: string, notice: string|null, requests?: object[], specialistNotice?: string|null}}
+ */
+function planImplementation(options = {}, { type = 'standard', issue, issues = [], order = [], warnings = [] } = {}) {
+  const opts = options || {};
+  const decision = decideImplementationPath({ inline: !!opts.inline });
+  if (decision.path !== 'spawn') return decision;
+  const members = {};
+  for (const s of issues) {
+    const body = (s && s.body) || '';
+    members[s.number] = {
+      title: s.title,
+      acceptanceCriteria: extractAcceptanceCriteria(body).items.map(i => i.text),
+      ...extractBriefSections(body),
+      declaredScope: declaredScopeOf(body, (p) => fs.existsSync(p))
+    };
+  }
+  // A batch shares one resolution across its members (opts.implementationShared).
+  const shared = opts.implementationShared || {};
+  if (!shared.briefContext) shared.briefContext = opts.briefContext || module.exports.resolveRunBriefContext();
+  if (shared.tddChecklist === undefined) shared.tddChecklist = loadTddChecklist();
+  // The verification mode is the parent's, resolved once and carried in the
+  // brief, so the implementer applies the same RED/GREEN evidence rule.
+  if (!shared.verificationMode) {
+    shared.verificationMode = opts.verificationMode
+      || require('./lib/framework-config.js').resolveVerificationModeDetail(process.cwd()).mode;
+  }
+  const { briefContext, tddChecklist, verificationMode } = shared;
+  const writeBrief = opts.writeBrief || ((p, text) => fs.writeFileSync(p, text));
+  const built = buildImplementerRequests({ type, issue, order, nonstop: !!opts.nonstop, members, tddChecklist, root: process.cwd(), briefContext, verificationMode });
+  const requests = built.map((b) => {
+    let request = b.request;
+    if (b.brief) {
+      try {
+        writeBrief(b.brief.path, b.brief.text);
+      } catch (err) {
+        warnings.push({ code: 'BRIEF_WRITE_FAILED', message: `Could not write ${b.brief.path} (${err && err.message ? err.message : String(err)}); #${b.issue}'s brief is inline in its spawn request instead.` });
+        request = { ...request, prompt: b.brief.text };
+        delete request.briefPath;
+      }
+    }
+    return { issue: b.issue, request, onReturn: b.onReturn };
+  });
+  return { ...decision, requests, verificationMode, specialistNotice: briefContext.notice };
 }
 
 /**
@@ -2480,8 +2594,10 @@ async function runBatch(issueNums, options) {
 
   // Process issues sequentially (order matters for side effects)
   const results = [];
+  // #3882: the members' implementer briefs share one specialist and TDD resolution.
+  const memberOptions = { ...(options || {}), implementationShared: {} };
   for (const num of issueNums) {
-    results.push(await runSingleIssueWithShared(num, shared, options));
+    results.push(await runSingleIssueWithShared(num, shared, memberOptions));
   }
 
   const warnings = [];
@@ -2496,6 +2612,15 @@ async function runBatch(issueNums, options) {
     : {};
   if (options && options.concurrent && allFailed) {
     warnings.push({ code: 'CONCURRENT_IGNORED', message: '--concurrent needs two or more workable members in a selection; none is workable, so it is ignored.' });
+  }
+  // #3882 review: a planned selection's spawns belong to its concurrent run,
+  // as on an epic or branch tracker, so no member keeps a non-concurrent
+  // implementer request a parent could also follow. planSelection already
+  // rewrote each member's .tmp-brief-<N>.md for its own spawn step.
+  if (selection.concurrencyPlan) {
+    for (const r of results) {
+      if (r && r.context) delete r.context.implementation;
+    }
   }
   // #3260: a flag the run cannot use is reported once, never dropped
   // silently. #3846: a planned --concurrent selection uses --nonstop (the
@@ -2550,12 +2675,12 @@ function buildSchema() {
     context: {
       name: 'context',
       type: 'object',
-      description: 'Issue data (number, title, labels, body, state), branch/status data, unreviewed (true only under --unreviewed, #3537: the Review-State Gate is waived for this run; absent otherwise), type ("branch"/"epic"/"standard"), tracker number, framework config, sub-issues, skipped, and processing order. On an epic or branch tracker (#3128): processingOrder is a topological sort of the **Depends on:** graph with declaredOrder (the **Processing Order:** section, else ascending) breaking ties, and dependencyGraph { edges, blockedBy, invalid } carries the graph; a cycle fails the preamble with DEPENDENCY_CYCLE before any status move, and so — under --nonstop only — does a dependency on a skipped qa-required member (DEPENDS_ON_QA_REQUIRED; a warning otherwise). in_review/done members satisfy their dependents. With --concurrent on an epic or branch tracker (#3126): concurrencyPlan { maxAgents, source ("default"|"flag"), groups (number[][] in Processing Order, each at most maxAgents), tail ([{ number, cause, reason }]), members, noGroupReason, worktreeBase { registered, layer, base } } — worktreeBase is present in both cases (#3568): layer names the first settings layer registering the hook (project, project-local, user) or null, and base is "tracker tip" when registered, "sequential fallback" when not; zero groups, every member in the tail and a noGroupReason naming the hook when no settings layer (.claude/settings.json, .claude/settings.local.json, ~/.claude/settings.json) registers the WorktreeCreate hook worktree-create-hook.js; an unreadable or malformed layer warns WORKTREE_HOOK_SETTINGS_UNREADABLE and counts as absent (#3224) — and concurrentRun { steps, total, templates, tasks, specialistNotice } (#3129; specialistNotice, #3501, is the one specialist notice of the run for the parent to report — a string when no specialist was loaded, else null — on both schedules) — the parent\'s step sequence from concurrent-orchestration.js, a worktree spawn request on each group member\'s spawn step whose prompt names the member brief written to .tmp-brief-<N>.md at the root (request.briefPath; the brief is inline only when a write failed, warned BRIEF_WRITE_FAILED — #3280), and one task per member naming its group. A step carries either instruction text or, for the per-member gate steps (gate-tier1, gate-tier2, gate-tier3, gate-outcome), a template id and params: its instruction is templates[template] with each {{key}} replaced by params[key] (instructionOf in concurrent-orchestration.js, #3280). concurrentRun.schedule is "groups" (default --concurrent: fixed groups run to the end in one invocation — each next group follows the previous group\'s merge-back — with one STOP after the run report, a final summary step whose text names every group, each member\'s status and the tail; a hard stop halts with a halt step, #3846) or "rolling" (--nonstop --concurrent, #3274): steps are only what runs first, start names the members started, and stateFile (.tmp-rolling-<tracker>.json) holds the run state — after each member\'s merge-back, and after each batch\'s reports, run `node .claude/scripts/shared/lib/concurrent-orchestration.js next-steps --state <stateFile> [--merged N ...] [--passed N ...]` and execute the steps it prints, until done is true; a member the Review-State Gate stops, or whose worktree cannot be created, is reported with next-steps --stopped N / --not-started N[=<path>] and halts the run. Under "groups" stateFile (.tmp-run-<tracker>.json) holds the run\'s inputs: the review-state-gate and spawn steps name `node .claude/scripts/shared/lib/concurrent-orchestration.js replan --state <stateFile> --stopped N` / `--not-started N[=<path>]` — either halts the run (#3846) — and `replan --state <stateFile> --excluded N` drops a member the selection review gate excluded and carries on (#3269). --no-review turns every Tier 3 reviewer spawn into a review-skip step under --concurrent, and skips the sequential /work review otherwise (#3457); it applies in every mode and sets context.noReview. A resumed run (#3264): concurrencyPlan.finishOnly names members whose Refs #N commits reached the tracker through a merge — each gets a resume-finish step and its remaining steps, never a spawn; concurrencyPlan.held names members with a worktree kept from an earlier run (matched through the run ledger, concurrentRun.ledgerFile = .tmp-concurrent-<tracker>.json, which the record-spawn command in each spawn step onSpawned writes) and heldBehind what depends on them — warned KEPT_WORKTREE with the merge-back command; a wt/* worktree no ledger names is warned UNMATCHED_WORKTREE. A .tmp-wt-* worktree on a wt/* branch that holds nothing — its branch an ancestor of the tracker HEAD, its tree clean, untracked files included — is reclaimable whether the ledger records it or not (#3714): warned RECLAIMABLE_WORKTREE instead of UNMATCHED_WORKTREE or KEPT_WORKTREE, never held, listed in concurrencyPlan.reclaimable ([{ branch, worktreePath, issue, recorded }]), and offered by a reclaim-offer step ahead of every spawn whose accept command is merge-back-gate.js reclaim (decline runs nothing). With --concurrent on a selection (--issues, several #N, or --status — #3681) the batch envelope carries concurrencyPlan and concurrentRun at its top level, built the same way over the workable members (ok, not redirected) in selection order with **Depends on:** edges among them; concurrencyPlan adds tracker (the current branch\'s tracker, the merge-back target) and excluded ([{ number, reason, detail }]: reason "redirect" with the command, or the member\'s error code such as TREE_IN_BATCH). Its concurrentRun.steps open with one selection-review-gate step (step "2b-ii", members in plan order) before any spawn, naming the replan --excluded N command for a member the gate excludes (under the rolling schedule nothing starts before the gate: the only other step is rolling-start, which runs next-steps with --excluded N — #3846). Its state files are keyed <tracker>-selection (.tmp-concurrent-<tracker>-selection.json and the .tmp-run-/.tmp-rolling- files), never a tracker-rooted run\'s. Fewer than two workable members warns CONCURRENT_IGNORED, no open tracker warns CONCURRENT_NO_TRACKER — no plan either way, the members run sequentially; a **Depends on:** cycle among members fails the batch with DEPENDENCY_CYCLE; --nonstop --concurrent runs the rolling schedule as on an epic or branch tracker (#3846); NONSTOP_IGNORED is warned only when --nonstop meets a selection with no concurrent plan.'
+      description: 'Issue data (number, title, labels, body, state), branch/status data, unreviewed (true only under --unreviewed, #3537: the Review-State Gate is waived for this run; absent otherwise), implementation (#3882: how Step 3 implements — { path: "spawn"|"inline", reason: "default"|"inline-flag", notice, requests, verificationMode, specialistNotice }; on the spawn path requests holds one { issue, request, onReturn } per worked issue — the issue itself, or the sub-issue a default-mode epic or branch tracker works next, or every remaining one under --nonstop — each request an idpf-implementer worktree spawn naming its brief at .tmp-brief-<N>.md (inline when the write failed, warned BRIEF_WRITE_FAILED) and carrying no model; --inline gives path inline and no requests; absent when a --concurrent plan owns the run; a session with no Agent tool re-decides inline with concurrent-orchestration.js decideImplementationPath), type ("branch"/"epic"/"standard"), tracker number, framework config, sub-issues, skipped, and processing order. On an epic or branch tracker (#3128): processingOrder is a topological sort of the **Depends on:** graph with declaredOrder (the **Processing Order:** section, else ascending) breaking ties, and dependencyGraph { edges, blockedBy, invalid } carries the graph; a cycle fails the preamble with DEPENDENCY_CYCLE before any status move, and so — under --nonstop only — does a dependency on a skipped qa-required member (DEPENDS_ON_QA_REQUIRED; a warning otherwise). in_review/done members satisfy their dependents. With --concurrent on an epic or branch tracker (#3126): concurrencyPlan { maxAgents, source ("default"|"flag"), groups (number[][] in Processing Order, each at most maxAgents), tail ([{ number, cause, reason }]), members, noGroupReason, worktreeBase { registered, layer, base } } — worktreeBase is present in both cases (#3568): layer names the first settings layer registering the hook (project, project-local, user) or null, and base is "tracker tip" when registered, "sequential fallback" when not; zero groups, every member in the tail and a noGroupReason naming the hook when no settings layer (.claude/settings.json, .claude/settings.local.json, ~/.claude/settings.json) registers the WorktreeCreate hook worktree-create-hook.js; an unreadable or malformed layer warns WORKTREE_HOOK_SETTINGS_UNREADABLE and counts as absent (#3224) — and concurrentRun { steps, total, templates, tasks, specialistNotice } (#3129; specialistNotice, #3501, is the one specialist notice of the run for the parent to report — a string when no specialist was loaded, else null — on both schedules) — the parent\'s step sequence from concurrent-orchestration.js, a worktree spawn request on each group member\'s spawn step whose prompt names the member brief written to .tmp-brief-<N>.md at the root (request.briefPath; the brief is inline only when a write failed, warned BRIEF_WRITE_FAILED — #3280), and one task per member naming its group. A step carries either instruction text or, for the per-member gate steps (gate-tier1, gate-tier2, gate-tier3, gate-outcome), a template id and params: its instruction is templates[template] with each {{key}} replaced by params[key] (instructionOf in concurrent-orchestration.js, #3280). concurrentRun.schedule is "groups" (default --concurrent: fixed groups run to the end in one invocation — each next group follows the previous group\'s merge-back — with one STOP after the run report, a final summary step whose text names every group, each member\'s status and the tail; a hard stop halts with a halt step, #3846) or "rolling" (--nonstop --concurrent, #3274): steps are only what runs first, start names the members started, and stateFile (.tmp-rolling-<tracker>.json) holds the run state — after each member\'s merge-back, and after each batch\'s reports, run `node .claude/scripts/shared/lib/concurrent-orchestration.js next-steps --state <stateFile> [--merged N ...] [--passed N ...]` and execute the steps it prints, until done is true; a member the Review-State Gate stops, or whose worktree cannot be created, is reported with next-steps --stopped N / --not-started N[=<path>] and halts the run. Under "groups" stateFile (.tmp-run-<tracker>.json) holds the run\'s inputs: the review-state-gate and spawn steps name `node .claude/scripts/shared/lib/concurrent-orchestration.js replan --state <stateFile> --stopped N` / `--not-started N[=<path>]` — either halts the run (#3846) — and `replan --state <stateFile> --excluded N` drops a member the selection review gate excluded and carries on (#3269). --no-review turns every Tier 3 reviewer spawn into a review-skip step under --concurrent, and skips the sequential /work review otherwise (#3457); it applies in every mode and sets context.noReview. A resumed run (#3264): concurrencyPlan.finishOnly names members whose Refs #N commits reached the tracker through a merge — each gets a resume-finish step and its remaining steps, never a spawn; concurrencyPlan.held names members with a worktree kept from an earlier run (matched through the run ledger, concurrentRun.ledgerFile = .tmp-concurrent-<tracker>.json, which the record-spawn command in each spawn step onSpawned writes) and heldBehind what depends on them — warned KEPT_WORKTREE with the merge-back command; a wt/* worktree no ledger names is warned UNMATCHED_WORKTREE. A .tmp-wt-* worktree on a wt/* branch that holds nothing — its branch an ancestor of the tracker HEAD, its tree clean, untracked files included — is reclaimable whether the ledger records it or not (#3714): warned RECLAIMABLE_WORKTREE instead of UNMATCHED_WORKTREE or KEPT_WORKTREE, never held, listed in concurrencyPlan.reclaimable ([{ branch, worktreePath, issue, recorded }]), and offered by a reclaim-offer step ahead of every spawn whose accept command is merge-back-gate.js reclaim (decline runs nothing). With --concurrent on a selection (--issues, several #N, or --status — #3681) the batch envelope carries concurrencyPlan and concurrentRun at its top level, built the same way over the workable members (ok, not redirected) in selection order with **Depends on:** edges among them; concurrencyPlan adds tracker (the current branch\'s tracker, the merge-back target) and excluded ([{ number, reason, detail }]: reason "redirect" with the command, or the member\'s error code such as TREE_IN_BATCH). Its concurrentRun.steps open with one selection-review-gate step (step "2b-ii", members in plan order) before any spawn, naming the replan --excluded N command for a member the gate excludes (under the rolling schedule nothing starts before the gate: the only other step is rolling-start, which runs next-steps with --excluded N — #3846). Its state files are keyed <tracker>-selection (.tmp-concurrent-<tracker>-selection.json and the .tmp-run-/.tmp-rolling- files), never a tracker-rooted run\'s. Fewer than two workable members warns CONCURRENT_IGNORED, no open tracker warns CONCURRENT_NO_TRACKER — no plan either way, the members run sequentially; a **Depends on:** cycle among members fails the batch with DEPENDENCY_CYCLE; --nonstop --concurrent runs the rolling schedule as on an epic or branch tracker (#3846); NONSTOP_IGNORED is warned only when --nonstop meets a selection with no concurrent plan.'
     },
     gates: {
       name: 'gates',
       type: 'object',
-      description: 'Boolean gate results: assigned, movedToInProgress, alreadyInProgress, prdTrackerMoved. movedToInProgress reports a real state change — it is false when the issue was already in_progress (see alreadyInProgress), not merely when the move command failed. reopenedFrom (--reopen, #3265) names the In review/Done status the issue was moved back from. moveDeferred { state?, action, reason, prdTracker } (#3259) is present when the Review-State Gate will review or stop, so nothing was moved: state is the review state that deferred it (absent for a tree gate), action is the gate action that deferred it ("review", "stop" or "halt"; always "stop" for a tree gate), reason is the one line to report, and prdTracker is the PRD tracker number the Pre-Work Status Gate moves too, or null. relabeled [{ number, removed, added }] (#3632) is present when an issue the preamble classified stale-reviewed was swapped from reviewed to pending; a failed swap is a RELABEL_FAILED warning instead.'
+      description: 'Boolean gate results: assigned, movedToInProgress, alreadyInProgress, prdTrackerMoved. movedToInProgress reports a real state change — it is false when the issue was already in_progress (see alreadyInProgress), not merely when the move command failed. reopenedFrom (--reopen, #3265) names the In review/Done status the issue was moved back from. moveDeferred { state?, action, reason, prdTracker } (#3259) is present when the Review-State Gate will review or stop, so nothing was moved: state is the review state that deferred it (absent for a tree gate), action is the gate action that deferred it ("review", "stop" or "halt"; always "stop" for a tree gate), reason is the one line to report, and prdTracker is the PRD tracker number the Pre-Work Status Gate moves too, or null. restored [{ number, removed, added }] (#3666) is present when an issue an earlier stale-review swap left on pending, whose body matches its Ready review again, was restored from pending to reviewed; a failed restore is a RESTORE_FAILED warning instead. A stale-reviewed issue keeps its reviewed label: no label write is made for it (#4030).'
     },
     autoTask: {
       name: 'autoTask',
@@ -2608,6 +2733,7 @@ function buildOptions(parsed) {
   if (parsed.concurrent) options.concurrent = true;
   if (parsed.noReview) options.noReview = true;   // #3269
   if (parsed.unreviewed) options.unreviewed = true;   // #3537
+  if (parsed.inline) options.inline = true;   // #3882
   if (parsed.maxAgents !== undefined) {
     options.maxAgents = parsed.maxAgents;
     options.maxAgentsSource = parsed.maxAgentsSource || 'flag';
@@ -2694,6 +2820,7 @@ module.exports = {
   buildAcSectionWarning,
   buildOptions,
   buildConcurrentRun,
+  planImplementation,
   readWorktreeStatesFromGit,
   resolveRunBriefContext,
   decideStartMove,

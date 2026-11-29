@@ -10,5 +10,17 @@
     { "id": "negative", "name": "Negative Test Scenarios", "shortName": "Negative", "description": "Intentionally invalid inputs that should be rejected" }
   ],
   "quickModeCategories": ["nominal", "alternative", "exception"],
+  "scoring": {
+    "description": "Scores /paths --auto gives each generated path (#4001). One scale for all three dimensions; a score the issue content cannot justify is written as the unscored literal, never guessed.",
+    "scale": { "min": 1, "max": 5, "meaning": "1 is the lowest degree of the dimension, 5 the highest" },
+    "unscored": "unscored",
+    "dimensions": [
+      { "id": "feasibility", "abbrev": "F", "meaning": "How likely the path is to be built or handled as described: 1 = unlikely to be handled, 5 = certainly handled by the described design" },
+      { "id": "complexity", "abbrev": "C", "meaning": "How much work handling or testing the path takes: 1 = trivial, 5 = substantial new work or hard-to-reach test setup" },
+      { "id": "value", "abbrev": "V", "meaning": "How much the path matters to users or to correctness: 1 = cosmetic, 5 = a user-visible failure or a correctness defect if missed" }
+    ],
+    "format": " — F:{feasibility} C:{complexity} V:{value}",
+    "pattern": " — F:(\\d+|unscored) C:(\\d+|unscored) V:(\\d+|unscored)$"
+  },
   "fromCodeHint": "Tip: This is an enhancement. If there's existing code, try:\n  /paths #N --from-code src/feature/"
 }

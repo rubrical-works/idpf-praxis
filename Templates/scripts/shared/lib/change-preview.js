@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  * @description Compose the AskUserQuestion preview for a proposed change as summary, then AFTER, then BEFORE: the whole change within the line budget, or AFTER clipped and BEFORE kept as one clipped line plus the complete change in a scratch file outside the repository root (#3859, #3848, #3909).
  *
  * change-preview.js

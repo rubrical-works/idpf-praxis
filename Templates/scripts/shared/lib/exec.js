@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  * @description Timed child-process wrappers. Exports execTimed(), execTimedAsync(), execFileTimed(), execFileTimedAsync() and withTimeout() — every spawn under shared/ routes through one of these so a hung gh/git call fails with ETIMEDOUT instead of blocking the workflow forever.
  * @checksum sha256:placeholder
  *
@@ -44,6 +44,7 @@
 // the suite at import time, before a single test ran. A helper should not
 // explode on load over a function it may never call.
 const cp = require('child_process');
+const os = require('os');
 const { promisify } = require('util');
 
 let _execAsync = null;
@@ -77,6 +78,22 @@ function withTimeout(options = {}) {
 }
 
 /**
+ * Resolve a kill signal to its name — Node reports `err.signal` by name even
+ * when the spawn was given a number.
+ *
+ * @param {string|number} [signal] - Signal name or number
+ * @returns {string} The signal name; SIGTERM (Node's default) when none is given
+ */
+function signalName(signal) {
+  if (signal == null) return 'SIGTERM';
+  if (typeof signal === 'number') {
+    const found = Object.entries(os.constants.signals).find(([, n]) => n === signal);
+    return found ? found[0] : String(signal);
+  }
+  return signal;
+}
+
+/**
  * Normalize a spawn error so a timeout always carries `code: 'ETIMEDOUT'`.
  *
  * Detection differs by form. Sync spawns already set the code, so they pass
@@ -84,14 +101,26 @@ function withTimeout(options = {}) {
  * signal is what identifies them — checked together with `killed` so an ordinary
  * non-zero exit is never relabeled as a hang.
  *
+ * A kill that carries a code of its own is not a timeout: Node's async exec
+ * also kills with the same signal on a maxBuffer overflow
+ * (`ERR_CHILD_PROCESS_STDIO_MAXBUFFER`) or an abort (`ABORT_ERR`), and
+ * relabeling those ETIMEDOUT would misclassify them for every caller that
+ * branches on the code (#4031). Only a code-less kill is read as a timeout.
+ *
+ * The signal compared is the spawn's effective `killSignal`, not a hardcoded
+ * SIGTERM: a caller passing `killSignal: 'SIGKILL'` has its timeout kill
+ * reported with that signal. Node accepts a numeric killSignal too, while
+ * `err.signal` is always a name, so a number is resolved to its name first.
+ *
  * @param {Error} err - Error thrown/rejected by child_process
  * @param {string} label - Command shown in the message
  * @param {number} timeoutMs - Budget that was applied
+ * @param {string|number} [killSignal='SIGTERM'] - Signal the spawn kills with
  * @returns {Error} The same error, annotated when it was a timeout
  */
-function normalizeTimeoutError(err, label, timeoutMs) {
+function normalizeTimeoutError(err, label, timeoutMs, killSignal) {
   const timedOut = err.code === 'ETIMEDOUT' ||
-    (err.killed === true && err.signal === 'SIGTERM');
+    (err.code == null && err.killed === true && err.signal === signalName(killSignal));
   if (!timedOut) return err;
   err.code = 'ETIMEDOUT';
   err.timeout = timeoutMs;
@@ -116,7 +145,7 @@ function execTimed(command, options = {}) {
   try {
     return cp.execSync(command, opts);
   } catch (err) {
-    throw normalizeTimeoutError(err, command, opts.timeout);
+    throw normalizeTimeoutError(err, command, opts.timeout, opts.killSignal);
   }
 }
 
@@ -133,7 +162,7 @@ async function execTimedAsync(command, options = {}) {
   try {
     return await execAsync(command, opts);
   } catch (err) {
-    throw normalizeTimeoutError(err, command, opts.timeout);
+    throw normalizeTimeoutError(err, command, opts.timeout, opts.killSignal);
   }
 }
 
@@ -151,7 +180,7 @@ function execFileTimed(file, args = [], options = {}) {
   try {
     return cp.execFileSync(file, args, opts);
   } catch (err) {
-    throw normalizeTimeoutError(err, `${file} ${args.join(' ')}`.trim(), opts.timeout);
+    throw normalizeTimeoutError(err, `${file} ${args.join(' ')}`.trim(), opts.timeout, opts.killSignal);
   }
 }
 
@@ -169,7 +198,7 @@ async function execFileTimedAsync(file, args = [], options = {}) {
   try {
     return await execFileAsync(file, args, opts);
   } catch (err) {
-    throw normalizeTimeoutError(err, `${file} ${args.join(' ')}`.trim(), opts.timeout);
+    throw normalizeTimeoutError(err, `${file} ${args.join(' ')}`.trim(), opts.timeout, opts.killSignal);
   }
 }
 

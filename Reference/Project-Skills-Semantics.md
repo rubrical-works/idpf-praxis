@@ -17,6 +17,7 @@
 |---|---|---|
 | `disable-model-invocation: true` | `ci-cd-pipeline-design`, `command-spec-audit`, `drawio-generation`, `error-handling-patterns`, `tdd-*` (6) | **None** |
 | No `disable-model-invocation` | `code-path-discovery`, `common-errors`, `electron-development`, `engage-exocortex`, `test-writing-patterns` | **All** |
+`drawio-generation` (observed above) remains an optional skill in idpf-praxis-skills; since #4024 no command loads it — `/create-prd` uses `mermaid-uml`, and `/mockups` writes no `.drawio.svg`.
 **Establishes:** absence of `disable-model-invocation: true` tracks invocability exactly, in both directions. **Refutes:** `defaultSkill: true` does not gate inclusion — `command-spec-audit` carries it and is *not* invocable; `code-path-discovery` and `electron-development` carry neither flag and *are*. `electron-development` now surfaces normally, so the original observation no longer reproduces.
 **Upstream-owned:** `defaultSkill` governs auto-install, not invocation. The frontmatter rules live in `idpf-skills-dev`; this note records observed behavior, it does not define it.
 ## Related

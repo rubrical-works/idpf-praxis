@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  * @description Build the spawn request for one idpf-issue-reviewer: specialist, domains and absolute frameworkPath in the brief (#3501)
  *
  * Concurrent /review-issue (#3199) dispatches one reviewer per issue. A
@@ -119,15 +119,15 @@ function buildWorkReviewRequest({ issue, root, repo, stale = false }) {
 }
 
 const REVIEWER_ROLE = 'idpf-issue-reviewer';
-const REVIEWER_MODEL = 'sonnet';
 
 /**
  * The spawn requests for a concurrent /review-issue run (#3805): one reviewer
- * per issue, each on Sonnet. With the `idpf-issue-reviewer` type absent, each
- * request is `general-purpose` with `model: "sonnet"` — the model the role
- * definition would have set — and `fallbackNotice` reports the fallback once
- * for the run, not per request. A typed request carries `model` too, so a
- * runtime not-found re-spawn (`subagent-fallback.js`) keeps it.
+ * per issue. No request carries a `model` (#4044): a `model` on the spawn
+ * would override the agent definition, so the definition's `model:` line
+ * decides the reviewer's model. With the `idpf-issue-reviewer` type absent,
+ * each request is `general-purpose` and runs on the default subagent model,
+ * since no definition exists to supply one; `fallbackNotice` reports the
+ * fallback once for the run, not per request.
  *
  * @param {object} input
  * @param {number[]} input.issues
@@ -142,7 +142,7 @@ const REVIEWER_MODEL = 'sonnet';
 function planIssueReviewerDispatch({ issues, root, repo, flags = [], reviewMode, answers, typeAvailable }) {
   const available = typeof typeAvailable === 'boolean' ? typeAvailable : fallbackReason(REVIEWER_ROLE, root) === 'not-registered';
   const requests = [...new Set(issues)].map((issue) => {
-    const request = { ...buildIssueReviewerRequest({ issue, root, repo, flags, reviewMode, answers }), model: REVIEWER_MODEL };
+    const request = buildIssueReviewerRequest({ issue, root, repo, flags, reviewMode, answers });
     if (available) return request;
     const { onNotFound, ...rest } = request;
     return { ...rest, subagent_type: 'general-purpose' };

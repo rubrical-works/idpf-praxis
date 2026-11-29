@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  * measure-wiring.js
  *
  * Self-wiring for `/idpf-measure` (#2794): registers the PostToolUse tap on
@@ -254,8 +254,46 @@ function unwire(root, opts) {
   }
 }
 
+/**
+ * The warning `--start` gives when `wire` CREATED the settings file (#4037).
+ *
+ * Observed: a settings file created mid-session collected no events across a
+ * long run. Whether Claude Code loads hooks from a settings file that did not
+ * exist at session start is not established here, so the wording says "may".
+ * A file that already existed (modified, or already wired) gets no warning.
+ *
+ * The wording claims only what `created` shows: the file was absent when
+ * `--start` ran. It does NOT show the file was absent at session start — a
+ * --start, --stop (which deletes a created file), --start cycle in one session
+ * creates it twice although it existed at session start the second time.
+ *
+ * @param {{created: boolean, alreadyWired?: boolean}} w  `wire`'s result.
+ * @returns {string|null}
+ */
+function createdWarning(w) {
+  if (!w || w.created !== true || w.alreadyWired) return null;
+  return `--start created ${SETTINGS_RELPATH}, which did not exist when --start ran. `
+    + 'If it was also absent when this session started, Claude Code may not load hooks from it, '
+    + 'so collection may not begin until the session is restarted. Run a tool call and check '
+    + '--report before the run you want to measure; if it shows no events, restart the session '
+    + 'and measure then.';
+}
+
+/**
+ * The empty-log hint `--stop` and `--report` give when the marker records that
+ * `--start` created the settings file (#4037), in place of the generic one.
+ */
+const CREATED_EMPTY_LOG_HINT = [
+  `No events were collected. --start created ${SETTINGS_RELPATH}, which did not`,
+  'exist when --start ran. If it was also absent when this session started,',
+  'Claude Code may not have loaded hooks from it — the likely cause. Restart the',
+  'session after --start, then run what you want to measure.',
+];
+
 module.exports = {
   SETTINGS_RELPATH,
+  createdWarning,
+  CREATED_EMPTY_LOG_HINT,
   TAP_MATCHER,
   TAP_EVENT,
   TAP_COMMAND,

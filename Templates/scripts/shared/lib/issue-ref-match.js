@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  *
  * Boundary-anchored issue-reference matching and name-status parsing (#2467).
  *
@@ -24,6 +24,7 @@
  * only the packages declared in framework-manifest.json runtimeNpmDependencies.
  */
 
+const { execFileSync } = require('child_process');
 const { unquoteGitPath } = require('./git-path.js');
 
 /**
@@ -154,6 +155,125 @@ function collectTouchedPaths(raw) {
   return [...seen];
 }
 
+/**
+ * The in-process twin of `issueRefGrepPattern()` (#4028).
+ *
+ * Same options, same keyword validation, same per-alternative trailing
+ * boundary — so a caller that already holds commit messages can bucket them
+ * itself instead of spawning one `git log --grep` per issue. Equivalence with
+ * the BRE: git greps a message line by line, `\([^0-9]\|$\)` is "a non-digit
+ * or end of line", and `(?![0-9])` is the same condition; the pattern holds
+ * no newline, so applying it to a whole message cannot match across lines.
+ * Case-sensitive, like git's default `--grep`.
+ *
+ * @param {number|string} issueNumber
+ * @param {{ keyword?: string|null, keywords?: string[] }} [options]
+ * @returns {RegExp}
+ */
+function issueRefRegExp(issueNumber, options = {}) {
+  // Validates the number and the keywords exactly as the git form does.
+  issueRefGrepPattern(issueNumber, options);
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const { keywords } = options;
+  if (Array.isArray(keywords) && keywords.length > 0) {
+    return new RegExp(keywords.map(kw => `${esc(kw)} #${issueNumber}(?![0-9])`).join('|'));
+  }
+  const keyword = options.keyword === undefined ? 'Refs' : options.keyword;
+  const prefix = keyword ? `${esc(keyword)} ` : '';
+  return new RegExp(`${prefix}#${issueNumber}(?![0-9])`);
+}
+
+/** The keywords that constitute attribution in /done Step 1b. */
+const ATTRIBUTION_KEYWORDS = ['Refs', 'Fixes', 'Closes'];
+
+/**
+ * Output ceiling for the one-pass history read (#4028). Node's default
+ * `maxBuffer` is 1 MB; this repository's full `--all --name-only` history was
+ * 5,090,164 bytes over 6,524 commits on 2026-11-28, so the default would kill
+ * the spawn. 256 MB leaves two orders of magnitude of headroom.
+ */
+const ATTRIBUTION_MAX_BUFFER = 256 * 1024 * 1024;
+
+/** A whole-history read is seconds, not milliseconds (#2469 bound). */
+const ATTRIBUTION_TIMEOUT_MS = 120000;
+
+function defaultRunGit(args, cwd) {
+  return execFileSync('git', args, {
+    cwd: cwd || process.cwd(),
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    maxBuffer: ATTRIBUTION_MAX_BUFFER,
+    timeout: ATTRIBUTION_TIMEOUT_MS,
+  });
+}
+
+/**
+ * /done Step 1b's attribution for a whole issue set, from ONE `git log` (#4028).
+ *
+ * Replaces, per issue, `git log --all --grep=<issueRefGrepPattern(N,
+ * {keywords:[Refs,Fixes,Closes]})> --no-merges` followed by one
+ * `git show --name-only` per selected commit — 154 spawns for a 39-issue
+ * `/done --all`. The selection is the same: `--all`, `--no-merges`, keyworded
+ * and boundary-anchored through `issueRefRegExp()`, so `#245` never selects a
+ * `#2453` commit. This is ATTRIBUTION; `done-verify.js`'s keyword-less
+ * confirmation selection (#2753) is a different question and is not this.
+ *
+ * NEVER THROWS: a git failure is `{ ok: false, error, issues: {} }`.
+ *
+ * @param {{ issues: Array<number|string>, cwd?: string, runGit?: Function,
+ *   keywords?: string[] }} opts
+ * @returns {{ ok: boolean, error?: string, commitsScanned?: number,
+ *   issues: Object<string, { shas: string[], files: string[] }> }}
+ *   `shas` latest first (git log order); `files` the sorted, de-duplicated
+ *   union of the paths those commits touched, unquoted (#3382).
+ */
+function attributeCommitsToIssues(opts = {}) {
+  const runGit = typeof opts.runGit === 'function' ? opts.runGit : defaultRunGit;
+  const keywords = Array.isArray(opts.keywords) && opts.keywords.length > 0 ? opts.keywords : ATTRIBUTION_KEYWORDS;
+  const fail = (e) => ({ ok: false, error: String((e && e.message) || e).split('\n')[0], issues: {} });
+
+  // Input is validated inside the NEVER-THROWS contract too: a non-array
+  // `issues` or a non-numeric member is an ok:false result, decided before
+  // any git spawn, never a TypeError escaping to the caller.
+  const given = opts.issues === undefined || opts.issues === null ? [] : opts.issues;
+  if (!Array.isArray(given)) return fail(new TypeError(`issues must be an array, got ${typeof given}`));
+  let issues;
+  let matchers;
+  try {
+    issues = [...new Set(given.map(String))];
+    matchers = issues.map(n => [n, issueRefRegExp(n, { keywords })]);
+  } catch (e) {
+    return fail(e);
+  }
+
+  let raw;
+  try {
+    raw = runGit(['log', '--all', '--no-merges', '--format=%x1e%H%x1f%B%x1f', '--name-only'], opts.cwd);
+  } catch (e) {
+    return fail(e);
+  }
+
+  const buckets = new Map(issues.map(n => [n, { shas: [], files: new Set() }]));
+  let commitsScanned = 0;
+  for (const record of String(raw || '').split('\x1e')) {
+    if (!record.trim()) continue;
+    const [sha, message = '', fileBlock = ''] = record.split('\x1f');
+    commitsScanned += 1;
+    const hits = matchers.filter(([, re]) => re.test(message));
+    if (hits.length === 0) continue;
+    const files = fileBlock.split(/\r?\n/).map(f => f.trim()).filter(Boolean).map(unquoteGitPath);
+    for (const [n] of hits) {
+      const b = buckets.get(n);
+      b.shas.push(sha.trim());
+      for (const f of files) b.files.add(f);
+    }
+  }
+
+  const result = {};
+  for (const [n, b] of buckets) result[n] = { shas: b.shas, files: [...b.files].sort() };
+  return { ok: true, commitsScanned, issues: result };
+}
+
 function assertIssueNumber(issueNumber) {
   const s = String(issueNumber);
   if (!/^[0-9]+$/.test(s)) {
@@ -161,9 +281,36 @@ function assertIssueNumber(issueNumber) {
   }
 }
 
+/**
+ * CLI (#4028): `node issue-ref-match.js attribution --issues N,N,...` writes
+ * one `attributeCommitsToIssues()` JSON document. Exit 1 only for bad
+ * arguments; a git failure is the `ok: false` document with exit 0, because
+ * /done Step 1b is non-blocking.
+ */
+function main(argv, deps = {}) {
+  const out = deps.out || process.stdout;
+  const at = argv.indexOf('--issues');
+  const issues = at >= 0
+    ? String(argv[at + 1] || '').split(',').map(s => s.trim()).filter(s => /^[0-9]+$/.test(s) && Number(s) > 0)
+    : [];
+  if (argv[0] !== 'attribution' || issues.length === 0) {
+    out.write(`${JSON.stringify({ ok: false, error: 'usage: issue-ref-match.js attribution --issues <N,N,...>' })}\n`);
+    return 1;
+  }
+  out.write(`${JSON.stringify(attributeCommitsToIssues({ issues, cwd: deps.cwd, runGit: deps.runGit }), null, 2)}\n`);
+  return 0;
+}
+
+if (require.main === module) process.exitCode = main(process.argv.slice(2));
+
 module.exports = {
   issueRefGrepPattern,
+  issueRefRegExp,
   bodyMentionsIssue,
   parseNameStatusLine,
-  collectTouchedPaths
+  collectTouchedPaths,
+  attributeCommitsToIssues,
+  ATTRIBUTION_KEYWORDS,
+  ATTRIBUTION_MAX_BUFFER,
+  main
 };

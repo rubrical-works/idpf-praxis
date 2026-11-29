@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  * test-runner.js — suite resolution, scoped routing, sweep sets, run
  * classification (#2852).
  *
@@ -511,8 +511,12 @@ function resolveSuites(cwd = process.cwd()) {
  *   `sparse` (#3856) states whether the worktree is a sparse checkout; with
  *   `inWorktree`, a `wholeRepo` suite is deferred as exclusive (source
  *   `whole-repo`) unless `sparse` is `false`.
+ *   `exists` (#4034) says whether a changed file is still present; a deleted
+ *   one is left out of every placeholder expansion, and a suite whose every matched
+ *   file was deleted is listed in `selectedNone` instead of run. Absent,
+ *   every changed file is taken as present.
  */
-function scopedInvocations({ suites = [], changedFiles = [], inWorktree = false, sparse, selections, selectionTier = 'scoped', platform = process.platform } = {}) {
+function scopedInvocations({ suites = [], changedFiles = [], inWorktree = false, sparse, selections, selectionTier = 'scoped', platform = process.platform, exists = () => true } = {}) {
   assertTier(selectionTier);
   const runs = [];
   const warnings = [];
@@ -616,11 +620,24 @@ function scopedInvocations({ suites = [], changedFiles = [], inWorktree = false,
       chunks = [{ command: suite.full, files }];
     } else {
       const template = scoped.command || suite.full;
+      // #4034: a deleted file is still in the touched set, but a command
+      // handed a missing path fails on the path itself (eslint exits 2). It
+      // is left out of every narrowing placeholder ({files}, {dir}, {stem},
+      // {package}); a suite whose every matched file was deleted selects
+      // nothing — named, never a pass, never run.
+      const present = PLACEHOLDER_RE.test(template) ? files.filter((f) => exists(f)) : files;
+      if (present.length === 0) {
+        selectedNone.push({
+          suiteId: suite.id, report: 'selected none', reason: 'every changed file this suite matches was deleted',
+          verdict: 'selected none — ran nothing, not a pass',
+        });
+        continue;
+      }
       // A template expanding no placeholder runs the whole suite whatever
       // changed — the Merge-Back Review Gate defers such a run (#3159).
       narrowed = PLACEHOLDER_RE.test(template);
       try {
-        chunks = expandChunked(template, files, platform);
+        chunks = expandChunked(template, present, platform);
       } catch (err) {
         // `notRun` is the structured record consumers read (#3175); the
         // warning is for display and its wording is not a contract.
@@ -660,7 +677,7 @@ function scopedInvocations({ suites = [], changedFiles = [], inWorktree = false,
     scopedSkipped,
     manualOnly,
     warnings,
-    ...(selectionAware ? { selectedNone } : {}),
+    ...(selectionAware || selectedNone.length > 0 ? { selectedNone } : {}),
   };
 }
 
@@ -739,12 +756,25 @@ function selectedRun(suite, result, changedFiles, platform, tier = 'scoped') {
  * took: unstated or `true` runs them once on the tracker; `false` leaves them
  * to the members, which ran them in place.
  *
+ * `exists` (or, without it, `root` checked on disk) leaves a deleted changed
+ * file out of every placeholder expansion (#4034), as scopedInvocations does;
+ * a suite whose every matched file was deleted is in `selectedNone` and a
+ * warning, never in the unmatched lists. Neither given, every file is present.
+ *
  * @returns {{runs: object[], collapsed: object[], serial: true, manualOnly: string[],
- *   invalid: object[], scopedSkipped: object[], unmatchedExclusive: string[],
+ *   invalid: object[], scopedSkipped: object[], selectedNone?: object[], unmatchedExclusive: string[],
  *   unmatchedCannotNarrow: string[], warnings: string[]}}
  */
-function deferredInvocations({ suites = [], changedFiles = [], cannotNarrow = [], sparse } = {}) {
+function deferredInvocations({ suites = [], changedFiles = [], cannotNarrow = [], sparse, exists, root } = {}) {
   const { exclusive, parallel, invalid, manualOnly, warnings } = partitionByConcurrency(suites, { sparse });
+  // #4034: the group's changed files include paths a member deleted; on the
+  // tracker they are absent, and a placeholder command handed one fails on
+  // the path itself. `exists` decides, else `root` is checked on disk.
+  if (typeof exists !== 'function' && typeof root === 'string') {
+    const fs = require('fs');
+    const path = require('path');
+    exists = (f) => fs.existsSync(path.join(root, f));
+  }
 
   const narrowIds = [...new Set(cannotNarrow)];
   const unknown = narrowIds.filter((id) => !parallel.some((s) => s.id === id));
@@ -753,15 +783,19 @@ function deferredInvocations({ suites = [], changedFiles = [], cannotNarrow = []
   }
   const narrowSuites = parallel.filter((s) => narrowIds.includes(s.id));
 
-  const scoped = scopedInvocations({ suites: exclusive, changedFiles });
-  const late = scopedInvocations({ suites: narrowSuites, changedFiles });
+  const scoped = scopedInvocations({ suites: exclusive, changedFiles, exists });
+  const late = scopedInvocations({ suites: narrowSuites, changedFiles, exists });
   const ran = new Set([...scoped.runs, ...late.runs].flatMap((r) => r.suiteIds));
   // #3300: a suite its own `onScoped: 'skip'` declaration skipped matched —
   // reported as skipped, never as unmatched (every shipped e2e harness).
   // Also a warning, so the merge-back step — which names every warning — names it.
   const scopedSkipped = [...scoped.scopedSkipped, ...late.scopedSkipped];
-  const accounted = new Set([...ran, ...scopedSkipped.map((s) => s.suiteId)]);
+  // #4034: a suite whose every matched file was deleted matched — it selected
+  // nothing, so it is named there, never as unmatched.
+  const selectedNone = [...(scoped.selectedNone || []), ...(late.selectedNone || [])];
+  const accounted = new Set([...ran, ...scopedSkipped.map((s) => s.suiteId), ...selectedNone.map((s) => s.suiteId)]);
   for (const s of scopedSkipped) warnings.push(`Suite "${s.suiteId}" matched and was not run: ${s.reason}.`);
+  for (const s of selectedNone) warnings.push(`Suite "${s.suiteId}" matched and was not run: ${s.reason} — ${s.verdict}.`);
   return {
     runs: [...scoped.runs, ...late.runs],
     collapsed: [...scoped.collapsed, ...late.collapsed],
@@ -769,6 +803,7 @@ function deferredInvocations({ suites = [], changedFiles = [], cannotNarrow = []
     manualOnly,
     invalid,
     scopedSkipped,
+    ...(selectedNone.length > 0 ? { selectedNone } : {}),
     unmatchedExclusive: exclusive.map((s) => s.id).filter((id) => !accounted.has(id)),
     unmatchedCannotNarrow: narrowSuites.map((s) => s.id).filter((id) => !accounted.has(id)),
     warnings: [...warnings, ...scoped.warnings, ...late.warnings],
@@ -1144,7 +1179,11 @@ function scopedPlan({ root = process.cwd(), changedFiles = [], runSelector, plat
       ...(result.spawnError ? { spawnError: result.spawnError } : {}),
     });
   }
-  const scoped = scopedInvocations({ suites: resolved.suites, changedFiles: files, selections, platform });
+  // #4034: a changed file absent from the root was deleted by the change.
+  const fs = require('fs');
+  const path = require('path');
+  const exists = (f) => fs.existsSync(path.join(root, f));
+  const scoped = scopedInvocations({ suites: resolved.suites, changedFiles: files, selections, platform, exists });
   return {
     ok: true,
     tier: 'scoped',

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  * @description Analyze interdependence between multiple issues.
  * Detects overlap, ordering dependencies, conflicts, and shared criteria
  * using config-driven evaluation dimensions.
@@ -20,8 +20,14 @@ const { scanCheckboxes } = require('./lib/checkbox-scan.js');
 const { parseDeclaredScope, matchesAny } = require('./scope-drift-check.js');
 const { loadConcurrency } = require('./lib/derived-artifacts.js');
 const { resolveIssueType } = require('./lib/issue-type.js');
+// The **Depends on:** parser /work orders by (#3128), reused for Step 3a (#4004).
+const { parseDependsOn } = require('./lib/depends-on.js');
 
 const CONFIG_PATH = path.resolve(__dirname, '../../metadata/review-interdependence.json');
+
+// Per-call bound on fetchIssueFromGh's `gh issue view` (#4004), the 30 s the
+// other shared gh readers use (ci-watch.js, push-ride-alongs.js).
+const GH_FETCH_TIMEOUT_MS = 30000;
 
 // Mirrors declaredScope.creationTerms in review-interdependence.json (#2622).
 // Held in code as well as config because an empty term list does not fail — it
@@ -166,6 +172,43 @@ function detectOverlap(issues, tokens, config) {
   return findings;
 }
 
+// Issue types that are never a fix, whatever their title or body says (#4003).
+// An enhancement body routinely mentions "bug" or "fixed"; reading that as a
+// fix made both sides of a bug/enhancement pair fixes, so no order was derived.
+const NEVER_FIX_TYPES = new Set(['enhancement', 'story', 'epic', 'proposal', 'prd', 'test-plan']);
+
+/**
+ * Whether an issue counts as a fix for the fix-first ordering pattern (#4003).
+ *
+ * The type decides first: `bug` is a fix, a NEVER_FIX_TYPES type is not. Only
+ * an issue whose type says nothing (`generic`, absent) falls back to the text,
+ * and then a fixFirst term must match as a word, optionally inflected (`fixes`,
+ * `crashed`, `errors` still count) — a word that merely contains a term
+ * (`prefix`, `debug`, `fixture`) no longer does. refactorFirst, schemaFirst and
+ * removeAfter keep their substring matching (out of scope for #4003).
+ *
+ * @param {{type?: string}} issue
+ * @param {string} text - lowercased title + body
+ * @param {string[]} terms - fixFirst terms
+ * @returns {boolean}
+ */
+function isFixIssue(issue, text, terms) {
+  const type = issue && issue.type;
+  if (type === 'bug') return true;
+  if (NEVER_FIX_TYPES.has(type)) return false;
+  return terms.some(t => wholeWord(t).test(text));
+}
+
+/**
+ * A case-insensitive matcher for one term as a word, regex-escaped, allowing
+ * the regular inflections (s, es, d, ed, ing) so `fixes` and `crashed` match
+ * while `fixture` and `prefix` do not.
+ */
+function wholeWord(term) {
+  const escaped = String(term).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp('\\b' + escaped + '(?:s|es|d|ed|ing)?\\b', 'i');
+}
+
 /**
  * Detect ordering dependencies between issue pairs.
  */
@@ -211,8 +254,8 @@ function detectOrdering(issues, tokens, config) {
 
       // Fix-first pattern
       const fixTerms = patterns.fixFirst || [];
-      const aFixes = issues[i].type === 'bug' || fixTerms.some(t => textA.includes(t));
-      const bFixes = issues[j].type === 'bug' || fixTerms.some(t => textB.includes(t));
+      const aFixes = isFixIssue(issues[i], textA, fixTerms);
+      const bFixes = isFixIssue(issues[j], textB, fixTerms);
 
       if (aFixes && !bFixes && (sharedFiles.length > 0 || sharedWords.length >= 3)) {
         findings.push({
@@ -464,6 +507,9 @@ function detectDeclaredScopeOrdering(issues, config) {
         findings.push({
           dimension: 'ordering',
           source: 'declared-scope',
+          // No derived direction: computeSuggestedOrder must not read the
+          // numeric order of `issues` as a precedence (#4003).
+          directional: false,
           issues: [issues[i].number, issues[j].number],
           severity,
           evidence: `#${issues[i].number} and #${issues[j].number} both declare ${pathList} — collision on declared scope, no directional signal (order shown is the numeric tie-break, not a derived dependency)`
@@ -474,30 +520,105 @@ function detectDeclaredScopeOrdering(issues, config) {
   return findings;
 }
 
+// ─── Declared Dependencies (#4004) ───
+
+/**
+ * Read each member's `**Depends on:**` line and split its references into
+ * dependencies on other members and dependencies outside the reviewed set.
+ *
+ * Parsed by depends-on.js — the parser `/work` orders by (#3128) — so the
+ * review and the work order read the same line the same way. Parsed without a
+ * member set, so an outside reference is an edge here rather than a
+ * `non-member` rejection; the split against the set happens below.
+ *
+ * @param {Array<{number: number, body?: string}>} issues - sorted by number
+ * @param {object} config
+ * An entry that cannot be read — malformed (`#abc`, `Story 1.1`, a bare
+ * number), an empty value or a self-reference — yields no edge and is carried
+ * in `unreadable` (#4015): dropping it would make an unreadable dependency
+ * look like none, the rule depends-on.js states.
+ *
+ * @returns {{ findings: Array<object>, external: Array<{issue: number, dependsOn: number}>, unreadable: Array<{issue: number, entry: string, reason: string}> }}
+ */
+function detectDeclaredDependencies(issues, config) {
+  const severity = (config.dimensions.ordering && config.dimensions.ordering.severity) || 'info';
+  const members = new Set(issues.map(i => i.number));
+  const findings = [];
+  const external = [];
+  const unreadable = [];
+  for (const issue of issues) {
+    const parsed = parseDependsOn(issue.body || '', { self: issue.number });
+    for (const bad of parsed.invalid) {
+      unreadable.push({ issue: issue.number, entry: bad.entry, reason: bad.reason });
+    }
+    for (const dep of parsed.edges) {
+      if (members.has(dep)) {
+        findings.push({
+          dimension: 'ordering',
+          source: 'declared',
+          issues: [dep, issue.number],
+          severity,
+          evidence: `#${issue.number} declares **Depends on:** #${dep} — #${dep} should precede #${issue.number}`
+        });
+      } else {
+        external.push({ issue: issue.number, dependsOn: dep });
+      }
+    }
+  }
+  return { findings, external, unreadable };
+}
+
 /**
  * Compute suggested ordering from ordering findings.
- * Uses a simple topological hint: issues that should come first appear earlier.
+ *
+ * Declared dependencies (`source: 'declared'`, #4004) are hard constraints: the
+ * order is a topological sort over them, so no inferred signal can put a member
+ * ahead of an issue it declares it depends on. Among the members free to go
+ * next, inferred signals rank them — more "precedes" entries first — with the
+ * issue number breaking ties. A declared cycle leaves no member ready: the
+ * inferred ranking picks one to break it, and the cycle's remaining edges are
+ * honored after it, so every member is placed exactly once.
  */
 function computeSuggestedOrder(issues, orderingFindings) {
   const issueNums = issues.map(i => i.number);
   if (orderingFindings.length === 0) return issueNums;
 
-  // Build precedence map: precedes[a] = set of issues a should come before
+  // Inferred precedence map: precedes[a] = set of issues a should come before
   const precedes = {};
+  // Declared constraints: blockers[b] = members that must precede b
+  const blockers = {};
+  for (const n of issueNums) blockers[n] = new Set();
   for (const f of orderingFindings) {
-    if (f.issues.length >= 2) {
-      const first = f.issues[0];
-      if (!precedes[first]) precedes[first] = new Set();
-      precedes[first].add(f.issues[1]);
+    // A collision with no derived direction lists its issues in numeric order;
+    // counting that as a precedence ties it against a real one (#4003).
+    if (f.directional === false) continue;
+    if (f.issues.length < 2) continue;
+    const [first, second] = f.issues;
+    if (f.source === 'declared') {
+      if (blockers[second] && first !== second) blockers[second].add(first);
+      continue;
     }
+    if (!precedes[first]) precedes[first] = new Set();
+    precedes[first].add(second);
   }
 
-  // Sort: issues with more "precedes" entries come first
-  return [...issueNums].sort((a, b) => {
+  const rank = (a, b) => {
     const aScore = precedes[a] ? precedes[a].size : 0;
     const bScore = precedes[b] ? precedes[b].size : 0;
     return bScore - aScore || a - b; // Tie-break by issue number
-  });
+  };
+
+  const order = [];
+  const placed = new Set();
+  while (order.length < issueNums.length) {
+    const ready = issueNums.filter(n => !placed.has(n) && [...blockers[n]].every(b => placed.has(b)));
+    // A declared cycle leaves nothing ready: rank what remains instead.
+    const pool = ready.length > 0 ? ready : issueNums.filter(n => !placed.has(n));
+    const next = pool.sort(rank)[0];
+    order.push(next);
+    placed.add(next);
+  }
+  return order;
 }
 
 /**
@@ -560,7 +681,9 @@ function analyzeInterdependence(issues, opts = {}) {
     return {
       issues: (issues || []).map(i => i.number),
       findings: [],
-      suggestedOrder: (issues || []).map(i => i.number)
+      suggestedOrder: (issues || []).map(i => i.number),
+      externalDependencies: [],
+      unreadableDependencies: []
     };
   }
 
@@ -594,6 +717,10 @@ function analyzeInterdependence(issues, opts = {}) {
   // deployed project on an older config file gains the dimension rather than
   // silently losing the collision detection it was added for.
   findings.push(...detectDeclaredScopeOrdering(sorted, config));
+  // Declared **Depends on:** (#4004). Always read: it is the author's own
+  // statement of order, not an inference a project might tune off.
+  const declared = detectDeclaredDependencies(sorted, config);
+  findings.push(...declared.findings);
 
   // Compute suggested order
   const orderingFindings = findings.filter(f => f.dimension === 'ordering');
@@ -602,7 +729,14 @@ function analyzeInterdependence(issues, opts = {}) {
   return {
     issues: sorted.map(i => i.number),
     findings,
-    suggestedOrder
+    suggestedOrder,
+    // Each member's dependency on an issue outside the reviewed set (#4004).
+    // Not a finding — no pair inside the set is involved — and its state needs
+    // a fetch, which runInterdependenceStep does.
+    externalDependencies: declared.external,
+    // Each member's **Depends on:** entry that could not be read (#4015): no
+    // edge, but named, so the member never reads as having no dependency.
+    unreadableDependencies: declared.unreadable
   };
 }
 
@@ -670,20 +804,56 @@ function selectInterdependenceInput(results) {
  * isEligibleForInterdependence accepts. `type` is resolveIssueType's, the
  * same derivation the review and resolve preambles use.
  *
+ * Bounded by GH_FETCH_TIMEOUT_MS (#4004): Step 3a calls it once per member and
+ * once per outside dependency, so a hung `gh` must fail rather than stall the
+ * run. A timed-out fetch throws; fetchFinalInputs excludes that member and
+ * resolveExternalStates reports the dependency's state as `unknown`.
+ *
  * @param {number} number
- * @param {{ run?: (cmd: string, args: string[]) => string }} [opts] - test seam
- * @returns {{number: number, title: string, type: string, labels: Array, body: string}}
+ * @param {{ run?: (cmd: string, args: string[], options: object) => string }} [opts] - test seam
+ * @returns {{number: number, title: string, type: string, labels: Array, body: string, state: string}}
  */
 function fetchIssueFromGh(number, opts = {}) {
-  const run = opts.run || ((cmd, args) => require('child_process').execFileSync(cmd, args, { encoding: 'utf8' }));
-  const raw = JSON.parse(run('gh', ['issue', 'view', String(number), '--json', 'number,title,labels,body']));
+  const run = opts.run || ((cmd, args, options) => require('child_process').execFileSync(cmd, args, options));
+  const raw = JSON.parse(run('gh', ['issue', 'view', String(number), '--json', 'number,title,labels,body,state'],
+    { encoding: 'utf8', timeout: GH_FETCH_TIMEOUT_MS }));
   return {
     number: raw.number,
     title: raw.title || '',
     type: resolveIssueType(raw),
     labels: raw.labels || [],
-    body: raw.body || ''
+    body: raw.body || '',
+    // gh reports OPEN / CLOSED; the outside-dependency report reads it (#4004).
+    state: typeof raw.state === 'string' ? raw.state.toLowerCase() : 'unknown'
   };
+}
+
+/**
+ * Attach each outside dependency's state (#4004). A failed fetch, or a fetch
+ * with no state, reads `unknown` — the dependency is still named, since
+ * dropping it would look like no dependency at all.
+ *
+ * @param {Array<{issue: number, dependsOn: number}>} external
+ * @param {(n: number) => object|Promise<object>} fetchIssue
+ * @returns {Promise<Array<{issue: number, dependsOn: number, state: string}>>}
+ */
+async function resolveExternalStates(external, fetchIssue) {
+  const states = new Map();
+  const out = [];
+  for (const dep of external || []) {
+    if (!states.has(dep.dependsOn)) {
+      let state = 'unknown';
+      try {
+        const fetched = await fetchIssue(dep.dependsOn);
+        if (fetched && typeof fetched.state === 'string' && fetched.state) state = fetched.state.toLowerCase();
+      } catch {
+        // stays unknown
+      }
+      states.set(dep.dependsOn, state);
+    }
+    out.push({ issue: dep.issue, dependsOn: dep.dependsOn, state: states.get(dep.dependsOn) });
+  }
+  return out;
 }
 
 /**
@@ -735,7 +905,9 @@ async function fetchFinalInputs(numbers, fetchIssue = fetchIssueFromGh) {
  * @param {(n: number) => object|Promise<object>} [args.fetchIssue]
  * @param {(issues: Array<object>, opts: object) => object} [args.analyze]
  * @param {string} [args.cwd]
- * @returns {Promise<{ analyzed: number[], excluded: Array<{issue: number|null, reason: string}>, analysis: object|null, skipped: string|null }>}
+ * @returns {Promise<{ analyzed: number[], excluded: Array<{issue: number|null, reason: string}>, analysis: object|null, skipped: string|null, externalDependencies: Array<{issue: number, dependsOn: number, state: string}> }>}
+ *   externalDependencies (#4004): each member's **Depends on:** an issue outside the set, its state read through fetchIssue
+ *   unreadableDependencies (#4015): each member's **Depends on:** entry that could not be read, `{issue, entry, reason}`
  */
 async function runInterdependenceStep({
   results,
@@ -759,15 +931,19 @@ async function runInterdependenceStep({
 
   const analyzed = inputs.map((i) => i.number);
   if (inputs.length < 2) {
-    return { analyzed, excluded, analysis: null, skipped: 'fewer than 2 reviewed' };
+    return { analyzed, excluded, analysis: null, skipped: 'fewer than 2 reviewed', externalDependencies: [], unreadableDependencies: [] };
   }
-  return { analyzed, excluded, analysis: analyze(inputs, { cwd }), skipped: null };
+  const analysis = analyze(inputs, { cwd });
+  const externalDependencies = await resolveExternalStates(analysis && analysis.externalDependencies, fetchIssue);
+  const unreadableDependencies = (analysis && Array.isArray(analysis.unreadableDependencies)) ? analysis.unreadableDependencies : [];
+  return { analyzed, excluded, analysis, skipped: null, externalDependencies, unreadableDependencies };
 }
 
 /**
  * Render the closing roster's interdependence line from a
  * runInterdependenceStep result: the analyzed set and its finding count, or
- * the skip reason, then every excluded member with its reason.
+ * the skip reason, then every outside dependency, every unreadable
+ * **Depends on:** entry (#4015) and every excluded member with its reason.
  *
  * @param {{ analyzed: number[], excluded: Array<{issue: number|null, reason: string}>, analysis: object|null, skipped: string|null }} step
  * @returns {string}
@@ -780,6 +956,14 @@ function formatInterdependenceRosterLine(step) {
     const count = (step.analysis && Array.isArray(step.analysis.findings)) ? step.analysis.findings.length : 0;
     const verdict = count === 0 ? 'none detected' : `${count} finding${count === 1 ? '' : 's'}`;
     line = `Interdependence: analyzed ${step.analyzed.map((n) => `#${n}`).join(', ')} — ${verdict}`;
+  }
+  if (step.externalDependencies && step.externalDependencies.length > 0) {
+    const named = step.externalDependencies.map((d) => `#${d.issue} on #${d.dependsOn} (${d.state})`);
+    line += `; depends outside the set: ${named.join(', ')}`;
+  }
+  if (step.unreadableDependencies && step.unreadableDependencies.length > 0) {
+    const named = step.unreadableDependencies.map((u) => `#${u.issue} ${JSON.stringify(u.entry)} (${u.reason})`);
+    line += `; unreadable Depends on: ${named.join(', ')}`;
   }
   if (step.excluded && step.excluded.length > 0) {
     const named = step.excluded.map((e) => `${e.issue === null ? '(unnumbered)' : `#${e.issue}`} (${e.reason})`);
@@ -798,6 +982,7 @@ module.exports = {
   extractTokens,
   selectInterdependenceInput,
   fetchIssueFromGh,
+  GH_FETCH_TIMEOUT_MS,
   fetchFinalInputs,
   runInterdependenceStep,
   formatInterdependenceRosterLine

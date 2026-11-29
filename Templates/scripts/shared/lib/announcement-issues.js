@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  *
  * Which issues a `/done` push announcement names (#2772).
  *
@@ -32,7 +32,8 @@
  *
  * ANCHORING IS INHERITED, NEVER REIMPLEMENTED. `issueRefGrepPattern()` answers
  * "is N referenced?", not "which issues are referenced?", so candidates are
- * harvested loosely from the log and then CONFIRMED through that helper. The
+ * harvested loosely from the log and then CONFIRMED through its in-process
+ * twin `issueRefRegExp()` against the same read — one git spawn (#4028). The
  * loose scan only ever PROPOSES; every membership decision goes through the
  * shared boundary rule that stops `#245` matching `#2453` (#2467, #2753). A
  * local regex making the decision here would be the third independently
@@ -53,7 +54,7 @@
 
 const { execFileSync } = require('child_process');
 
-const { issueRefGrepPattern } = require('./issue-ref-match.js');
+const { issueRefRegExp } = require('./issue-ref-match.js');
 
 /** The keywords that constitute attribution. */
 const KEYWORDS = ['Refs', 'Fixes', 'Closes'];
@@ -151,24 +152,22 @@ function deriveAnnouncementIssues(opts) {
   }
 
   // CONFIRM. Each candidate is re-tested through the shared boundary-anchored
-  // pattern, so the rule that separates #245 from #2453 is inherited rather
-  // than duplicated. Cheap: the candidate set is the issues in one push.
-  const confirmed = [];
-  for (const n of candidates) {
-    let hits;
+  // rule, so the one that separates #245 from #2453 is inherited rather than
+  // duplicated. In process against the corpus already read (#4028): it used
+  // to spawn one `git log <range> --grep` per candidate. `issueRefRegExp()`
+  // holds no newline, so testing the joined corpus cannot match across two
+  // commits' messages — the same answer git's line-by-line --grep gave.
+  // One failed confirmation must not discard the rest (#4028 review): a
+  // candidate the shared rule cannot validate — an oversized digit run whose
+  // String() is '1e+21' — is skipped, as the per-candidate loop's catch did,
+  // so the helper still never throws and still degrades toward the batch.
+  const confirmed = [...candidates].filter((n) => {
     try {
-      hits = runGit(
-        ['log', range, '--format=%H', '--no-merges', `--grep=${issueRefGrepPattern(String(n), { keywords: KEYWORDS })}`],
-        o.cwd
-      );
+      return issueRefRegExp(String(n), { keywords: KEYWORDS }).test(corpus);
     } catch {
-      // One failed confirmation must not discard the rest. Skipping the
-      // candidate is the conservative direction: it can only shrink the set
-      // back toward the batch, never invent a name.
-      continue;
+      return false;
     }
-    if (typeof hits === 'string' && hits.trim() !== '') confirmed.push(n);
-  }
+  });
 
   return sortedUnique([...fromBatch, ...confirmed]);
 }

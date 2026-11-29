@@ -1,13 +1,13 @@
 ---
-version: "v0.123.0"
+version: "v0.124.0"
 description: Start working on issues with validation and automatic task extraction, using the IDPF framework.
-argument-hint: "#issue [#issue...] [--assign] [--nonstop] [--wait] [--no-review] [--unreviewed] [--concurrent [--agents N]] | --status <status> [--help]"
+argument-hint: "#issue [#issue...] [--assign] [--nonstop] [--wait] [--no-review] [--unreviewed] [--inline] [--concurrent [--agents N]] | --status <status> [--help]"
 copyright: "Rubrical Works (c) 2026"
 ---
 
 <!-- MANAGED -->
 # /work
-`/work` command spec (hybrid shell + auto-loaded execution rule). Shell = arguments, prerequisites, error handling; execution logic lives in `.claude/rules/08-work-execution.md` (auto-loaded once per session) and is never restated here.
+Hybrid shell — arguments, prerequisites, errors. Execution logic is `.claude/rules/08-work-execution.md` (auto-loaded), never restated here.
 ## Prerequisites
 - `gh pmu` extension installed; `.gh-pmu.json` in repository root
 - Issue assigned to a branch (`/assign-branch` first, or `--assign`)
@@ -21,10 +21,11 @@ copyright: "Rubrical Works (c) 2026"
 | `--nonstop` | No | Epic/branch tracker: skip per-sub-issue STOP, process all to `in_review` continuously |
 | `--wait` | No | Wait for pending CI to pass before starting work |
 | `--reopen` | No | Move an In review/Done issue back to `in_progress`; without it `/work` refuses it (`ALREADY_IN_REVIEW`/`ALREADY_DONE`) |
-| `--concurrent` | No | Epic, branch tracker, or selection of 2+ issues: run file-disjoint members at once in framework worktrees, grouped by the `**Depends on:**` graph, merged back via the Merge-Back Review Gate (rule 08 Step 6) |
+| `--concurrent` | No | Epic, branch tracker or 2+ issues: file-disjoint members at once in framework worktrees, grouped by `**Depends on:**`, merged via the Merge-Back Review Gate (rule 08 Step 6) |
 | `--agents N` | No | Cap on agents of any kind at once (implementers, reviewers, fix cycles) and on unit-test concurrency (default 3; requires `--concurrent` — `--agents` alone is reported as ignored, never an error) |
 | `--no-review` | No | Skip the independent review this run, in every mode: Step 4g's review, or the Merge-Back Review Gate's Tier 3 under `--concurrent` (Tiers 1–2 still run); the skip is reported |
 | `--unreviewed` | No | Waive the clean-review requirement this run (never reviewed, changed since review, or unresolved findings); each waived issue and its state is reported. Not `--no-review` |
+| `--inline` | No | Implement in the main session this run instead of spawning `idpf-implementer` (the default on every run); a session with no Agent tool is inline too and says so once |
 | `--help` | No | Open this command's docs page. Takes precedence over every other argument and performs no action. |
 
 **`--help` takes precedence over every other argument and performs no action:** run `node .claude/scripts/shared/command-help.js work`, report its output, and STOP.

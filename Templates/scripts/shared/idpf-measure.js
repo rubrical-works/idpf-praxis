@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  * idpf-measure.js
  *
  * CLI for `/idpf-measure` (#2794). Binds the three helpers together:
@@ -50,6 +50,23 @@ function envelope(mode, extra) {
 
 function fail(code, message) {
   return { ok: false, version: 1, errors: [{ code, message }], warnings: [] };
+}
+
+/**
+ * Did the --start that wrote this marker create the settings file? (#4037)
+ * Read from the marker's settings backup; a missing or unparseable marker
+ * reads false, so the report falls back to the generic empty-log hint.
+ */
+function settingsCreatedBy(stored) {
+  return Boolean(stored && stored.settings && stored.settings.created === true);
+}
+
+function readStoredMarker(root) {
+  try {
+    return JSON.parse(fs.readFileSync(marker.markerPath(root), 'utf8')) || {};
+  } catch (_) {
+    return {};
+  }
 }
 
 function logPath(root) {
@@ -205,6 +222,10 @@ function run(argv, opts) {
     }
 
     if (w.alreadyWired) warnings.push('The tap was already wired; --start left it as it was.');
+    // #4037: arming by creating the settings file reported a clean success,
+    // and the empty log surfaced only at --stop, after the run was over.
+    const created = wiring.createdWarning(w);
+    if (created) warnings.push(created);
 
     return envelope('start', {
       marker: stored,
@@ -296,8 +317,11 @@ function run(argv, opts) {
     // disarm state (#2800 AC4, AC7). Without this the report renders
     // identically whether collection ran throughout or died partway.
     const analysis = readAnalysis(root, spawnMs, m.reason !== 'no-marker', sessionId);
-    // No marker write, no wiring call: --report mutates nothing (AC6).
-    return envelope('report', { marker: m, analysis, report: formatReport(analysis), warnings });
+    // No marker write, no wiring call: --report mutates nothing (AC6). The
+    // marker is read for its settings backup only (#4037): the --start
+    // warning sends the user here, so an empty log names the same cause.
+    const report = formatReport(analysis, { settingsCreated: settingsCreatedBy(readStoredMarker(root)) });
+    return envelope('report', { marker: m, analysis, report, warnings });
   }
 
   // --stop
@@ -333,12 +357,7 @@ function run(argv, opts) {
     warnings.push(`The marker was ${m.reason} — a session ended without --stop. Cleaning up.`);
   }
 
-  let stored = {};
-  try {
-    stored = JSON.parse(fs.readFileSync(marker.markerPath(root), 'utf8')) || {};
-  } catch (_) {
-    stored = {};
-  }
+  const stored = readStoredMarker(root);
 
   const analysis = readAnalysis(
     root,
@@ -397,7 +416,9 @@ function run(argv, opts) {
     marker: m,
     wiring: { restored: restored.restored, ...(restored.reason ? { reason: restored.reason } : {}) },
     analysis,
-    report: formatReport(analysis),
+    // #4037: an empty log after a --start that created the settings file
+    // names that as the likely cause, from the marker's recorded backup.
+    report: formatReport(analysis, { settingsCreated: settingsCreatedBy(stored) }),
     warnings,
   });
 }

@@ -8,6 +8,9 @@ Create or modify text-based or interactive UI screen mockups, driven by the scre
 |----------|----------|-------------|
 | `#NN` | No | Issue number (bug, enhancement, proposal, or PRD) to pre-populate context |
 | `--from-image <path>` | No | Use a reference image (png/jpeg/webp) as the visual baseline for mockup generation. Bypasses the source-selection question. |
+| `--serve [{Name}]` | No | Start a background local web server on `Mockups/` (or on `Mockups/{Name}/` when a set is named) and report its URL. Runs on its own or after normal generation. |
+| `--port <N>` / `-p <N>` | No | Port for `--serve`; default `3000`. If the port is taken, the next free one is used and the actual port is reported. |
+| `--open` | No | Open the served URL in your default browser. A browser that fails to launch is a warning; the server keeps running. |
 | `--showcase` | No | Launch the Living Style Guide browser review surface on `127.0.0.1`. Renders the screen catalog (UI components / iconography) alongside the other seven design categories; captures accept/reject/annotate decisions to `Design-System/showcase/decisions.json`. Mutually exclusive with `--apply-decisions`. |
 | `--apply-decisions` | No | Read pending decisions from `Design-System/showcase/decisions.json` and apply mockup outcomes (revise / mark accepted / mark rejected / record annotations) without launching the server. For scripted / CI use. Mutually exclusive with `--showcase`. |
 | `--help` | No | Open this page. Takes precedence over every other argument and performs no action. |
@@ -18,13 +21,14 @@ Create or modify text-based or interactive UI screen mockups, driven by the scre
 /mockups
 /mockups #42
 /mockups --from-image ./design/home.png
+/mockups --serve Login-Flow --open
 /mockups --showcase
 /mockups --apply-decisions
 ```
 
 ## Key Behaviors
 
-- Fully interactive — uses `AskUserQuestion` to guide through: action (create/modify/browse), mockup set, output type (ASCII, drawio.svg, or both), and content source (specs, source code, manual, issue, or catalog).
+- Fully interactive — uses `AskUserQuestion` to guide through: action (create/modify/browse), mockup set, output type (interactive HTML, ASCII, or both ASCII + HTML), and content source (specs, source code, manual, issue, or catalog).
 - **Catalog-driven input**: offers `Mockups/screen-catalog.json` as a content source so mockup generation stays aligned with the registered screen set.
 - **Image input** (`--from-image`): multimodal extraction uses the reference image as the visual baseline.
 - **Design token wiring**: consumes tokens from `Design-System/idpf-design.tokens.json` when available (built-in default styling otherwise); records `tokenDependencies` (the token keys each mockup actually consumes) so `/design-system --diff` can propagate changes downstream.
@@ -32,7 +36,7 @@ Create or modify text-based or interactive UI screen mockups, driven by the scre
 - **Registry upsert**: every mockup write updates `Mockups/screen-catalog.json` (`status`, `kind`, `canonicalSpec`, `designTokens: applied | pending`, `tokenDependencies`).
 - **Navigation graph regeneration**: after upsert, regenerates `Mockups/NAVIGATION.md` (Pages, Wizards with steps, Unreachable) — paginated for 200+ screen catalogs.
 - ASCII mockups are written to `Mockups/{Name}/AsciiScreens/`; interactive mockups to `Mockups/{Name}/Screens/`.
-- Detects ASCII-only sets and offers to convert them to interactive `.drawio.svg` mockups.
+- Detects ASCII-only sets (no `.html` mockups in `Screens/`) and offers to convert them to interactive `.html` mockups, styled with the design tokens, plus screen specs.
 - Checks for existing screen specs and path analysis from the linked issue to inform candidate generation.
 - **Framework-native component generation is NOT produced** — `/mockups` output stays at the mockup layer; hand-off to implementation is deliberate.
 - Protects against file collisions — asks to overwrite, rename, or skip when a target already exists.

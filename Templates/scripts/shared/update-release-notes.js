@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  * @description Extract CHANGELOG section and update GitHub Release page with formatted notes. Transforms raw CHANGELOG entries into standardized release page format with title, date, summary, and category sections. Used by /prepare-release post-tag phase.
  * @checksum sha256:placeholder
  *
@@ -29,6 +29,11 @@ function escapeRegex(str) {
 /**
  * Find a version's section in CHANGELOG text: `## [X.Y.Z] - YYYY-MM-DD`, then
  * everything up to the next `## [` heading or the end. LF or CRLF.
+ *
+ * The section ends only at a `## [` that begins a line (#3968): an unanchored
+ * lookahead ended it at a heading quoted inline, truncating the release notes.
+ * With the `m` flag `$` would match every line end, so end of input is
+ * `(?![\s\S])`.
  * @param {string} changelog - CHANGELOG.md content
  * @param {string} version - Version, with or without a leading 'v'
  * @returns {RegExpMatchArray|null} match[1] is the date, match[2] the raw section
@@ -36,7 +41,8 @@ function escapeRegex(str) {
 function extractChangelogSection(changelog, version) {
     const escapedVersion = escapeRegex(version.replace('v', ''));
     const versionPattern = new RegExp(
-        `## \\[${escapedVersion}\\]\\s*-\\s*(\\d{4}-\\d{2}-\\d{2})\\r?\\n([\\s\\S]*?)(?=## \\[|$)`
+        `## \\[${escapedVersion}\\]\\s*-\\s*(\\d{4}-\\d{2}-\\d{2})\\r?\\n([\\s\\S]*?)(?=^## \\[|(?![\\s\\S]))`,
+        'm'
     );
     return changelog.match(versionPattern);
 }
@@ -47,14 +53,26 @@ function extractChangelogSection(changelog, version) {
  * Step 4.8 cannot read stops the release before the irreversible tag push.
  * @param {string} changelog - CHANGELOG.md content
  * @param {string} version - Version, with or without a leading 'v'
- * @returns {{ok: boolean, expectedHeading: string, date?: string, message: string}}
+ * The result carries the section's category counts (#3968), so the check shows
+ * where the section ended: a truncated section reads as missing categories.
+ * @returns {{ok: boolean, expectedHeading: string, date?: string, counts?: Object<string, number>, message: string}}
  */
 function checkChangelogSection(changelog, version) {
     const bare = String(version).replace(/^v/, '');
     const expectedHeading = `## [${bare}] - YYYY-MM-DD`;
     const match = extractChangelogSection(changelog, bare);
     if (match) {
-        return { ok: true, expectedHeading, date: match[1], message: `CHANGELOG section found for ${bare} (${match[1]})` };
+        const counts = countCategoryItems(match[2]);
+        const countText = Object.keys(counts).length
+            ? Object.entries(counts).map(([category, n]) => `${category} ${n}`).join(', ')
+            : 'no ### categories';
+        return {
+            ok: true,
+            expectedHeading,
+            date: match[1],
+            counts,
+            message: `CHANGELOG section found for ${bare} (${match[1]}): ${countText}`
+        };
     }
     const vHeading = `## [v${bare}]`;
     const found = changelog.includes(vHeading) ? ` Found \`${vHeading}\` — remove the leading \`v\`.` : '';
@@ -109,6 +127,9 @@ function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+/** gh error substrings that mark a retryable race (#4032). */
+const RETRYABLE_RELEASE_ERRORS = ['already exists', 'release not found'];
+
 /**
  * Update or create a GitHub release with retry logic
  * Handles race conditions where GitHub Actions may create the release
@@ -118,6 +139,11 @@ function sleep(ms) {
  * @param {number} retryDelayMs - Delay between retries in ms (default: 2000)
  */
 async function updateOrCreateRelease(version, notesFile, maxRetries = 3, retryDelayMs = 2000) {
+    // A loop that never runs would return undefined, and main() would then
+    // crash reading result.action (#4032).
+    if (!Number.isInteger(maxRetries) || maxRetries < 1) {
+        throw new Error(`maxRetries must be an integer >= 1, got ${maxRetries}`);
+    }
     const prerelease = isPrereleaseVersion(version);
 
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
@@ -144,25 +170,19 @@ async function updateOrCreateRelease(version, notesFile, maxRetries = 3, retryDe
             }
         } catch (err) {
             const errorMsg = err.message || '';
-
-            // If "already exists" error, the release was created between our check and create
-            // Retry with edit instead
-            if (errorMsg.includes('already exists') && attempt < maxRetries) {
-                await sleep(retryDelayMs);
-                continue;
+            // Only the two races are retried (#4032): "already exists" (the
+            // release was created between our check and create — retry takes
+            // the edit path) and "release not found" (not propagated yet).
+            // Anything else — auth, network, a bad argument — will not heal
+            // on a back-to-back retry, so it is thrown after one attempt.
+            const retryable = RETRYABLE_RELEASE_ERRORS.some(m => errorMsg.includes(m));
+            if (!retryable) {
+                throw err;
             }
-
-            // If "release not found" on edit, it may not have propagated yet
-            // Retry after delay
-            if (errorMsg.includes('release not found') && attempt < maxRetries) {
-                await sleep(retryDelayMs);
-                continue;
+            if (attempt >= maxRetries) {
+                throw new Error(`Failed after ${maxRetries} attempts: ${errorMsg}`);
             }
-
-            // Final attempt or unrecoverable error
-            if (attempt === maxRetries) {
-                throw new Error(`Failed after ${maxRetries} attempts: ${err.message}`);
-            }
+            await sleep(retryDelayMs);
         }
     }
 }
@@ -208,16 +228,49 @@ function checkLatestRelease() {
 }
 
 /**
- * Get repository URL from git remote
+ * Normalize a git remote to a public `https://github.com/<owner>/<repo>` URL.
+ *
+ * The result is published in the release notes' Full Changelog link, so it
+ * never carries userinfo: a CI remote such as
+ * `https://x-access-token:<TOKEN>@github.com/o/r.git` would otherwise publish
+ * the token (#4033). scp-style (`git@github.com:o/r.git`) and `ssh://` GitHub
+ * remotes are rewritten to https. Anything that is not github.com over
+ * https or ssh returns null, so no broken compare link is written.
+ *
+ * @param {string} remote - Raw `git remote get-url origin` output
+ * @returns {string|null} `https://github.com/<owner>/<repo>`, or null
+ */
+function normalizeRepoUrl(remote) {
+    let candidate = String(remote || '').trim();
+    // scp-style `[user@]host:path` has no scheme; give it one so URL parses it
+    const colon = candidate.indexOf(':');
+    if (colon > 0 && !candidate.includes('://')) {
+        const authority = candidate.slice(0, colon);
+        const host = authority.slice(authority.lastIndexOf('@') + 1);
+        if (host && !host.includes('/')) {
+            candidate = `ssh://${host}/${candidate.slice(colon + 1)}`;
+        }
+    }
+    let parsed;
+    try {
+        parsed = new URL(candidate);
+    } catch {
+        return null;
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'ssh:') return null;
+    if (parsed.hostname.toLowerCase() !== 'github.com') return null;
+    const segments = parsed.pathname.replace(/\.git$/, '').split('/').filter(Boolean);
+    if (segments.length !== 2) return null;
+    return `https://github.com/${segments[0]}/${segments[1]}`;
+}
+
+/**
+ * Get repository URL from git remote — credential-free, or null (#4033)
  */
 function getRepoUrl() {
     try {
         const remote = execSync('git remote get-url origin', { encoding: 'utf8' }).trim();
-        // Convert SSH to HTTPS format if needed
-        if (remote.startsWith('git@github.com:')) {
-            return remote.replace('git@github.com:', 'https://github.com/').replace(/\.git$/, '');
-        }
-        return remote.replace(/\.git$/, '');
+        return normalizeRepoUrl(remote);
     } catch {
         return null;
     }
@@ -401,9 +454,52 @@ function runCheck(rawVersion) {
         success: result.ok,
         message: result.message,
         expectedHeading: result.expectedHeading,
-        ...(result.date ? { date: result.date } : {})
+        ...(result.date ? { date: result.date } : {}),
+        ...(result.counts ? { counts: result.counts } : {})
     }));
     process.exit(result.ok ? 0 : 1);
+}
+
+/**
+ * The latest version tag, for a run given no version argument (#4032).
+ *
+ * `--match 'v[0-9]*'` keeps `git describe` to version tags, so a nearer
+ * `skill/<name>/vX` tag is never picked, and execFile passes the pattern with
+ * no shell to expand it. The result is still validated: a `v1-foo` tag passes
+ * the glob, and an unvalidated tag would reach the CHANGELOG lookup and
+ * `gh release create`.
+ * @returns {string} The tag, e.g. `v1.2.3`
+ * @throws {Error} When no tag matches, or the tag is not a version
+ */
+function detectLatestVersionTag() {
+    let tag;
+    try {
+        tag = String(execFileSync('git', ['describe', '--tags', '--abbrev=0', '--match', 'v[0-9]*'], {
+            encoding: 'utf8',
+            stdio: ['pipe', 'pipe', 'pipe']
+        })).trim();
+    } catch {
+        throw new Error('Version not provided and no tags found');
+    }
+    try {
+        return validateVersion(tag);
+    } catch (err) {
+        throw new Error(`Version not provided, and the latest tag '${tag}' from git describe is not a version: ${err.message}`);
+    }
+}
+
+/**
+ * Last line of defense for the CLI (#4032): an error escaping main() is
+ * printed as the same JSON failure the script's callers parse, with exit 1,
+ * rather than surfacing as an unhandled promise rejection.
+ * @param {Error} err
+ */
+function reportFatal(err) {
+    console.log(JSON.stringify({
+        success: false,
+        message: `Failed to update release notes: ${err && err.message ? err.message : String(err)}`
+    }));
+    process.exit(1);
 }
 
 async function main() {
@@ -411,20 +507,26 @@ async function main() {
         return runCheck(process.argv[3]);
     }
 
-    // Get version from args or try to detect from latest tag
-    let version = process.argv[2] ? validateVersion(process.argv[2]) : undefined;
+    // Get version from args or try to detect from latest tag. A bad argument
+    // is reported through the JSON contract, never thrown out of main() (#4032).
+    let version;
+    if (process.argv[2]) {
+        try {
+            version = validateVersion(process.argv[2]);
+        } catch (err) {
+            console.log(JSON.stringify({ success: false, message: err.message }));
+            process.exit(1);
+            return;
+        }
+    }
 
     if (!version) {
         try {
-            version = execSync('git describe --tags --abbrev=0', {
-                encoding: 'utf8'
-            }).trim();
-        } catch {
-            console.log(JSON.stringify({
-                success: false,
-                message: 'Version not provided and no tags found'
-            }));
+            version = detectLatestVersionTag();
+        } catch (err) {
+            console.log(JSON.stringify({ success: false, message: err.message }));
             process.exit(1);
+            return;
         }
     }
 
@@ -432,6 +534,9 @@ async function main() {
     if (!version.startsWith('v')) {
         version = 'v' + version;
     }
+
+    // Set when the notes-file unlink fails; reported on success and failure alike.
+    let cleanupWarning = null;
 
     try {
         // Read CHANGELOG.md
@@ -481,11 +586,19 @@ async function main() {
         try {
             result = await updateOrCreateRelease(version, notesFile);
         } finally {
-            fs.unlinkSync(notesFile);
+            // A throw here would replace the publish result or its error
+            // (#4032); a leftover .tmp- file is reported, and the startup
+            // stale-scratch sweep collects it.
+            try {
+                fs.unlinkSync(notesFile);
+            } catch (err) {
+                cleanupWarning = `Could not remove the release notes file ${notesFile}: ${err.message}`;
+            }
         }
 
         // Post-publish, advisory: never alters success or the exit code (#2950).
         const warnings = checkLatestRelease();
+        if (cleanupWarning) warnings.push(cleanupWarning);
 
         console.log(JSON.stringify({
             success: true,
@@ -503,7 +616,8 @@ async function main() {
     } catch (err) {
         console.log(JSON.stringify({
             success: false,
-            message: `Failed to update release notes: ${err.message}`
+            message: `Failed to update release notes: ${err.message}`,
+            ...(cleanupWarning ? { warnings: [cleanupWarning] } : {})
         }));
         process.exit(1);
     }
@@ -521,12 +635,15 @@ module.exports = {
     updateOrCreateRelease,
     checkLatestRelease,
     getRepoUrl,
+    normalizeRepoUrl,
     escapeRegex,
     extractChangelogSection,
     checkChangelogSection,
+    detectLatestVersionTag,
+    reportFatal,
     main
 };
 
 if (require.main === module) {
-    main();
+    main().catch(reportFatal);
 }

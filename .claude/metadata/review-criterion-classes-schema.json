@@ -11,6 +11,35 @@
     "version": { "type": "integer", "minimum": 1 },
     "_meta": { "type": "object", "description": "Provenance. Not read at runtime.", "additionalProperties": true },
     "unclassified": { "const": "correctness", "description": "How a criterion this file does not list is treated: fix-first, never silently admitted." },
+    "impact": {
+      "type": "object",
+      "description": "The parent-side impact floor (#4021): which correctness findings are low impact — neither sent to the fix cycle nor filed, but listed in the merge comment. A reviewer's per-finding `impact` field overrides it.",
+      "required": ["proseExtensions", "lineComments", "blockComments"],
+      "additionalProperties": false,
+      "$defs": {
+        "extensions": { "type": "array", "minItems": 1, "items": { "type": "string", "pattern": "^\\.[a-z0-9]+$" }, "uniqueItems": true }
+      },
+      "properties": {
+        "description": { "type": "string" },
+        "proseExtensions": { "$ref": "#/properties/impact/$defs/extensions", "description": "Extensions of non-executable prose files." },
+        "lineComments": {
+          "type": "array",
+          "description": "Line-comment syntax per extension: a cited line whose trimmed text begins with `prefix` (and not `notPrefix`) is comment text.",
+          "items": {
+            "type": "object", "required": ["prefix", "extensions"], "additionalProperties": false,
+            "properties": { "prefix": { "type": "string", "minLength": 1 }, "notPrefix": { "type": "string", "minLength": 1 }, "extensions": { "$ref": "#/properties/impact/$defs/extensions" } }
+          }
+        },
+        "blockComments": {
+          "type": "array",
+          "description": "Block-comment syntax per extension: a cited line inside an open block, or beginning with `open`, is comment text.",
+          "items": {
+            "type": "object", "required": ["open", "close", "extensions"], "additionalProperties": false,
+            "properties": { "open": { "type": "string", "minLength": 1 }, "close": { "type": "string", "minLength": 1 }, "extensions": { "$ref": "#/properties/impact/$defs/extensions" } }
+          }
+        }
+      }
+    },
     "criteria": {
       "type": "array",
       "minItems": 1,
@@ -21,6 +50,7 @@
         "properties": {
           "id": { "type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$" },
           "class": { "enum": ["correctness", "process"] },
+          "phrase": { "type": "string", "minLength": 1, "description": "A plain-language statement of the problem a non-pass finding on this criterion reports, leading the title of a bug the review gate files (#4039)." },
           "codeReviewCategories": {
             "type": "array",
             "description": "The /code-review Step 5 categories (lowercased, spaces as hyphens) a finding on this criterion is filed under, so /code-review Step 8 can recognize a bug the gate filed.",

@@ -83,7 +83,8 @@ Both `.idpf-measure.*` files are gitignored. Neither is durable — this command
 | A session died without `--stop` | The leftover marker is reported as stale and cleaned up, rather than being honored — otherwise collection would stay armed indefinitely. |
 | Another session is measuring here | Its marker is left alone and you are told. Your `--stop` will not interfere with someone else's run. |
 | `--start` twice | The second is a no-op. The wiring is not doubled. |
-| Nothing was recorded | You get "no events were collected" and the likely reasons — never a report full of zeros, which would suggest a run happened and took no time. |
+| `--start` created `.claude/settings.local.json` | A warning: the file did not exist when collection was armed, and Claude Code may not load hooks from a settings file that was also absent when the session started, so collection may not begin until the session is restarted. Make one tool call and run `--report` before the run you mean to measure, to confirm events are arriving. |
+| Nothing was recorded | You get "no events were collected" and the likely reasons — never a report full of zeros, which would suggest a run happened and took no time. When `--start` created the settings file, the report names that as the likely cause and points you to a restart. |
 | A call with no reported duration | Counted, left out of the total, and flagged as making that total partial. |
 | Only one call recorded | Model generation time is reported as not measurable rather than zero: with no gap between calls there is nothing to measure. |
 | The first call has no reported duration | Shares of the run are withheld rather than computed against an assumed zero; the component totals still print. |

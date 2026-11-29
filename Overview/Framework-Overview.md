@@ -1,5 +1,5 @@
 **Framework Overview**
-**Version:** v0.123.0
+**Version:** v0.124.0
 Comprehensive reference for AI assistants (Claude/Claude Code) and framework development. Change history: git log and CHANGELOG.md.
 **Framework Purpose and Scope**
 Supports AI-assisted software development across multiple methodologies and platforms. System Instructions are **REQUIRED** for all framework operation.
@@ -14,7 +14,7 @@ Transform proposals into implementation-ready PRDs, or extract PRDs from existin
 | **Promote** | `/create-prd Proposal/Feature.md` | Transform proposal to PRD |
 | **Extract** | `/create-prd --extract` | Extract PRD from codebase |
 | **Interactive** | `/create-prd` | Prompt for mode selection |
-**Features:** Charter validation against CHARTER.md scope; context-aware dynamic questions (not static worksheets); story transformation; MoSCoW priority validation; optional `.drawio.svg` UML diagrams; single-session completion
+**Features:** Charter validation against CHARTER.md scope; context-aware dynamic questions (not static worksheets); story transformation; MoSCoW priority validation; optional Mermaid UML diagrams (`.md` + `.html`, via `mermaid-uml`) or inline ASCII; single-session completion
 **Inputs:** `Proposal/*.md`, `Project/` documents, `CHARTER.md`
 **Outputs:** `PRD/{name}/PRD-{name}.md` with optional `Diagrams/`
 **Downstream:** `Create-Backlog` generates GitHub issues from PRD

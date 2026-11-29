@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  * @description Consolidate /resolve-review setup into a single script call. Parses review comments from the issue, extracts individual findings with severity and status, classifies each as auto-fixable or requiring user input, reports the issue's type so an epic can be expanded, and returns structured envelope for LLM-driven resolution.
  * @checksum sha256:placeholder
  *
@@ -91,7 +91,7 @@ function applyRunFlags(envelope, args) {
 // ─── Review Comment Matching ───
 
 // findLatestReview moved to review-state.js (#3632), which reads the latest
-// review's recommendation to classify a relabeled stale issue; required below.
+// review's recommendation to classify a stale issue swapped to `pending`; required below.
 
 // ─── Finding Parsing ───
 
@@ -308,9 +308,9 @@ function buildSuccessEnvelope(reviewInfo, classified, suggestions, issueType, re
 
 /**
  * A latest review recommending Ready ends /resolve-review as "Already ready" —
- * unless the body changed after that review (#3632). A stale issue, whether
- * still `reviewed` or relabeled `pending` by review-state.js relabelStale(),
- * has no findings to resolve and needs a re-review: `earlyExit` becomes false
+ * unless the body changed after that review (#3632). A stale issue — `reviewed`
+ * (a stale review keeps its label, #4030), or `pending` from a swap made
+ * before #4030 retired it — has no findings to resolve and needs a re-review: `earlyExit` becomes false
  * and `staleReview` names the command. Always sets `staleReview` (null when
  * not stale), so an absent key never means "not checked".
  *
@@ -324,7 +324,9 @@ function applyStaleReview(envelope, issueData, issue) {
   if (!envelope.earlyExit) return out;
   const verdict = classifyReviewState(issueData);
   if (verdict.state !== STATES.STALE_REVIEWED) return out;
-  const reReview = `/review-issue #${issue} --force`;
+  // No --force (#4030): review-preamble.js early-exits neither a stale
+  // `reviewed` issue (#3554) nor a `pending` one.
+  const reReview = `/review-issue #${issue}`;
   const reviewNumber = envelope.context && envelope.context.reviewNumber;
   out.earlyExit = false;
   out.staleReview = {

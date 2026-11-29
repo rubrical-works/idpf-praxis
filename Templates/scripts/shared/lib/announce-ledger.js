@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  *
  * Sender-side record of peer announcements, and the opener/closer
  * reconciliation over it (#2790).
@@ -107,9 +107,12 @@ const PUSH_EVENTS = Object.freeze([
  * /work gate bookkeeping (#3271), record-only like the review events. A
  * `work-invocation` marks where one /work run on a root began for a session; a
  * `gate-decision` records a per-sub-issue Review-State or Pre-Work Status
- * decision. Neither is announced and neither enters the pairing.
+ * decision. A `fix-attempt` records one automatic fix `/work --nonstop` made
+ * instead of halting (#4035), so the attempt limit is counted by this store,
+ * not by the session, and survives compaction. None is announced and none
+ * enters the pairing.
  */
-const GATE_EVENTS = Object.freeze(['work-invocation', 'gate-decision']);
+const GATE_EVENTS = Object.freeze(['work-invocation', 'gate-decision', 'fix-attempt', 'fix-attempt-commit']);
 
 /**
  * Events recorded for attribution but never reconciled (#2871).
@@ -583,6 +586,9 @@ function record(entry, options = {}) {
       if (Number.isInteger(entry.root)) row.root = entry.root;
       if (typeof entry.gate === 'string') row.gate = entry.gate;
       if (typeof entry.decision === 'string') row.decision = entry.decision;
+      if (typeof entry.failure === 'string') row.failure = entry.failure;
+      if (typeof entry.commit === 'string') row.commit = entry.commit;
+      if (typeof entry.attempt === 'string') row.attempt = entry.attempt;
     }
 
     const { path: file, warning } = resolveLedgerPath(options.cwd || process.cwd(), { git: options._git });
@@ -771,6 +777,58 @@ function findGateDecision({ entries, issue, gate, root, sessionPid }) {
   const hits = invocationWindow({ entries, root, sessionPid })
     .filter((e) => e.event === 'gate-decision' && e.gate === gate && Array.isArray(e.issues) && e.issues.includes(issue));
   return hits.length ? hits[hits.length - 1] : null;
+}
+
+/**
+ * This invocation's fix attempts (#4035), oldest first: for one `failure` on
+ * one `issue`, or every attempt when both are omitted (the nonstop summary).
+ *
+ * Unlike findGateDecision, a null `sessionPid` does not return nothing: it
+ * counts every session's attempts. A reused decision would skip a gate; an
+ * over-count only halts sooner, which is the bounded direction.
+ */
+function findFixAttempts({ entries, issue = null, root, failure = null, sessionPid = null }) {
+  const window = invocationWindow({ entries, root, sessionPid });
+  // A `fix-attempt-commit` row attaches the commit to an attempt `--begin`
+  // recorded before the commit existed (#4035 review).
+  const attached = new Map(window.filter((e) => e.event === 'fix-attempt-commit' && e.attempt).map((e) => [e.attempt, e.commit]));
+  return window
+    .filter((e) => e.event === 'fix-attempt'
+      && (issue == null || (Array.isArray(e.issues) && e.issues.includes(issue)))
+      && (failure == null || e.failure === failure))
+    .map((e) => ({ id: e.id, issue: e.issues[0], failure: e.failure, commit: e.commit || attached.get(e.id) || null, detail: e.detail || null, ts: e.ts }));
+}
+
+/**
+ * The verdict for one failure's attempts so far: `proceed` while another
+ * attempt is allowed, `halt` once `count` reaches `limit` (#4035). A halt
+ * carries the report text listing every attempt, so the halt report names
+ * each one rather than a count.
+ */
+function fixAttemptVerdict({ attempts, limit, issue, failure, warning = null }) {
+  const count = attempts.length;
+  if (count < limit) return { count, limit, verdict: 'proceed', attempts };
+  const lines = [`Halted: #${issue} — ${failure} still failing after ${count} of ${limit} fix attempts (nonstopFixes.attempts)`];
+  attempts.forEach((a, i) => lines.push(`  Attempt ${i + 1}: ${a.commit || '(no commit)'}${a.detail ? ` — ${a.detail}` : ''}`));
+  if (warning) lines.push(`  Limit: ${warning}`);
+  return { count, limit, verdict: 'halt', attempts, report: lines.join('\n') };
+}
+
+/**
+ * The nonstop summary's fix list (#4035): every automatic fix — member,
+ * failure, commit. Printed even when empty, so a run that fixed nothing says
+ * so and a run that fixed something never reads as clean.
+ */
+function formatFixSummary(attempts) {
+  const list = Array.isArray(attempts) ? attempts : [];
+  if (!list.length) return 'Automatic fixes: none';
+  return [`Automatic fixes (${list.length}):`,
+    ...list.map((a) => `  - #${a.issue} ${a.failure} — ${a.commit || '(no commit)'}${a.detail ? ` — ${a.detail}` : ''}`)].join('\n');
+}
+
+/** Record one automatic fix attempt for the current invocation (#4035). */
+function recordFixAttempt({ issue, failure, commit, detail, root }, options = {}) {
+  return record({ event: 'fix-attempt', issues: [issue], root, failure, commit, detail, dispatch: 'skipped' }, options);
 }
 
 /**
@@ -1055,6 +1113,10 @@ module.exports = {
   findGateDecision,
   invocationWindow,
   GATE_DECISIONS,
+  findFixAttempts,
+  fixAttemptVerdict,
+  recordFixAttempt,
+  formatFixSummary,
   cli,
 };
 
@@ -1064,19 +1126,25 @@ module.exports = {
  *   invocation --root R                       mark the start of a /work run
  *   gate --issue N --gate G --root R --decision D   record a decision
  *   gate --issue N --gate G --root R          look one up: {"decision": ...|null}
+ *   fix-attempt --issue N --root R --failure F [--limit L]
+ *                                             attempts so far + proceed|halt (#4035)
+ *   fix-attempt ... --commit SHA [--detail T] record one, then the same verdict
+ *   fix-attempt --root R --list               every attempt this invocation
  */
-function cli(argv, env = process.env, cwd = process.cwd()) {
+function cli(argv, env = process.env, cwd = process.cwd(), seams = {}) {
   const [cmd, ...rest] = argv;
   const opt = {};
   for (let i = 0; i < rest.length; i++) {
     if (!rest[i].startsWith('--')) continue;
+    // #4035: --list and --begin are the switches; every other flag takes a value.
+    if (rest[i] === '--list' || rest[i] === '--begin') { opt[rest[i].slice(2)] = true; continue; }
     // A missing value must not swallow the next flag (#3294 F26).
     const value = rest[i + 1];
     if (value === undefined || value.startsWith('--')) return { ok: false, error: `${rest[i]} requires a value` };
     opt[rest[i].slice(2)] = value;
     i++;
   }
-  const options = { cwd, sessionPid: normalizeSessionPid(env.CLAUDE_PID) };
+  const options = { cwd, sessionPid: normalizeSessionPid(env.CLAUDE_PID), ...(seams._lockWaitMs !== undefined ? { _lockWaitMs: seams._lockWaitMs } : {}) };
   const root = Number(opt.root);
   if (!Number.isInteger(root) || root <= 0) return { ok: false, error: '--root <issue> is required' };
   if (cmd === 'invocation') return recordInvocation({ root }, options);
@@ -1092,11 +1160,119 @@ function cli(argv, env = process.env, cwd = process.cwd()) {
     const found = findGateDecision({ entries: readLedger({ cwd, includeRecordOnly: true }).entries, issue, gate: opt.gate, root, sessionPid: options.sessionPid });
     return { ok: true, decision: found ? found.decision : null };
   }
-  return { ok: false, error: `unknown command ${JSON.stringify(cmd)}; expected invocation or gate` };
+  if (cmd === 'fix-attempt') {
+    // #4035 review: a filesystem or lock error comes back as the envelope the
+    // session reads, never a stack trace; the lock is released by its finally.
+    try {
+      return fixAttemptCli(opt, root, options, cwd, seams);
+    } catch (err) {
+      return { ok: false, error: `fix-attempt failed: ${err && err.message ? err.message : String(err)}` };
+    }
+  }
+  return { ok: false, error: `unknown command ${JSON.stringify(cmd)}; expected invocation, gate or fix-attempt` };
 }
 
+/**
+ * The shape of a fix attempt's commit (#4046): one pattern for --attach and
+ * the one-step --commit path, so the two sites cannot drift apart.
+ */
+const FIX_COMMIT_PATTERN = /^[0-9a-fA-F]{4,40}$/;
+
+/** The fix-attempt subcommand (#4035): look up, record, or list. */
+function fixAttemptCli(opt, root, options, cwd, seams = {}) {
+  const entries = () => readLedger({ cwd, includeRecordOnly: true }).entries;
+  if (opt.list) {
+    const attempts = findFixAttempts({ entries: entries(), root, sessionPid: options.sessionPid });
+    return { ok: true, attempts, summary: formatFixSummary(attempts) };
+  }
+  // #4035 review: attempts are counted inside this session's invocation
+  // window; with no work-invocation for the root every count would be zero
+  // and the limit would never bind, so nothing is looked up or recorded.
+  const hasInvocation = (readLedger({ cwd, includeRecordOnly: true }).entries || [])
+    .some((e) => e && e.event === 'work-invocation' && e.root === root && (options.sessionPid == null || e.sessionPid === options.sessionPid));
+  if (!hasInvocation) {
+    return { ok: false, error: `no work-invocation is recorded for root #${root} in this session; run \`announce-ledger.js invocation --root ${root}\` (rule 08 Step 1) first — without it the attempt limit cannot be counted` };
+  }
+  // #4035 review: the commit of an attempt --begin already counted.
+  if (opt.attach !== undefined) {
+    if (!FIX_COMMIT_PATTERN.test(String(opt.commit || ''))) return { ok: false, error: '--attach <id> needs --commit <a 4-40 character hex sha>' };
+    const known = findFixAttempts({ entries: entries(), root, sessionPid: options.sessionPid }).find((a) => a.id === opt.attach);
+    if (!known) return { ok: false, error: `no fix attempt ${JSON.stringify(opt.attach)} recorded in this invocation` };
+    const rec = record({ event: 'fix-attempt-commit', issues: [known.issue], root, attempt: opt.attach, commit: opt.commit, dispatch: 'skipped' }, options);
+    return rec.ok ? { ok: true, id: rec.id, attempt: opt.attach, issue: known.issue, failure: known.failure, commit: opt.commit } : rec;
+  }
+  const issue = Number(opt.issue);
+  if (!Number.isInteger(issue) || issue <= 0 || !opt.failure) return { ok: false, error: '--issue <N> and --failure <key> are required' };
+  // Where the limit came from travels with every result (#4035 review): an
+  // invalid nonstopFixes.attempts resolves to the default with a warning, and
+  // that warning reaches the session and the halt report, never dropped.
+  let lim;
+  if (opt.limit !== undefined) {
+    const limit = Number(opt.limit);
+    if (!Number.isInteger(limit) || limit < 1) return { ok: false, error: `--limit must be a positive integer; got ${JSON.stringify(opt.limit)}` };
+    lim = { limit, limitSource: 'flag' };
+  } else {
+    const r = require('./framework-config.js').resolveNonstopFixes(cwd);
+    lim = { limit: r.attempts, limitSource: r.source };
+    if (r.warning) lim.warning = r.warning;
+    if (r.ignored !== undefined) lim.ignored = r.ignored;
+  }
+  const { limit } = lim;
+  const find = () => findFixAttempts({ entries: entries(), issue, root, failure: opt.failure, sessionPid: options.sessionPid });
+  const verdict = () => ({ ...fixAttemptVerdict({ attempts: find(), limit, issue, failure: opt.failure, warning: lim.warning }), ...lim });
+  // A lookup: neither --begin (count now, commit later) nor --commit (one step).
+  if (opt.commit === undefined && !opt.begin) return { ok: true, ...verdict() };
+  // #4046: the one-step path checks the sha as --attach does, before the
+  // lock, so an arbitrary string never reaches the fix list as a commit.
+  if (!opt.begin && !FIX_COMMIT_PATTERN.test(String(opt.commit))) {
+    return { ok: false, ...lim, error: `--commit needs a 4-40 character hex sha; got ${JSON.stringify(opt.commit)} — no fix attempt recorded for #${issue} ${opt.failure}` };
+  }
+  // The check and the append happen under the writers' lock (reentrant, so
+  // record()'s own append re-enters it): two writers on one owner and failure
+  // cannot both pass the check and exceed the limit (#4035 review).
+  const file = resolveLedgerPath(cwd, { git: options._git }).path;
+  ensureLedgerDir(file);
+  const lock = acquireLock(file, { waitMs: options._lockWaitMs, onStale: options._onStaleLock });
+  // A writer that cannot take the lock records nothing: proceeding unlocked
+  // would let two writers both pass the check (#4035 review).
+  if (!lock) return { ok: false, ...lim, error: `the ledger writers' lock was not acquired within its wait; no fix attempt recorded for #${issue} ${opt.failure} — retry` };
+  try {
+    if (typeof seams._insideLock === 'function') seams._insideLock(lock.lock);
+    const before = verdict();
+    // Recording past the limit is refused: the session asks first, and a halt
+    // verdict means no further attempt was allowed.
+    if (before.verdict === 'halt') return { ok: false, ...before, error: `the attempt limit (${limit}) is already reached for #${issue} ${opt.failure}; halt` };
+    const rec = recordFixAttempt({ issue, failure: opt.failure, commit: opt.begin ? undefined : opt.commit, detail: opt.detail, root }, options);
+    if (!rec.ok) return rec;
+    // Recorded is not halted (#4035 review): the fix has not been tried yet.
+    // The lookup after the re-run decides; this reports what is left.
+    const attempts = find();
+    return { ok: true, id: rec.id, verdict: 'recorded', count: attempts.length, remaining: Math.max(0, limit - attempts.length), attempts, ...lim };
+  } finally {
+    releaseLock(lock, { beforeRemove: options._beforeReleaseRemove });
+  }
+}
+
+/**
+ * The command-line entry (#4035 review): one JSON envelope whatever happens,
+ * and exit 1 on a failure or a `halt` verdict — the code attribute-sweep and
+ * review-outcome give a halt, so every halt in the --nonstop fix loop reads alike.
+ *
+ * @returns {{result: object, code: 0|1}}
+ */
+function main(argv, env = process.env, cwd = process.cwd(), seams = {}) {
+  let result;
+  try {
+    result = cli(argv, env, cwd, seams);
+  } catch (err) {
+    result = { ok: false, error: err && err.message ? err.message : String(err) };
+  }
+  return { result, code: result.ok && result.verdict !== 'halt' ? 0 : 1 };
+}
+module.exports.main = main;
+
 if (require.main === module) {
-  const result = cli(process.argv.slice(2));
+  const { result, code } = main(process.argv.slice(2));
   process.stdout.write(JSON.stringify(result) + '\n');
-  process.exit(result.ok ? 0 : 1);
+  process.exit(code);
 }

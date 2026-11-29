@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  * framework-config.js — Read/validate/write helper for framework-config.json
  *
  * Purpose: Single entry point for all writers of framework-config.json. Every
@@ -56,6 +56,14 @@ const DEFAULT_VERIFICATION_MODE = 'automated-tests';
  */
 const DEFAULT_REVIEW_EXPANSION_CAP = 20;
 const REVIEW_EXPANSION_BOUNDS = Object.freeze({ minimum: 1, maximum: 50 });
+
+/**
+ * The `--nonstop` fix-attempt limit (#4035). The schema documents the same
+ * default and bounds; `framework-config.test.js` keeps the copies in step.
+ * Small by design: each attempt is an unattended commit on a guess.
+ */
+const DEFAULT_NONSTOP_FIX_ATTEMPTS = 2;
+const NONSTOP_FIX_ATTEMPT_BOUNDS = Object.freeze({ minimum: 1, maximum: 5 });
 const SCHEMA_REL_PATH = '.claude/metadata/framework-config.schema.json';
 
 let cachedValidator = null;
@@ -597,6 +605,44 @@ function resolveReviewExpansion(cwd = process.cwd()) {
 }
 
 /**
+ * How many automatic fix attempts `/work --nonstop` makes per failure before
+ * it halts (#4035): `nonstopFixes.attempts`, default 2.
+ *
+ * Every path that is not a declared in-bounds integer resolves to the
+ * default — absent key or file, unreadable file, a non-object block, and a
+ * zero, negative, fractional, string or over-bound value — and every one
+ * but the absent cases says why, so a typo never becomes an unbounded loop
+ * and never passes silently.
+ *
+ * @param {string} [cwd] - Project root
+ * @returns {{ attempts: number, source: 'project-config'|'default', ignored?: *, warning?: string }}
+ */
+function resolveNonstopFixes(cwd = process.cwd()) {
+  const fallback = { attempts: DEFAULT_NONSTOP_FIX_ATTEMPTS, source: 'default' };
+  let config;
+  try {
+    config = read(cwd);
+  } catch (err) {
+    if (!fs.existsSync(path.join(cwd, CONFIG_FILENAME))) return fallback;
+    return { ...fallback, warning: `nonstopFixes resolved to the default (${DEFAULT_NONSTOP_FIX_ATTEMPTS} attempts): ${err.message}` };
+  }
+  const block = config && config.nonstopFixes;
+  if (block === undefined) return fallback;
+  if (!block || typeof block !== 'object' || Array.isArray(block)) {
+    return { ...fallback, ignored: block, warning: `nonstopFixes ${JSON.stringify(block)} is not an object; resolved to ${DEFAULT_NONSTOP_FIX_ATTEMPTS} attempts.` };
+  }
+  const v = block.attempts;
+  if (v === undefined) return fallback;
+  const { minimum, maximum } = NONSTOP_FIX_ATTEMPT_BOUNDS;
+  if (Number.isInteger(v) && v >= minimum && v <= maximum) return { attempts: v, source: 'project-config' };
+  return {
+    ...fallback,
+    ignored: v,
+    warning: `nonstopFixes.attempts ${JSON.stringify(v)} is not an integer from ${minimum} to ${maximum}; resolved to ${DEFAULT_NONSTOP_FIX_ATTEMPTS}.`,
+  };
+}
+
+/**
  * The concurrent-reviewer cap for a multi-issue `/review-issue` (#3803).
  *
  * Resolution order: `--agents N` > `framework-config.json` `reviewAgents` >
@@ -898,6 +944,9 @@ module.exports = {
   resolveReviewExpansion,
   DEFAULT_REVIEW_EXPANSION_CAP,
   REVIEW_EXPANSION_BOUNDS,
+  resolveNonstopFixes,
+  DEFAULT_NONSTOP_FIX_ATTEMPTS,
+  NONSTOP_FIX_ATTEMPT_BOUNDS,
   resolveReviewConcurrency,
   DEFAULT_REVIEW_AGENTS: DEFAULT_MAX_AGENTS,
   VERIFICATION_MODES,

@@ -1,7 +1,7 @@
 {
   "$schema": "./.claude/scripts/framework/manifest-schema.json",
   "name": "IDPF Framework",
-  "version": "0.123.0",
+  "version": "0.124.0",
   "description": "Interactive Development Process Frameworks for AI-assisted software development",
   "consumerCompatibility": {
     "praxisHubManager": {
@@ -409,6 +409,12 @@
           "env": "both"
         },
         {
+          "id": "nonstop-config",
+          "file": "nonstop-config.md",
+          "marker": "managed",
+          "env": "both"
+        },
+        {
           "id": "overwatch",
           "file": "overwatch.md",
           "marker": "managed",
@@ -566,7 +572,6 @@
           "create-epic.js",
           "daily-log-collect.js",
           "dependency-check.js",
-          "diagram-design-detect.js",
           "done-preamble.js",
           "done-verify.js",
           "epic-complexity.js",
@@ -582,11 +587,11 @@
           "log-changed-files.js",
           "merge-pr.js",
           "mockup-ac-generator.js",
-          "mockup-detect-framework.js",
           "mockup-element-extractor.js",
           "mockup-token-styles.js",
           "mockups-server.js",
           "nonstop-audit.js",
+          "nonstop-config.js",
           "overwatch-config.js",
           "paths-preamble.js",
           "peer-announce.js",
@@ -712,6 +717,7 @@
           "paths-marker.js",
           "peer-unreachable-reasons.js",
           "prd-tracker-lookup.js",
+          "pre-push-tests.js",
           "prior-art-marker.js",
           "prior-art-surfaces.js",
           "project-skills-check.js",

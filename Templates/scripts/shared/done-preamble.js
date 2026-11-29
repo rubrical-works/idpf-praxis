@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  * @description Consolidate deterministic validation and status transitions for the /done command into a single script invocation. Replaces 6-8 sequential tool round-trips. Validates issue state, checks acceptance criteria, detects epic membership, and returns structured JSON envelope for LLM continuation.
  *
  * Epic guard (#2367): the conditional auto-move-to-done is skipped when the
@@ -244,9 +244,12 @@ function buildEpicContinuation({ issueNumber, parent, siblings }) {
  * @param {number} issueNum
  * @param {{ number: number }|null} parentRef - `parentIssue` from the issue view
  * @param {Function} [execJSONFn] - injectable for tests
+ * @param {Map<number, object>|null} [parentViews] - a batch's cache of parent
+ *   `labels,subIssues` views (#4029): every child of one parent shares a single
+ *   lookup. A hit costs no call; a failed lookup is never cached.
  * @returns {Promise<{ nextSteps: object|null, calls: number, warning?: string }>}
  */
-async function resolveEpicContinuation(issueNum, parentRef, execJSONFn = execJSON) {
+async function resolveEpicContinuation(issueNum, parentRef, execJSONFn = execJSON, parentViews = null) {
   if (!parentRef || !parentRef.number) return { nextSteps: null, calls: 0 };
   const epicNum = parentRef.number;
   // A { code, message } object like every other warnings[] entry (#3357).
@@ -254,18 +257,25 @@ async function resolveEpicContinuation(issueNum, parentRef, execJSONFn = execJSO
     code: 'EPIC_CONTINUATION_UNAVAILABLE',
     message: `Could not check parent #${epicNum} for unprocessed sub-issues; run /work #${epicNum} if any remain.`,
   };
-  const parentResult = await execJSONFn(`gh pmu view ${epicNum} --json=labels,subIssues`, 'NOT_FOUND', `Issue #${epicNum} not found`);
-  if (parentResult.error) return { nextSteps: null, calls: 1, warning };
+  let calls = 0;
+  let parentResult = parentViews ? parentViews.get(epicNum) : undefined;
+  if (!parentResult) {
+    parentResult = await execJSONFn(`gh pmu view ${epicNum} --json=labels,subIssues`, 'NOT_FOUND', `Issue #${epicNum} not found`);
+    calls++;
+    if (parentViews && !parentResult.error) parentViews.set(epicNum, parentResult);
+  }
+  if (parentResult.error) return { nextSteps: null, calls, warning };
   const parent = { number: epicNum, labels: parentResult.data.labels };
-  if (!hasEpicLabel(parent.labels)) return { nextSteps: null, calls: 1 };
+  if (!hasEpicLabel(parent.labels)) return { nextSteps: null, calls };
   const open = (parentResult.data.subIssues || [])
     .filter(s => String(s.state || '').toUpperCase() === 'OPEN' && s.number !== issueNum)
     .map(s => s.number);
-  if (open.length === 0) return { nextSteps: null, calls: 1 };
+  if (open.length === 0) return { nextSteps: null, calls };
   const sibResult = await execJSONFn(`gh pmu view ${open.join(' ')} --json=number,status,labels`, 'NOT_FOUND', 'Sub-issues not found');
-  if (sibResult.error) return { nextSteps: null, calls: 2, warning };
+  calls++;
+  if (sibResult.error) return { nextSteps: null, calls, warning };
   const siblings = Array.isArray(sibResult.data) ? sibResult.data : [sibResult.data];
-  return { nextSteps: buildEpicContinuation({ issueNumber: issueNum, parent, siblings }), calls: 2 };
+  return { nextSteps: buildEpicContinuation({ issueNumber: issueNum, parent, siblings }), calls };
 }
 
 // ─── Label Detection ───
@@ -602,6 +612,63 @@ async function moveToDone(issueNum) {
   }
 }
 
+/**
+ * Move several issues to Done in one `gh pmu move <n> <n> … --status done --yes`
+ * call (#4029). The project and field metadata every move fetches — most of
+ * its time — is then paid once per batch instead of once per issue.
+ *
+ * Each issue's outcome is still its own. The multi-issue form validates every
+ * member's checkboxes before it changes anything, and refuses the whole batch
+ * when one member fails; it prints `Updating #N... done` for each member it
+ * did move. A member with no `done` line — the whole batch refused, a member
+ * skipped or failed — is moved again on its own with moveToDone, so it reports
+ * exactly what a one-issue run would: moved, or MOVE_FAILED with its own error.
+ *
+ * The gh-pmu contract this relies on, read from gh-pmu 1.8.0 source
+ * (`cmd/move.go`, `runMoveWithDeps`, at commit f4df12b):
+ * - Checkbox validation (`validateStatusTransition`, line 429) runs for every
+ *   member before any change, and a failure returns the errors without
+ *   updating anything (line 451: `if !opts.dryRun && validationErrors.HasErrors()`).
+ *   That happens before `--yes` is read (line 520), so `--yes` only answers the
+ *   bulk-update confirmation. It never waives validation: only `--force` does.
+ * - With more than one issue argument (`multiIssueMode`, line 475), each member
+ *   prints `Updating #N... ` (line 605) followed by `done` (line 704),
+ *   `failed` (lines 633, 681) or `skipped (not in project)` (line 611).
+ * The fixtures in tests/scripts/shared/done-preamble.test.js (#4029) follow
+ * that output shape.
+ *
+ * @param {number[]} issueNums
+ * @param {{ moveOne?: Function }} [deps] - injectable per-issue move, for tests
+ * @returns {Promise<{ results: Map<number, object>, calls: number, fallback: number[] }>}
+ *   `results` holds a moveToDone-shaped result per issue; `fallback` names the
+ *   issues moved on their own after the batched call.
+ */
+async function moveManyToDone(issueNums, deps = {}) {
+  const moveOne = deps.moveOne || moveToDone;
+  const nums = [...new Set(issueNums)];
+  const results = new Map();
+  if (nums.length === 0) return { results, calls: 0, fallback: [] };
+  if (nums.length === 1) {
+    results.set(nums[0], await moveOne(nums[0]));
+    return { results, calls: 1, fallback: [] };
+  }
+  let stdout = '';
+  try {
+    // One call does every member's mutation, so its bound grows with the batch.
+    const timeout = 30000 + 3000 * nums.length;
+    ({ stdout } = await execAsync(`gh pmu move ${nums.join(' ')} --status done --yes`, { ...EXEC_OPTS, timeout }));
+  } catch (e) {
+    stdout = e && e.stdout ? e.stdout.toString() : '';
+  }
+  const moved = new Set([...String(stdout || '').matchAll(/Updating #(\d+)\.\.\. done\b/g)].map((m) => Number(m[1])));
+  const fallback = nums.filter((n) => !moved.has(n));
+  for (const n of nums) {
+    if (moved.has(n)) results.set(n, { moved: true });
+    else results.set(n, await moveOne(n));
+  }
+  return { results, calls: 1 + fallback.length, fallback };
+}
+
 // ─── PRD tracker lifecycle box (#3636) ───
 
 /**
@@ -926,9 +993,47 @@ async function runReleaseHandoff(issueNum, { issue, fileQaFn, writeBodyFn = defa
  * @param {object} [options.deps] - Injected collaborators for tests: `fileQaFn`
  *   `writeBodyFn` and `gateMarkersPath` (release hand-off), `resolvePrdTracker`, `checkLifecycleBox`
  *   and `load` (the PRD tracker lifecycle box, see applyTestPlanApprovedBox).
+ * @param {object} [options.batch] - Set by runBatch (#4029): the batch-invariant
+ *   lookups (branch tracker, parent views) one batch shares. Absent for one issue.
  * @returns {Promise<object>} JSON envelope
  */
 async function runSingleIssue(issueNum, options = {}) {
+  const prepared = await prepareIssue(issueNum, options);
+  if (prepared.envelope) return prepared.envelope;
+  const { state } = prepared;
+  let moveResult = null;
+  if (state.wantsMove) {
+    state.roundTrips++;
+    moveResult = await moveToDone(issueNum);
+  }
+  return finishIssue(state, moveResult);
+}
+
+/**
+ * The branch tracker, resolved once per batch (#4029): `gh pmu branch current`
+ * names the same tracker for every issue in a run. Without a batch it is
+ * resolved on each call, as before.
+ * @param {object|undefined} batch
+ * @returns {number|null}
+ */
+function trackerFor(batch) {
+  if (!batch) return resolveTracker();
+  if (!('tracker' in batch)) batch.tracker = resolveTracker();
+  return batch.tracker;
+}
+
+/**
+ * Everything runSingleIssue does before the move to Done: data gathering,
+ * diff verification, the PRD redirect, status validation, the epic
+ * continuation, and the release hand-off and post-release pointers (steps
+ * 1–6b). runBatch calls it for every issue before it moves any of them.
+ * @param {number} issueNum
+ * @param {object} options - as runSingleIssue
+ * @returns {Promise<{ envelope: object } | { state: object }>} a finished
+ *   envelope when the run ends before the move; otherwise the state finishIssue
+ *   needs, with `wantsMove` saying whether a move to Done is due.
+ */
+async function prepareIssue(issueNum, options = {}) {
   const warnings = [];
   let roundTrips = 0;
   // --yes fixes the answer to both consents in advance (#3658): the move a
@@ -949,22 +1054,22 @@ async function runSingleIssue(issueNum, options = {}) {
 
   // 2. Validate data result
   if (dataResult.error) {
-    return buildErrorEnvelope([dataResult.error]);
+    return { envelope: buildErrorEnvelope([dataResult.error]) };
   }
 
   // 3. Check for PRD label (redirect)
   if (hasPrdLabel(dataResult.issue.labels)) {
-    return buildErrorEnvelope([{
+    return { envelope: buildErrorEnvelope([{
       code: 'PRD_REDIRECT',
       message: `Issue #${issueNum} has the "prd" label.`,
       suggestion: `Use /complete-prd #${issueNum} to close PRD trackers.`
-    }]);
+    }]) };
   }
 
   // 4. Check status (must be in_review) — status from consolidated call
   const statusValidation = validateStatus(dataResult.status, issueNum);
   if (statusValidation.error) {
-    return buildErrorEnvelope([statusValidation.error]);
+    return { envelope: buildErrorEnvelope([statusValidation.error]) };
   }
 
   // Computed once (#3667): gates the release hand-off (6a) and the move (7).
@@ -975,11 +1080,13 @@ async function runSingleIssue(issueNum, options = {}) {
   const approvalInput = { labels: dataResult.issue.labels, body: dataResult.issue.body };
 
   // 5a. Default-mode epic continuation (#3325): a sub-issue whose parent epic
-  // still has unprocessed siblings hands back to a fresh /work #<epic>.
-  const continuation = await resolveEpicContinuation(issueNum, dataResult.parent);
+  // still has unprocessed siblings hands back to a fresh /work #<epic>. A
+  // batch shares one view of each parent across its children (#4029).
+  const parentViews = options.batch ? options.batch.parentViews : null;
+  const continuation = await resolveEpicContinuation(issueNum, dataResult.parent, execJSON, parentViews);
   roundTrips += continuation.calls;
   if (continuation.warning) warnings.push(continuation.warning);
-  let nextSteps = mergeNextSteps(buildApprovalNextSteps(approvalInput), continuation.nextSteps);
+  const nextSteps = mergeNextSteps(buildApprovalNextSteps(approvalInput), continuation.nextSteps);
 
   // 6. Process diff verification result
   let diffVerification = null;
@@ -1011,19 +1118,19 @@ async function runSingleIssue(issueNum, options = {}) {
   const moveEligible = isMoveEligible(consentMove, diffVerification);
   const performHandoff = gates0.eligible && consentHandoff && moveEligible;
   if (gates0.eligible && !performHandoff) {
-    const context = { issue: dataResult.issue, status: dataResult.status, ci: gatherCiData(), tracker: resolveTracker(), trackerLinked: false };
+    const context = { issue: dataResult.issue, status: dataResult.status, ci: gatherCiData(), tracker: trackerFor(options.batch), trackerLinked: false };
     if (nextSteps) context.nextSteps = nextSteps;
     const gates = { movedToDone: false, releaseHandoff: { offered: true, criteria: gates0.gated.map((g) => g.criterion) } };
     if (consentHandoff) gates.releaseHandoff.refused = 'move-unconfirmed';
     const envelope = attachDiffVerification(buildSuccessEnvelope(context, gates, warnings), diffVerification);
     envelope.roundTrips = roundTrips;
-    return envelope;
+    return { envelope };
   }
   if (performHandoff) {
     const handoff = await runReleaseHandoff(issueNum, { issue: dataResult.issue, fileQaFn: deps.fileQaFn, writeBodyFn: deps.writeBodyFn, markersPath: deps.gateMarkersPath });
     roundTrips += handoff.handedOff.length + (handoff.handedOff.length ? 1 : 0);
     if (!handoff.ok) {
-      return buildErrorEnvelope([{ ...handoff.error, handedOff: handoff.handedOff }]);
+      return { envelope: buildErrorEnvelope([{ ...handoff.error, handedOff: handoff.handedOff }]) };
     }
     dataResult.issue.body = handoff.body;
     releaseHandoff = { offered: false, handedOff: handoff.handedOff };
@@ -1046,22 +1153,42 @@ async function runSingleIssue(issueNum, options = {}) {
       try {
         await (deps.writeBodyFn || defaultWriteBody)(issueNum, body);
       } catch (e) {
-        return buildErrorEnvelope([{ code: 'BODY_WRITE_FAILED', message: `The post-release QA pointer box${pointed.length === 1 ? '' : 'es'} of #${issueNum} could not be checked: ${(e && e.message) || e}. Nothing was moved.` }]);
+        return { envelope: buildErrorEnvelope([{ code: 'BODY_WRITE_FAILED', message: `The post-release QA pointer box${pointed.length === 1 ? '' : 'es'} of #${issueNum} could not be checked: ${(e && e.message) || e}. Nothing was moved.` }]) };
       }
       roundTrips++;
       dataResult.issue.body = body;
     }
   }
 
-  // 7. Conditional move to done — epic guard (#2367): skip auto-move when the
-  // issue has the `epic` label so the /done command spec's epic flow can
-  // process sub-issues first, then close the epic explicitly. The end state
-  // (epic reaches Done only after sub-issues) otherwise gets inverted and
-  // has to be recovered in a follow-up batch.
+  // 7. The move to done is due unless the epic guard (#2367) holds it: an
+  // issue with the `epic` label is never auto-moved, so the /done command
+  // spec's epic flow can process sub-issues first, then close the epic
+  // explicitly. The end state (epic reaches Done only after sub-issues)
+  // otherwise gets inverted and has to be recovered in a follow-up batch.
+  return {
+    state: {
+      issueNum, options, warnings, roundTrips, dataResult, approvalInput, continuation,
+      nextSteps, diffVerification, consentMove, releaseHandoff, postReleaseQa,
+      wantsMove: !isEpic && moveEligible,
+    }
+  };
+}
+
+/**
+ * Everything runSingleIssue does after the move to Done (steps 7–9): the epic
+ * guard's skip signal, the PRD tracker lifecycle box, CI data and the branch
+ * tracker link. The move itself is made by the caller — one moveToDone for a
+ * single issue, one moveManyToDone for a batch — and passed in.
+ * @param {object} state - prepareIssue's state
+ * @param {{ moved: boolean, error?: object }|null} moveResult - null when no move was due
+ * @returns {Promise<object>} JSON envelope
+ */
+async function finishIssue(state, moveResult) {
+  const { issueNum, options, warnings, dataResult, approvalInput, continuation, diffVerification, releaseHandoff, postReleaseQa } = state;
+  let { roundTrips, nextSteps } = state;
+
   let movedToDone = false;
-  if (!isEpic && moveEligible) {
-    roundTrips++;
-    const moveResult = await moveToDone(issueNum);
+  if (moveResult) {
     if (moveResult.error) {
       return buildErrorEnvelope([moveResult.error]);
     }
@@ -1073,7 +1200,7 @@ async function runSingleIssue(issueNum, options = {}) {
   // case so a caller can tell them apart (#2670).
   const moveSkip = classifyMoveSkip({
     labels: dataResult.issue.labels,
-    forceMove: consentMove,
+    forceMove: state.consentMove,
     diffVerification
   });
   if (moveSkip.warning) {
@@ -1097,17 +1224,22 @@ async function runSingleIssue(issueNum, options = {}) {
     }
   }
 
-  // 8. CI pre-check data + tracker resolution (both local, no network)
+  // 8. CI pre-check data + tracker resolution (once per batch, #4029)
   const ciData = gatherCiData();
-  const trackerNum = resolveTracker();
+  const trackerNum = trackerFor(options.batch);
 
-  // 9. Branch tracker linking (only after successful move to done)
+  // 9. Branch tracker linking (only after successful move to done). An issue
+  // whose parent already is the tracker is linked: no `gh pmu sub add` (#4029).
   let trackerLinked = false;
   if (movedToDone && trackerNum) {
-    const linkResult = await linkToTracker(issueNum, trackerNum);
-    trackerLinked = linkResult.linked;
-    if (linkResult.warning) {
-      warnings.push(linkResult.warning);
+    if (dataResult.parent && dataResult.parent.number === trackerNum) {
+      trackerLinked = true;
+    } else {
+      const linkResult = await linkToTracker(issueNum, trackerNum);
+      trackerLinked = linkResult.linked;
+      if (linkResult.warning) {
+        warnings.push(linkResult.warning);
+      }
     }
   }
 
@@ -1143,6 +1275,68 @@ async function runSingleIssue(issueNum, options = {}) {
 
   const envelope = attachDiffVerification(buildSuccessEnvelope(context, gates, warnings), diffVerification);
   envelope.roundTrips = roundTrips;
+  return envelope;
+}
+
+/**
+ * The --issues run (#4029). Every issue goes through prepareIssue first, in
+ * argument order; then the issues whose move is due move to Done in one
+ * moveManyToDone call; then each is finished, in argument order. Every
+ * per-issue gate — AC verification, the epic guard, the release hand-off —
+ * runs in prepareIssue exactly as for one issue; only the moves, the branch
+ * tracker and shared parent views are batched.
+ *
+ * A member that throws, in preparation or when it is finished, gets its own
+ * UNEXPECTED error envelope and the batch goes on. Members prepared before it
+ * may already have filed QA issues or rewritten their bodies, so they are
+ * still moved and reported, never abandoned.
+ * @param {number[]} issues
+ * @param {object} options - as runSingleIssue, applied to every issue
+ * @param {{ moveOne?: Function, prepare?: Function, finish?: Function }} [batchDeps] -
+ *   injectable for tests: `moveOne` is passed to moveManyToDone; `prepare` and
+ *   `finish` replace prepareIssue and finishIssue
+ * @returns {Promise<object>} the batch envelope, with `moveBatch` naming the
+ *   issues moved, the move calls made, and any issue moved on its own
+ */
+async function runBatch(issues, options = {}, batchDeps = {}) {
+  const prepare = batchDeps.prepare || prepareIssue;
+  const finish = batchDeps.finish || finishIssue;
+  const thrown = (num, e) => ({ envelope: buildErrorEnvelope([{ code: 'UNEXPECTED', message: `#${num}: ${(e && e.message) || e}` }]) });
+  // A repeated number is one issue (#4029): processed once, at its first
+  // position. Processing it twice would finish both entries as moved and
+  // link it and write its lifecycle box twice.
+  const unique = [...new Set(issues)];
+  const repeated = [...new Set(issues.filter((n, i) => issues.indexOf(n) !== i))];
+  const batch = { parentViews: new Map() };
+  const memberOptions = { ...options, batch };
+  const prepared = [];
+  for (const num of unique) {
+    try {
+      prepared.push(await prepare(num, memberOptions));
+    } catch (e) {
+      prepared.push(thrown(num, e));
+    }
+  }
+  const movers = prepared.filter((p) => p.state && p.state.wantsMove).map((p) => p.state.issueNum);
+  const moves = await moveManyToDone(movers, batchDeps);
+  const results = [];
+  for (const p of prepared) {
+    if (p.envelope) {
+      results.push(p.envelope);
+    } else {
+      try {
+        results.push(await finish(p.state, p.state.wantsMove ? moves.results.get(p.state.issueNum) : null));
+      } catch (e) {
+        results.push(thrown(p.state.issueNum, e).envelope);
+      }
+    }
+  }
+  const envelope = buildBatchEnvelope(unique, results, moves.calls);
+  if (repeated.length) {
+    const duplicateWarning = { code: 'DUPLICATE_ISSUES', message: `Repeated in --issues and processed once: ${repeated.map((n) => `#${n}`).join(', ')}.` };
+    envelope.warnings.push(duplicateWarning);
+  }
+  envelope.moveBatch = { issues: movers, calls: moves.calls, fallback: moves.fallback };
   return envelope;
 }
 
@@ -1236,9 +1430,11 @@ async function runDiscovery(options = {}) {
  *
  * @param {number[]} issues   The batch, in argument order
  * @param {object[]} results  One runSingleIssue envelope per issue
+ * @param {number} [batchCalls]  Calls made for the batch as a whole, not by
+ *   any one issue: the batched move (#4029)
  * @returns {object}
  */
-function buildBatchEnvelope(issues, results) {
+function buildBatchEnvelope(issues, results, batchCalls = 0) {
   const allFailed = results.length > 0 && results.every((r) => !r.ok);
   return {
     ok: !allFailed,
@@ -1248,7 +1444,7 @@ function buildBatchEnvelope(issues, results) {
       ? [{ code: 'ALL_MEMBERS_FAILED', message: `Every issue in the batch failed: ${issues.map((n) => `#${n}`).join(', ')}.` }]
       : [],
     warnings: [],
-    roundTrips: results.reduce((sum, r) => sum + (r.roundTrips || 0), 0)
+    roundTrips: results.reduce((sum, r) => sum + (r.roundTrips || 0), batchCalls)
   };
 }
 
@@ -1299,12 +1495,9 @@ async function main() {
   }
 
   if (parsed.mode === 'batch') {
-    // Batch mode: process each issue sequentially (order matters for side effects)
-    const results = [];
-    for (const num of parsed.issues) {
-      results.push(await runSingleIssue(num, issueOptions(parsed)));
-    }
-    const envelope = buildBatchEnvelope(parsed.issues, results);
+    // Batch mode (#4029): every issue's gates in argument order, then one
+    // batched move, then each issue finished in argument order.
+    const envelope = await runBatch(parsed.issues, issueOptions(parsed));
     if (parsed.yes) envelope.yes = true;
     process.stdout.write(JSON.stringify(envelope, null, 2) + '\n');
     process.exit(envelope.ok ? 0 : 1);
@@ -1353,6 +1546,10 @@ module.exports = {
   validateStatus,
   runDiffVerification,
   moveToDone,
+  moveManyToDone,
+  prepareIssue,
+  finishIssue,
+  runBatch,
   gatherCiData,
   resolveTracker,
   linkToTracker,

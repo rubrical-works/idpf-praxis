@@ -249,6 +249,7 @@ Where `#42` is a proposal or enhancement issue.
 |------|--------|
 | `--quick` | Runs only the first three categories (Nominal, Alternative, Exception). |
 | `--dry-run` | Generates all candidates as a non-interactive summary — no prompts, no file changes. |
+| `--auto` | Generates every path for every active category without per-category prompts, scores each from 1 to 5 on feasibility, complexity and value (`unscored` when the content cannot justify a score), and asks you once to write, drop paths by number, or discard. Combines with `--quick`, `--categories` and `--dry-run`. |
 | `--categories <ids>` | Re-runs selected categories only. Valid: `nominal`, `alternative`, `exception`, `edge`, `corner`, `negative`. |
 | `--from-code [path]` | Discovers paths from source code instead of the proposal text. |
 
@@ -287,12 +288,11 @@ These three commands form a pipeline:
 
 **`/catalog-screens`** produces structured screen specs with element inventories (inputs, buttons, selects). It works in both directions: choose "Create new screen specs" to describe screens manually for greenfield work, or "Initialize full screen catalog" to bulk-discover them from existing source (React, Vue, Electron, vanilla HTML, React Native) as an "as-built" snapshot. Either way, every screen is registered in `Mockups/screen-catalog.json`.
 
-**`/mockups`** creates the visual representation. Choose one of four output formats:
+**`/mockups`** creates the visual representation. Choose one of three output formats:
 
 - **Interactive HTML mockups** → `Screens/*.html` — self-contained pages you open in a browser, showing each UI state with implementation notes attached
 - **ASCII/text mockups** → `AsciiScreens/`
-- **Interactive UI mockups (drawio.svg)** → `Screens/`
-- **Both ASCII + drawio.svg** → written to both directories
+- **Both ASCII + HTML** → `AsciiScreens/` and `Screens/*.html`
 
 and one of six content sources:
 
@@ -333,7 +333,7 @@ Mockups/
   └── {Name}/
       ├── Specs/              ← Screen specs (from /catalog-screens)
       ├── AsciiScreens/       ← Text mockups (from /mockups)
-      ├── Screens/            ← HTML and drawio.svg mockups (from /mockups)
+      ├── Screens/            ← HTML mockups (from /mockups)
       ├── AC/                 ← Acceptance criteria JSON (when #NN was passed)
       └── README.md           ← Auto-generated index
 ```
@@ -362,7 +362,7 @@ Where `#42` is the proposal's tracking issue.
 2. Analyzes gaps (missing user stories, acceptance criteria, technical requirements)
 3. Asks clarifying questions based on what's missing
 4. Generates user stories grouped into epics with acceptance criteria
-5. Creates UML diagrams (use case, activity)
+5. Creates UML diagrams (use case, activity) in the style you choose: **Mermaid** (a `.md` file per diagram that renders on GitHub, plus an `.html` viewer, in `Diagrams/`; needs the `mermaid-uml` skill) or **ASCII** (inline in the PRD). Without the `mermaid-uml` skill, ASCII is used and you are told why
 6. Generates a TDD test plan from acceptance criteria
 7. Moves the proposal to `Proposal/Implemented/`
 8. Creates a PRD tracking issue (labeled `prd`)
@@ -374,7 +374,7 @@ If your project declares a gate e2e suite in `testing.suites[]` (chosen during `
 PRD/Dark-Mode-Support/
   ├── PRD-Dark-Mode-Support.md     ← Requirements document
   ├── Test-Plan-Dark-Mode-Support.md  ← TDD test plan
-  └── Diagrams/                    ← UML diagrams
+  └── Diagrams/                    ← UML diagrams (Mermaid style only)
 ```
 
 **Next step:** Review the PRD, then review and approve the test plan, then create the backlog.
@@ -499,7 +499,7 @@ Naming the same issue twice assigns it once, including when you list an issue ex
 4. Moves the issue to `in_progress`
 5. Extracts acceptance criteria into a todo list
 6. Loads the process framework (IDPF-Agile dispatches to TDD: RED-GREEN-REFACTOR)
-7. The AI implements the work, checking off acceptance criteria as they're met
+7. The AI implements the work, checking off acceptance criteria as they're met. By default the implementation is done by a spawned implementer agent while the main session keeps the gates, status moves and STOP; pass `--inline` to implement in the main session instead
 8. Runs every test suite your project declares (see below) — all must pass
 9. When all criteria pass, moves the issue to `in_review`
 10. **STOPS** — waits for you to say "done"
@@ -533,6 +533,8 @@ Each acceptance criterion goes through this cycle. You'll see progress as it wor
 **For epics:** Before the first story is touched, the assistant checks the review state of the epic and every story it will work, reviews any that were never reviewed (telling you how many first), and asks one question if any carry unresolved findings. It then works through the stories one at a time, with a STOP boundary after each story reaches `in_review`. You review and approve each story before the next one begins.
 
 **Three ways to run an epic.** The default above is one story at a time with a STOP after each. `--nonstop` removes the STOPs and runs every story to `in_review` before stopping once. `--concurrent` keeps the one-at-a-time safety where it matters and adds parallelism where it is provably safe: stories whose declared files do not overlap and whose `**Depends on:**` lines are satisfied run at once, each in its own worktree with its own agent, and are merged back through a review gate. It runs every group in one go — no STOP per group — and **STOPs once, at the end**, with a report naming every group and each story's status; stories the plan cannot prove safe run one at a time after the last group. Anything that needs you (a merge conflict, a failed gate, unresolved review findings, a failing test sweep) halts the run with every worktree kept. Add `--nonstop` for the rolling schedule: a story starts as soon as a slot frees rather than when its whole group has finished.
+
+**Under `--nonstop`, recoverable failures are fixed before the run halts.** A test that fails after the GREEN step, or a failing end-of-run test sweep (attributed to the one story that owns it), gets a bounded number of automatic fix attempts — 2 per failure unless you change it with `/nonstop-config --attempts N` (1 to 5). A failed `gh pmu` call is retried once. The run still halts when a fix limit is reached, when a sweep failure cannot be traced to a single story, on a second review-gate failure, on unresolved review findings, or on a merge conflict; the halt report lists every fix attempt made.
 
 | Choose | When |
 |---|---|
@@ -575,9 +577,10 @@ All three levels of review are valid. The depth of your review is a quality mult
 
 **What happens:**
 1. Validates the issue is in `in_review` status
-2. Moves to `done`; the board's **Auto-close issue** workflow then closes the issue (see [Kanban Template Setup, step 5](06-Kanban-Template-Setup.md#5-confirm-the-auto-close-issue-workflow))
-3. Offers to document design decisions in `Construction/Design-Decisions/`
-4. Commits and pushes changes. If someone else pushed to the branch in the meantime, your commits are rebased onto theirs before the push. A conflict stops the push with the tree unchanged; `/sync-branch` then shows what diverged and resolves it.
+2. Runs your declared test suites over the files changed in the unpushed commits (whenever a push will follow). A failing test stops `/done` with nothing closed or pushed; files no suite tested are named and never counted as a pass
+3. Moves to `done`; the board's **Auto-close issue** workflow then closes the issue (see [Kanban Template Setup, step 5](06-Kanban-Template-Setup.md#5-confirm-the-auto-close-issue-workflow))
+4. Offers to document design decisions in `Construction/Design-Decisions/`
+5. Commits and pushes changes. If someone else pushed to the branch in the meantime, your commits are rebased onto theirs before the push, and the tests run again on the rebased commits — `/done` only pushes a head it tested. A conflict stops the push with the tree unchanged; `/sync-branch` then shows what diverged and resolves it.
 
 **Design decisions** are optional but valuable. If the work involved trade-offs, non-obvious choices, or lessons learned, documenting them helps future contributors understand why things were built a certain way.
 
@@ -613,7 +616,7 @@ All three levels of review are valid. The depth of your review is a quality mult
 - Updates version files: `CHANGELOG.md`, `README.md`, `framework-config.json`
 - Checks that the new CHANGELOG section's heading is exactly `## [X.Y.Z] - YYYY-MM-DD` (no leading `v`), the form the release-notes step looks for after tagging. A heading it cannot find stops the release before anything is committed, pushed or tagged, so you fix the heading and continue
 - Generates a test plan in `Construction/Test-Plans/`
-- Commits and pushes the version bump. On a branch already pushed to the remote, the PR to `main` is opened first, so its checks run on the head the release merges
+- Commits the version bump, runs the declared test suites over every file the branch's unpushed commits changed (a failing test stops the release before the push), then pushes. The PR is opened after this push, in Phase 4, so its checks run once, on the head the release merges
 
 ### Phase 4: Git Operations
 - Creates the PR to `main` if it is not already open — if the check for an open PR fails, the release stops rather than guessing
@@ -732,7 +735,7 @@ When you have multiple issues to review, batching all reviews and resolutions to
 ...
 ```
 
-**How a multi-issue review runs.** Two or more issues are reviewed concurrently by default, one reviewer agent per issue, at most three at once. Change the cap with `--agents N` (or set `reviewAgents` in `framework-config.json`); `--sequential` or `--agents 1` reviews them one at a time instead. `/review-issue --status ready` — or just "review all in ready" — selects every open issue in that board status. Either way the run is two-phase: every first-pass review finishes, and its result is shown to you, before any findings are resolved, and the on-the-spot resolve pass then runs one issue at a time, so Pass 2 above is only needed for what that pass leaves open. The run closes with a roster naming each issue's result.
+**How a multi-issue review runs.** Two or more issues are reviewed concurrently by default, one reviewer agent per issue, at most three at once. Change the cap with `--agents N` (or set `reviewAgents` in `framework-config.json`); `--sequential` or `--agents 1` reviews them one at a time instead. `/review-issue --status ready` — or just "review all in ready" — selects every open issue in that board status. Either way the run is two-phase: every first-pass review finishes, and its result is shown to you, before any findings are resolved, and the on-the-spot resolve pass then runs one issue at a time, so Pass 2 above is only needed for what that pass leaves open. The run closes with a roster naming each issue's result. When the reviewed issues declare `**Depends on:**` lines, a dependency inside the set orders the work, and a dependency on an issue outside the set is listed on the roster with that issue's open or closed state.
 
 **Shortcut:** Skip Pass 3 entirely by using `--assign` on `/work`, which auto-assigns the issue to the current branch before starting:
 
@@ -811,7 +814,7 @@ This prevents issues from closing before they're truly complete.
 | Path Analysis | `/paths #N` | Collaborative scenario discovery (optional) |
 | Design Tokens | `/design-system` | Define or extract DTCG design tokens (optional) |
 | UI Discovery | `/catalog-screens` | Create screen specs, manually or discovered from source (optional) |
-| UI Mockups | `/mockups #N` | Create HTML, ASCII, or drawio.svg mockups (optional) |
+| UI Mockups | `/mockups #N` | Create HTML or ASCII mockups (optional) |
 | Requirements | `/create-prd #N` | Transform proposal into PRD |
 | Backlog | `/create-backlog #N` | Create epics + stories from PRD |
 | Branch | `/create-branch name` | Create branch + tracker |
@@ -821,6 +824,7 @@ This prevents issues from closing before they're truly complete.
 | Close PRD | `/complete-prd #N` | Verify all stories done, close PRD |
 | Release | `/prepare-release` | Full release workflow |
 | Merge | `/merge-branch` | Merge branch without release tagging |
+| Configure | `/nonstop-config` | Show or set how many automatic fix attempts `/work --nonstop` makes per failure |
 | Coordinate | `/x-session-config` | Control what concurrent sessions announce to each other |
 | Observe | `/overwatch` | Dedicate a session to watching cross-session activity |
 

@@ -117,6 +117,7 @@ Beyond the three-layer separation, IDPF manages *when* context gets loaded:
 **Loaded at session startup:**
 - Process framework core (e.g., `Agile-Core.md` from `.min-mirror/`). Loaded once, stays in context.
 - The active domain specialist, delivered by the startup hook. Claude Code shows hook output inline only up to a size limit and saves anything larger to a file, leaving the model a preview. To stay under that limit, the hook works within a fixed budget. A specialist file that fits is injected in full. One that does not becomes a directive naming the file to Read and why it was not injected. Explanations for the startup block's rows get the budget first, because they carry this session's remedies. An explanation that does not fit is withheld whole, never truncated, and named in one line that points to where it can be read.
+- The project's own `.claude/Organizational-Expectations.md`, when it exists, also delivered by the startup hook — the small, team-local rules no model can infer. It is injected whole, never truncated: a file over its 1–2 KB budget is still injected and named in a startup row, and one too large for the hook's output becomes a directive to Read it. An unreadable file is named rather than silently dropped.
 
 **Loaded on demand:**
 - `Overview/Framework-Overview.md` — only when working on IDPF-Agile or the complete framework reference
@@ -146,8 +147,8 @@ The rules are auto-loaded. That means workflow text which used to be loaded *per
 
 | Rule | Size (characters) |
 |---|---|
-| `08-work-execution.md`, deployed variant | ~45,000 |
-| `09-review-execution.md` | ~24,000 |
+| `08-work-execution.md`, deployed variant | ~37,000 |
+| `09-review-execution.md` | ~30,000 |
 | All 9 rules, this repo | ~110,000 |
 | The 9 rules deployed to user projects (8 outside Windows) | ~100,000 |
 

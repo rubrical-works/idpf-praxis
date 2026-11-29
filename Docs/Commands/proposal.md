@@ -11,6 +11,7 @@ Create a proposal document (`Proposal/[Name].md`) and a tracking issue with the 
 | `--assignee <value>` | No | GitHub login to assign the new issue to. Omitted → `@me`. |
 | `--target <owner/name>` | No | File the tracking issue into a registered companion repository instead of this one. |
 | `--target-path <dir>` | No | With `--target`: a local checkout of that companion, where the proposal document is written. |
+| `--update [changes]` | No | Revise an existing `Proposal/[Name].md` instead of creating one. Text after the flag is applied directly; the bare flag starts an interactive revision. The document must already exist. |
 | `--help` | No | Open this page. Takes precedence over every other argument and performs no action. |
 
 ## Usage
@@ -32,6 +33,7 @@ idea: Dark Mode Support
 - After creating the document, creates a GitHub issue with the `proposal` label (priority P2, status Backlog) and updates the document with the issue number
 - **STOP** after reporting — does not implement anything unless the user explicitly says "work" or "implement"
 - Warns before overwriting an existing `Proposal/[Name].md`
+- **Diagrams are Mermaid.** When you name a diagram for the proposal, its `**Diagrams:**` field points at `Proposal/Diagrams/[Name]-*.md` — a Markdown file holding a ```` ```mermaid ```` block, which renders on GitHub. When the `mermaid-uml` skill is installed it also writes an `.html` viewer beside it; the field names the `.md`. `Proposal/Diagrams/` is created only when a diagram is actually specified
 
 ## Filing Into a Companion Repository (`--target`)
 

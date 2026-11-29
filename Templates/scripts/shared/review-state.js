@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  * @description Classify an issue's review state for the /work review-state gate (#2577).
  * Returns exactly one of never-reviewed, findings-pending, reviewed-clean, stale-reviewed (#3543) or indeterminate,
  * reading the two signals the review subsystem already writes: the reviewed/pending labels
  * from review-finalize.js determineLabel(), and the `**Reviews:** N` body marker from
- * updateBodyReviewCount(). Emits a JSON verdict on stdout. Exits 0 on any classification
+ * updateBodyReviewCount(). A stale review keeps its `reviewed` label and is read
+ * from the body hash; it is never relabeled `pending` (#4030). Emits a JSON verdict on stdout. Exits 0 on any classification
  * (indeterminate included — the gate fails open), 2 on bad arguments.
  *
  * This script is provided by the framework and may be updated.
@@ -193,10 +194,12 @@ function classifyReviewState(issue) {
   }
 
   if (hasPendingLabel) {
-    // A stale issue relabelStale() swapped to `pending` (#3632): the body has
-    // moved past the recorded hash and the latest review recommended Ready,
-    // so no finding is outstanding — it still needs the re-review
-    // `stale-reviewed` gets, not the resolve offer `findings-pending` gets.
+    // A stale issue swapped to `pending` before #4030 retired the swap
+    // (#3632): the body has moved past the recorded hash and the latest
+    // review recommended Ready, so no finding is outstanding — it still needs
+    // the re-review `stale-reviewed` gets, not the resolve offer
+    // `findings-pending` gets. Nothing writes this shape any more; it is read
+    // so issues already swapped classify correctly and are restored.
     // Without comments the recommendation is unknown and `pending` decides.
     const latestRecommendation = latestReviewRecommendation(issue.comments);
     if (typeof latestRecommendation === 'string' && latestRecommendation.startsWith('Ready')) {
@@ -301,35 +304,6 @@ function classifyReviewState(issue) {
 }
 
 /**
- * Make a stale review visible where people and label readers look (#3632):
- * for a `stale-reviewed` verdict on an issue carrying `reviewed`, remove
- * `reviewed` and add `pending`. Any other verdict, or a stale issue already
- * carrying `pending` from an earlier swap, makes no call. Never throws — a
- * failed swap comes back as `warning`, and the caller's verdict is unchanged.
- * A relabel is not a review verdict and announces nothing.
- *
- * @param {number} issueNumber
- * @param {{state: string, signals?: object}} verdict - classifyReviewState() result
- * @param {Function} [execFn]
- * @returns {{swapped: boolean, removed?: string, added?: string, alreadyPending?: boolean, warning: string|null}}
- */
-function relabelStale(issueNumber, verdict, execFn = execTimed) {
-  if (!verdict || verdict.state !== STATES.STALE_REVIEWED) return { swapped: false, warning: null };
-  const signals = verdict.signals || {};
-  if (signals.hasPendingLabel) return { swapped: false, alreadyPending: true, warning: null };
-  if (!signals.hasReviewedLabel) return { swapped: false, warning: null };
-  try {
-    execFn(`gh issue edit ${issueNumber} --remove-label reviewed --add-label pending`, { encoding: 'utf8' });
-    return { swapped: true, removed: 'reviewed', added: 'pending', warning: null };
-  } catch (e) {
-    return {
-      swapped: false,
-      warning: `Could not relabel stale-reviewed #${issueNumber} from \`reviewed\` to \`pending\`: ${e.message}`
-    };
-  }
-}
-
-/**
  * Undo a stale-review relabel whose cause is gone (#3666): for a verdict
  * flagged `restoreReviewed`, remove `pending` and add `reviewed` back. Any
  * other verdict makes no call. Never throws — a failed swap comes back as
@@ -403,9 +377,14 @@ function run(issueNumber, execFn = execTimed) {
 /**
  * The one classify-and-relabel rule (#3666) — the command line, the /work
  * preamble and the tree review gate all call it, so the three cannot drift.
- * Classify the issue; a stale-reviewed verdict is relabeled reviewed → pending,
- * and a reverted relabel (restoreReviewed) pending → reviewed, through `execFn`. `relabel` is the swap result, or null when the verdict
- * calls for none. Called through module.exports so tests can observe it.
+ * Classify the issue; the only label write left is restoreReviewed(): an
+ * issue an earlier stale swap (#3632) left on `pending` whose body matches
+ * the Ready review's hash again goes back to `reviewed`. A stale review
+ * keeps its `reviewed` label (#4030): `stale-reviewed` is read from the
+ * hash, so no relabel and no board-status read is ever made for it — the
+ * `pending` label means a review left findings, and only that.
+ * `relabel` is the restore result, or null when none is called for.
+ * Called through module.exports so tests can observe it.
  *
  * @param {object} issue - Issue object with `number`, `labels`, `body` (and `comments`)
  * @param {Function} [execFn]
@@ -413,30 +392,27 @@ function run(issueNumber, execFn = execTimed) {
  */
 function classifyAndRelabel(issue, execFn = execTimed) {
   const verdict = classifyReviewState(issue);
-  const number = issue && issue.number;
-  if (verdict.state === STATES.STALE_REVIEWED) {
-    return { verdict, relabel: module.exports.relabelStale(number, verdict, execFn) };
-  }
   if (verdict.signals && verdict.signals.restoreReviewed) {
-    return { verdict, relabel: module.exports.restoreReviewed(number, verdict, execFn) };
+    return { verdict, relabel: module.exports.restoreReviewed(issue && issue.number, verdict, execFn) };
   }
   return { verdict, relabel: null };
 }
 
 /**
- * The command line's call: fetch, then classifyAndRelabel (#3632, #3666).
- * `relabel` is the swap made, or null when none was called for; a failed
- * swap joins `warnings` and changes nothing else.
+ * The command line's call: fetch, then classifyAndRelabel (#3666, #4030).
+ * `relabel` is the restore made, or null when none was called for; a failed
+ * restore joins `warnings` and changes nothing else.
  */
 function runAndRelabel(issueNumber, execFn = execTimed) {
   const { issue, warnings } = tryFetch(issueNumber, execFn);
   if (!issue) return { ...envelope(issueNumber, UNREADABLE_VERDICT, warnings), relabel: null };
   const { verdict, relabel } = module.exports.classifyAndRelabel({ ...issue, number: issueNumber }, execFn);
   const out = envelope(issueNumber, verdict, warnings);
+  const extra = relabel && relabel.warning ? [relabel.warning] : [];
   return {
     ...out,
     relabel,
-    warnings: relabel && relabel.warning ? [...out.warnings, relabel.warning] : out.warnings
+    warnings: [...out.warnings, ...extra]
   };
 }
 
@@ -459,7 +435,6 @@ module.exports = {
   findLatestReview,
   extractRecommendation,
   latestReviewRecommendation,
-  relabelStale,
   restoreReviewed,
   classifyAndRelabel,
   fetchIssue,

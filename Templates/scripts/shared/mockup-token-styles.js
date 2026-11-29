@@ -1,15 +1,9 @@
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  * @description Converts design token palette (from dtcg-token-reader.js getMockupPalette())
- *   into CSS custom properties for HTML mockups and color maps for drawio.svg mockups.
+ *   into CSS custom properties for HTML mockups.
  *   Used by /mockups command Step 2 when design tokens are available.
  */
-
-const FALLBACK_COLORS = {
-  fillColor: '#ffffff',
-  fontColor: '#111827',
-  strokeColor: '#3b82f6'
-};
 
 /**
  * Convert a DTCG gradient token to a CSS gradient value.
@@ -83,32 +77,4 @@ function paletteToCSS(palette) {
   return `:root {\n${props.join('\n')}\n}`;
 }
 
-/**
- * Convert a mockup palette to a drawio color map for mxGraphModel style attributes.
- *
- * @param {Object} palette - From getMockupPalette()
- * @returns {Object} { fillColor, fontColor, strokeColor }
- */
-function paletteToDrawioColors(palette) {
-  const colors = palette.colors || {};
-  const gradients = {};
-  // drawio cannot render CSS gradients; emit a hint with the first stop as a solid-color fallback
-  // so layouts referencing the gradient have a stable color and downstream tooling can branch on the
-  // hint to switch to a sketch/SVG path if/when needed.
-  for (const [key, g] of Object.entries(palette.gradients || {})) {
-    const firstStop = g && Array.isArray(g.stops) && g.stops[0];
-    gradients[key] = {
-      type: g.type,
-      fallbackColor: (firstStop && firstStop.color) || FALLBACK_COLORS.fillColor,
-      stops: g.stops || []
-    };
-  }
-  return {
-    fillColor: colors.background || FALLBACK_COLORS.fillColor,
-    fontColor: colors.text || FALLBACK_COLORS.fontColor,
-    strokeColor: colors.primary || FALLBACK_COLORS.strokeColor,
-    gradients
-  };
-}
-
-module.exports = { paletteToCSS, paletteToDrawioColors, gradientToCSS, cssNameSegment };
+module.exports = { paletteToCSS, gradientToCSS, cssNameSegment };

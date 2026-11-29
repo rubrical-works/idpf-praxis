@@ -34,7 +34,8 @@
       { "flag": "--reopen", "attach": "none" },
       { "flag": "--concurrent", "attach": "none" },
       "--agents",
-      { "flag": "--no-review", "attach": "none" }, { "flag": "--unreviewed", "attach": "none" }
+      { "flag": "--no-review", "attach": "none" }, { "flag": "--unreviewed", "attach": "none" },
+      { "flag": "--inline", "attach": "none" }
     ]
   }
 }

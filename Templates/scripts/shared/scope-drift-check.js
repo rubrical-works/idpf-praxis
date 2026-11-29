@@ -1,13 +1,17 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  * @description Step 4c state-drift gate (#2404). Compares the files touched by
  * the current sub-issue's commits against a declared scope parsed from the
  * issue body, and against an always-protected paths list from
  * .claude/metadata/scope-drift-protected-paths.json. Halts (exit 1) when a
  * violation is detected unless overridden via a `Scope-Override: <reason>`
  * line in the most recent commit message or an issue comment.
+ *
+ * Derived command outputs (#3998) — `.claude/commands/**`, `.min-mirror/**`,
+ * the minimize record — halt in any of the issue's commits except Step 4d's
+ * own `minimize <file>.md` commit, whatever the declaration says.
  *
  * Mode:
  *   blocking — declared scope present, or a protected path was touched
@@ -373,6 +377,121 @@ function matchesAny(filePath, patterns) {
   return patterns.some(p => globMatch(filePath, p));
 }
 
+// ─── Derived Command Outputs (#3998) ───
+
+// Paths only a regeneration writes: Stage 1 and Stage 2 of the command chain.
+// A hand edit stamped with `minimize-helper.js record` makes `stale`,
+// `carry-frontmatter` and a no-argument `/fw-minimize-files` all report the
+// file clean, so the regeneration never runs — rule 08 Step 4d is the only
+// writer. A `Files to modify:` declaration does NOT license them:
+// /review-issue 2a-ii (b) declares them as byproducts so the regeneration
+// commit passes this gate's scope check, which is exactly why the declaration
+// cannot be the test.
+//
+// Scoped to the COMMAND chain only. Every other minimized mirror
+// (`.min-mirror/Reference/**` and the rest) keeps the hand carry
+// /fw-minimize-files allows for a non-command source, recorded with
+// `minimize-helper.js record` — Step 4d covers CommandsSrc/ alone and could
+// never license those paths.
+const DERIVED_OUTPUT_PATTERNS = [
+  '.claude/commands/**',
+  '.min-mirror/Templates/commands/**'
+];
+
+// The minimize run record is shared by every source class, so it is derived
+// only beside the command chain: a change that also touches a command source
+// or a command output. Alone, or beside a non-command source's hand carry, it
+// is that carry's legitimate `record` write.
+const MINIMIZE_RECORDS_PATH = '.claude/scripts/framework/minimize-records.json';
+const COMMAND_CHAIN_PATTERNS = ['CommandsSrc/**', ...DERIVED_OUTPUT_PATTERNS];
+
+/**
+ * The touched paths that are derived command outputs, in touched order: the
+ * command chain's outputs, plus minimize-records.json when the same set also
+ * touches a command source or command output.
+ */
+function derivedOutputPaths(touched) {
+  const paths = touched || [];
+  const commandChain = paths.some((p) => matchesAny(p, COMMAND_CHAIN_PATTERNS));
+  return paths.filter((p) => matchesAny(p, DERIVED_OUTPUT_PATTERNS) || (commandChain && p === MINIMIZE_RECORDS_PATH));
+}
+
+/**
+ * Whether this project has the minimize chain at all (#3998). Only the
+ * framework's own repository does: `.claude/scripts/framework/` never ships,
+ * so in a user project `.claude/commands/` holds commands the user writes by
+ * hand, and the derived-output check must not run there.
+ */
+function hasMinimizeChain(root = process.cwd()) {
+  return fs.existsSync(path.join(root, '.claude', 'scripts', 'framework', 'minimize-config.json'));
+}
+
+// Step 4d's own commit (rule 08 item 3): `Refs #N — minimize <file>.md`,
+// anchored to the subject's start; one or more `Refs #N` may lead it (a
+// shared regeneration, e.g. `Refs #3995, Refs #3991 — minimize done.md`).
+// Parsed in two parts rather than one regex, which would nest quantifiers.
+// Returns the named `<file>.md`, or null when the subject is not that shape.
+function step4dFile(subject) {
+  const m = /^([^—–]*)[—–]\s*minimize\s+(?:CommandsSrc\/)?([^\s/]+\.md)\b/.exec(String(subject || ''));
+  if (!m) return null;
+  const refs = m[1].trim().split(',');
+  return refs.every((r) => /^\s*Refs #\d+\s*$/.test(r)) ? m[2] : null;
+}
+const STEP_4D_SUBJECT = { test: (s) => step4dFile(s) !== null };
+
+/**
+ * The derived outputs Step 4d's commit for `<file>.md` may carry: that
+ * command's Stage 1 and Stage 2 outputs and the minimize record. Anything
+ * else derived in the same commit is not its regeneration.
+ */
+function step4dOutputs(file) {
+  return [
+    `.claude/commands/${file}`,
+    `.min-mirror/Templates/commands/${file}`,
+    '.claude/scripts/framework/minimize-records.json'
+  ];
+}
+
+/**
+ * One record per commit from a `commitLogArgs` read: `{subject, touched}`.
+ * Each record starts with \x1e and carries `subject\x1f` then its
+ * --name-status lines.
+ */
+function parseCommitLog(raw) {
+  return String(raw || '')
+    .split('\x1e')
+    .filter((r) => r.trim() !== '')
+    .map((r) => {
+      const sep = r.indexOf('\x1f');
+      const subject = (sep === -1 ? r : r.slice(0, sep)).trim();
+      return { subject, touched: collectTouchedPaths(sep === -1 ? '' : r.slice(sep + 1)) };
+    });
+}
+
+/**
+ * Derived-output violations over the issue's commits (#3998), Step 4d's
+ * minimize commits excepted. Per commit, because only the commit tells a
+ * regeneration from a hand edit — the touched set cannot.
+ */
+function derivedOutputViolations(commits) {
+  const seen = new Set();
+  const violations = [];
+  for (const c of commits || []) {
+    const file = step4dFile(c.subject);
+    const licensed = file ? step4dOutputs(file) : [];
+    for (const p of derivedOutputPaths(c.touched)) {
+      if (seen.has(p) || licensed.includes(p)) continue;
+      seen.add(p);
+      violations.push({
+        path: p,
+        reason: 'derived-output',
+        detail: `a derived command output, written only by rule 08 Step 4d (\`/fw-minimize-files CommandsSrc/<file>.md\` or \`carry-frontmatter\`, committed as \`minimize <file>.md\`) — never hand-edited or \`record\`-stamped; revert it and run Step 4d (commit: ${c.subject})`
+      });
+    }
+  }
+  return violations;
+}
+
 // ─── Override Detection ───
 
 const OVERRIDE_REGEX = /^\s*Scope-Override:\s*(.+)$/m;
@@ -569,6 +688,19 @@ function gitLogArgs(issueNumber, { sinceCommit = null, base = null } = {}) {
   return ['-c', 'core.quotePath=false', 'log', '--name-status', `--grep=${issueRefGrepPattern(issueNumber)}`, '--pretty=format:', ...(from ? [`${from}..HEAD`] : [])];
 }
 
+/**
+ * gitLogArgs with a per-commit subject marker (#3998): each commit opens with
+ * `\x1e<subject>\x1f`, then its --name-status lines, for parseCommitLog.
+ * Same grep and range as gitLogArgs, so the two reads cover the same commits.
+ */
+function commitLogArgs(issueNumber, opts = {}) {
+  return gitLogArgs(issueNumber, opts).map((a) => (a === '--pretty=format:' ? '--pretty=format:%x1e%s%x1f' : a));
+}
+
+function readCommitLogForIssue(issueNumber, sinceCommit, base = null) {
+  return execFileSync('git', commitLogArgs(issueNumber, { sinceCommit, base }), { encoding: 'utf-8' });
+}
+
 /** The run base (#3267): merge-base sha and its commit time, or nulls. */
 function resolveRunBase() {
   try {
@@ -624,7 +756,7 @@ function readIssueComments(issueNumber) {
  * Compute the gate envelope from injected fixtures (no git/gh I/O).
  * Use for testing and as the core pipeline that main() wraps.
  */
-function run({ issue, body, gitLog, latestCommitMessage, comments, protectedPaths, sinceCommit, registrarExemption, overrideSince }) {
+function run({ issue, body, gitLog, latestCommitMessage, comments, protectedPaths, sinceCommit, registrarExemption, overrideSince, commitLog, derivedOutputs = true }) {
   const touched = parseTouchedFromGitLog(gitLog || '');
   const {
     paths: declaredScope,
@@ -645,9 +777,26 @@ function run({ issue, body, gitLog, latestCommitMessage, comments, protectedPath
     registrarExemption
   });
 
+  // #3998: the per-commit read (Step 4c's main(); absent for the merge-back
+  // gate, which fails a member on any derived path itself). A derived-output
+  // violation halts like an always-protected one and replaces any other
+  // violation on the same path. `Scope-Override:` still clears it — the
+  // spelling-only `spell-carry` edit is the known legitimate case.
+  // `derivedOutputs` false (main(): no minimize chain, a user project) skips it.
+  let { violations, mode, ok } = drift;
+  if (derivedOutputs && typeof commitLog === 'string') {
+    const derived = derivedOutputViolations(parseCommitLog(commitLog));
+    if (derived.length > 0) {
+      const derivedPaths = new Set(derived.map((v) => v.path));
+      violations = [...violations.filter((v) => !derivedPaths.has(v.path)), ...derived];
+      mode = 'blocking';
+      ok = !!override;
+    }
+  }
+
   return {
-    ok: drift.ok,
-    mode: drift.mode,
+    ok,
+    mode,
     issue,
     sinceCommit: sinceCommit || null,
     touched,
@@ -656,7 +805,7 @@ function run({ issue, body, gitLog, latestCommitMessage, comments, protectedPath
     // Collapsing them is what made this defect invisible across three reviews.
     authoredScope,
     scopeSource,
-    violations: drift.violations,
+    violations,
     override: drift.override,
     ...(staleOverrides.length ? { staleOverrides } : {}),
     registrarExemptionApplied: drift.registrarExemptionApplied,
@@ -734,6 +883,10 @@ function formatReport(envelope) {
     lines.push('     `### Files Changed` section does not satisfy that guard), or');
     lines.push('  - Revert the out-of-scope change, or');
     lines.push('  - Add `Scope-Override: <reason>` to the latest commit message or an issue comment.');
+    if (envelope.violations.some((v) => v.reason === 'derived-output')) {
+      lines.push('  A derived-output path is NOT licensed by Files to modify: revert the hand edit');
+      lines.push('  and regenerate it at rule 08 Step 4d (`/fw-minimize-files CommandsSrc/<file>.md`).');
+    }
   }
   return lines.join('\n');
 }
@@ -767,6 +920,8 @@ function main() {
     issue: args.issue,
     body: readIssueBody(args.issue),
     gitLog: readGitLogForIssue(args.issue, args.sinceCommit, runBase.base),
+    commitLog: readCommitLogForIssue(args.issue, args.sinceCommit, runBase.base),
+    derivedOutputs: hasMinimizeChain(),
     latestCommitMessage: readLatestCommitMessage(args.issue, runBase.base),
     comments: readIssueComments(args.issue),
     protectedPaths,
@@ -787,6 +942,14 @@ module.exports = {
   parseDeclaredScope,
   extractFilesToModifySection,
   matchesAny,
+  DERIVED_OUTPUT_PATTERNS,
+  derivedOutputPaths,
+  derivedOutputViolations,
+  hasMinimizeChain,
+  STEP_4D_SUBJECT,
+  step4dFile,
+  parseCommitLog,
+  commitLogArgs,
   findOverride,
   resolveOverride,
   gitLogArgs,

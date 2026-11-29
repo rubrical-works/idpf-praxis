@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  * Compact Hook — SessionStart:compact
  * Fires after context compaction.
  */

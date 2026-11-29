@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  * @description Poll GitHub Actions workflow status with adaptive timeout. Monitors workflow runs
  * by commit SHA with 15-second polling intervals and 5-minute default timeout. Detects running/queued
  * jobs and extends timeout by 30s increments up to a 15-minute hard cap. Returns structured JSON with
@@ -791,6 +791,76 @@ function workflowEvents(text) {
     return {};
 }
 
+/**
+ * Whether a job `if:` limits the job to push events (#3972): exactly
+ * `github.event_name == 'push'`, either quote style, either operand order,
+ * with or without a `${{ }}` wrapper. Anything else — a disjunction, a
+ * negation, `always() && …` — is unclassified and returns false, so the
+ * decision keeps waiting on it.
+ */
+function isPushOnlyCondition(cond) {
+    if (typeof cond !== 'string') return false;
+    let c = cond.trim();
+    const wrapped = /^\$\{\{([\s\S]*)\}\}$/.exec(c);
+    if (wrapped) c = wrapped[1].trim();
+    return /^github\.event_name\s*==\s*(['"])push\1$/.test(c) || /^(['"])push\1\s*==\s*github\.event_name$/.test(c);
+}
+
+/**
+ * The skipped PR-run jobs that still force the wait (#3972): every skipped job
+ * except one the workflow defines with a push-only `if:`. That job is skipped
+ * on every pull_request run by design, so no PR run can carry its result;
+ * excluding it leaves it ungated — it first runs on the push run, which a skip
+ * does not wait for (#3989; see the design record). A job is
+ * matched by its `name:` (else its key), or as a matrix leg `<name> (…)`; a
+ * job that matches no definition, or a file that does not parse, is kept.
+ *
+ * A run name that ALSO matches a job without a push-only `if:` is kept:
+ * GitHub lets two jobs share a display name, and a job may itself be named
+ * `<push-only name> (…)`, so the name alone cannot say which one skipped.
+ *
+ * The naming this relies on — a job reported by `name:` else its key, a matrix
+ * leg as `<name> (<values>)` — is how runs display on GitHub; it is not
+ * verified against a documented `gh run view --json jobs` contract. A name
+ * that does not follow it matches no definition and is kept, so a mismatch
+ * costs a wait, never a false skip. A non-push-only job's `name:` holding a
+ * `${{ … }}` expression renders differently from its raw text, so each
+ * expression in it matches any text (#3988): a run name it could render to is
+ * kept, never taken for the push-only job's matrix leg.
+ *
+ * @param {string} text - workflow YAML
+ * @param {object[]} jobs - `gh run view --json jobs` entries
+ * @returns {string[]} names of the skipped jobs that still force the wait
+ */
+function unexplainedSkippedJobs(text, jobs) {
+    const skipped = (jobs || []).filter((j) => j.conclusion === 'skipped').map((j) => j.name);
+    if (!skipped.length) return skipped;
+    let defs = {};
+    try {
+        const doc = require('yaml').parse(text) || {};
+        if (doc.jobs && typeof doc.jobs === 'object' && !Array.isArray(doc.jobs)) defs = doc.jobs;
+    } catch {
+        return skipped;
+    }
+    const pushOnlyNames = [];
+    const otherNames = [];
+    for (const [key, def] of Object.entries(defs)) {
+        const pushOnly = def && typeof def === 'object' && isPushOnlyCondition(def.if);
+        (pushOnly ? pushOnlyNames : otherNames).push(String((def && def.name) || key));
+    }
+    const matches = (name, n) => name === n || String(name).startsWith(`${n} (`);
+    // Another job's name: holding a `${{ … }}` expression is stored raw, so its
+    // rendered run name cannot equal it (#3988): each expression matches any
+    // text, keeping that job's skip rather than taking it for the push-only one.
+    const expressionPattern = (n) => {
+        const parts = n.split(/\$\{\{[\s\S]*?\}\}/).map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+        return new RegExp(`^${parts.join('[\\s\\S]*')}(?: \\([\\s\\S]*\\))?$`);
+    };
+    const matchesOther = (name, n) => matches(name, n) || (n.includes('${{') && expressionPattern(n).test(String(name)));
+    const byDesign = (name) => pushOnlyNames.some((n) => matches(name, n)) && !otherNames.some((n) => matchesOther(name, n));
+    return skipped.filter((name) => !byDesign(name));
+}
+
 /** Whether an event map triggers `name` for `branch`. */
 function eventTriggers(events, name, branch) {
     return Object.prototype.hasOwnProperty.call(events, name) && eventTriggersBranch(events[name], branch);
@@ -881,7 +951,11 @@ function decidePostMergeSkip(input) {
         const candidates = prRuns.filter((r) => r.workflowDatabaseId === wf.id && r.event === 'pull_request' && r.headSha === prHeadSha);
         const ok = candidates.find((r) => r.status === 'completed' && r.conclusion === 'success');
         if (!ok) return wait(`no successful pull_request run of ${wf.path} on PR head ${prHeadSha}`, { workflows: [wf.path] });
-        const skipped = (ok.jobs || []).filter((j) => j.conclusion === 'skipped').map((j) => j.name);
+        // A job skipped by a push-only if: is skipped on every pull_request
+        // run by design, so no PR run can carry its result (#3972). It is
+        // ignored, which leaves it ungated: it first runs on the push run,
+        // which a skip does not wait for (#3989; see the design record).
+        const skipped = unexplainedSkippedJobs(wf.text, ok.jobs);
         if (skipped.length) {
             return wait(`${wf.path} PR run ${ok.databaseId} skipped job(s) ${skipped.join(', ')}, which a push run may execute`, { workflows: [wf.path] });
         }
@@ -1063,6 +1137,7 @@ module.exports = {
     decideVerdict,
     decidePostMergeSkip,
     workflowTriggers,
+    unexplainedSkippedJobs,
     gatherPostMergeEvidence,
     parseJsonPages,
     matchesFilter,

@@ -26,7 +26,7 @@
     "issueHistory": {
       "enabled": true,
       "includeClosed": true,
-      "helper": "node .claude/scripts/shared/lib/issue-history-search.js --term <term> [--term <term> ...] [--repo <owner/name> ...] — ONE gh api graphql request per sweep: an aliased search per term returning its first 100 results and its issueCount, every repository as a repo: qualifier and each probed for reachability; every result re-filtered locally against the title and the stripped body; nothing cached (#3631). Pass every term of a sweep, and in a batch every member's terms, in one call.",
+      "helper": "node .claude/scripts/shared/lib/issue-history-search.js --term <term> [--term <term> ...] [--repo <owner/name> ...] — ONE gh api graphql request per sweep, plus at most one follow-up when a term is over the cap (see truncation): an aliased search per term returning its first 100 results and its issueCount, every repository as a repo: qualifier and each probed for reachability; every result re-filtered locally against the title and the stripped body; nothing cached (#3631). Pass every term of a sweep, and in a batch every member's terms, in one call.",
       "excludedSections": {
         "sections": [
           "**Prior Art:**",
@@ -40,14 +40,14 @@
         ],
         "scope": "Evidence matching only (#2874). Applied by issue-history-search.js (#3631) to every search result: an issue is evidence for a term only when the term matches its title or its stripped body. A hit that falls only inside an earlier sweep's **Prior Art:** section (any recognized form, heading at any level) or a log-changed-files.js ### Files Changed section is not prior art. This never removes a section a command reads as INPUT: /qa reads the parent's ### Files Changed section as its term source, and that is unchanged."
       },
-      "truncation": "Each term's search reads its first 100 results (GitHub's first limit). A term whose issueCount exceeds the results read is reported counted, not fully read (overCap: true, naming both numbers), never as complete. GitHub search matches whole tokens, so a term that is only part of a word can be missed where exact-substring matching would find it. Applies to companionRepos surfaces too. Decided by issue-history-search.js: an unreachable repository is reported skipped with its reason, never as zero hits, and a search that errors fails its term."
+      "truncation": "Each term's search reads its first 100 results (GitHub's first limit). The query carries no sort: qualifier, so the 100 read are GitHub's best-match order, not newest or oldest; hits are then re-sorted locally by issue number. A term whose issueCount exceeds the results read is reported counted, not fully read (overCap: true, naming both numbers), never as complete. When any term is over the cap, ONE follow-up request per sweep (never per term) ANDs each over-cap term with the sweep's other term of the smallest positive count and reports that count as narrowed beside the original (#4006); a term with no such partner reports narrowed unavailable. GitHub search matches whole tokens, so a term that is only part of a word can be missed where exact-substring matching would find it. Applies to companionRepos surfaces too. Decided by issue-history-search.js: an unreachable repository is reported skipped with its reason, never as zero hits, and a search that errors fails its term."
     },
     "companionRepos": {
       "enabled": true,
       "includeClosed": true,
       "source": "CHARTER.md Companion Repositories, via .claude/scripts/shared/lib/companion-projects.js",
       "capabilityField": "searchable",
-      "helper": "node .claude/scripts/shared/lib/issue-history-search.js --repo <owner/name> [--repo <owner/name> ...] --term <term> [--term <term> ...] — the same single request as issueHistory: pass this repository and every searchable companion together, so one sweep is one request (#3631); each repository is its own surface in the result.",
+      "helper": "node .claude/scripts/shared/lib/issue-history-search.js --repo <owner/name> [--repo <owner/name> ...] --term <term> [--term <term> ...] — the same request as issueHistory: pass this repository and every searchable companion together, so one sweep is one request, plus at most one narrowing follow-up when a term is over the cap (#3631, #4006); each repository is its own surface in the result.",
       "unreachable": "skip",
       "directionTreatment": {
         "_note": "Read from each companion's Direction (CHARTER.md, companion-projects.js DIRECTIONS; #3422). An undeclared direction reads as bidirectional, the behavior before the column existed.",

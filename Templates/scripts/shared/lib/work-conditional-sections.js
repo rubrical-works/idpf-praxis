@@ -3,7 +3,7 @@
 /**
  * Section-scoped loading of /work's conditional bodies (#3325).
  *
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  *
  * Rule 08 Step 1d used to read all of `Reference/work-execution-conditional.md`
  * for any epic, branch tracker, `--nonstop`, `--concurrent` or multi-issue run.
@@ -16,7 +16,10 @@
  * (checkbox-scan.js computeFenceMask, the one fence-state implementation).
  * Each id's trigger is the predicate in SECTIONS; it restates the trigger line
  * at the top of that section in the conditional file, and the test keeps the
- * ids and the file's headings in correspondence.
+ * ids and the file's headings in correspondence. An entry marked `onDemand`
+ * (#3918: `3-host`, keyed to the verification mode rather than a run shape)
+ * is loaded by no shape; its trigger line names the `--section <id>` call
+ * that reads it instead.
  *
  * CLI:
  *   node .claude/scripts/shared/lib/work-conditional-sections.js \
@@ -47,6 +50,9 @@ const SECTIONS = [
   { id: '2b-ii', applies: (s) => s.type === 'epic' || (s.type === 'branch' && !!s.nonstop) || (!tree(s) && (s.selection || 0) >= 2) },
   { id: '2c', applies: (s) => tree(s) && !!s.nonstop },
   { id: '3', applies: (s) => concurrentRun(s) },
+  // #3918: keyed to verificationMode, not a run shape — rule 08 Step 2a reads
+  // it with --section 3-host when the mode resolves to host-process.
+  { id: '3-host', applies: () => false, onDemand: true },
   { id: '4f', applies: (s) => tree(s) && !!s.nonstop },
   // Step 4g runs for every issue (#3457); a shape Step 1d loads carries it, and
   // a single standard issue reads it with --section 4g.

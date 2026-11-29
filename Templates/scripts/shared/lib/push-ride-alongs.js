@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  *
  * Which other issues' commits a `/done` push would carry (#3640).
  *
@@ -12,9 +12,12 @@
  * first Done move, while stopping still leaves every issue as it was.
  *
  * ANCHORING IS INHERITED. Candidates are proposed by a loose scan and each is
- * CONFIRMED through `issueRefGrepPattern()` (`git log --grep`), the shared
- * boundary rule that stops `#245` matching `#2453` (#2467, #2753) — the same
- * propose/confirm split as `announcement-issues.js`, never a third matcher.
+ * CONFIRMED through `issueRefRegExp()`, the in-process twin of
+ * `issueRefGrepPattern()`: the shared boundary rule that stops `#245`
+ * matching `#2453` (#2467, #2753) — the same propose/confirm split as
+ * `announcement-issues.js`, never a third matcher. The confirm step buckets
+ * the one range read in code (#4028); it used to spawn one
+ * `git log <range> --grep` per candidate.
  *
  * NEVER THROWS. No upstream is a reported outcome (`upstream: false`); a git
  * failure is `ok: false` with `error`. Either way `hasRideAlongs` is false, so
@@ -33,7 +36,7 @@
 'use strict';
 
 const { execFileSync } = require('child_process');
-const { issueRefGrepPattern } = require('./issue-ref-match.js');
+const { issueRefRegExp } = require('./issue-ref-match.js');
 
 const KEYWORDS = ['Refs', 'Fixes', 'Closes'];
 const TIMEOUT_MS = 10000;
@@ -49,7 +52,6 @@ function defaultRunGh(args) {
   return execFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 30000 });
 }
 
-const lines = (s) => String(s || '').split(/\r?\n/).filter(Boolean);
 const toIssues = (list) => [...new Set((list || []).map(Number).filter((n) => Number.isInteger(n) && n > 0))];
 
 /**
@@ -95,10 +97,20 @@ function groupUnpushedCommits(opts = {}) {
       let m;
       while ((m = scan.exec(c.body)) !== null) candidates.add(Number(m[1]));
     }
-    // CONFIRM through the shared, boundary-anchored pattern.
+    // CONFIRM through the shared, boundary-anchored rule, against the
+    // messages already read: no per-candidate git spawn (#4028).
+    // One failed confirmation must not discard the rest (#4028 review), as
+    // in announcement-issues.js: a candidate the shared rule cannot
+    // validate — an oversized digit run whose String() is '1e+21' — is
+    // skipped, so it confirms no commit and never invents a group.
     for (const n of candidates) {
-      const pattern = issueRefGrepPattern(String(n), { keywords: KEYWORDS });
-      confirmed.set(n, new Set(lines(runGit(['log', RANGE, '--format=%H', '--no-merges', `--grep=${pattern}`], opts.cwd))));
+      let re;
+      try {
+        re = issueRefRegExp(String(n), { keywords: KEYWORDS });
+      } catch {
+        continue;
+      }
+      confirmed.set(n, new Set(commits.filter((c) => re.test(c.body)).map((c) => c.sha)));
     }
   } catch (e) {
     return { ok: false, upstream: true, error: String((e && e.message) || e).split('\n')[0], ...empty };

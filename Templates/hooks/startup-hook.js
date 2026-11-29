@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  * Startup Hook — SessionStart:startup
  *
  * Deterministic session initialization. Runs in a real Node.js process before
@@ -200,7 +200,48 @@ function gatherSessionInfo(cwd) {
     overwatch: overwatchPresence.readPresence(cwd),
     specialist,
     specialistPath,
+    // #4041. One stat and one read, no spawn — same footing as overwatch.
+    orgExpectations: readOrgExpectations(cwd),
   };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Organizational expectations (#4041)
+// ─────────────────────────────────────────────────────────────────────────────
+
+// The project-owned file `Reference/Organizational-Expectations.md` defines.
+// Delivered by this hook, not by a CLAUDE.md Read directive: Praxis Hub
+// Manager emits no such directive (px-manager#988), so a directive-based
+// delivery reached no deployed project.
+const ORG_EXPECTATIONS_FILE = '.claude/Organizational-Expectations.md';
+
+// The convention's 1–2 KB size budget, upper bound, in bytes. Over it the file
+// is still injected in full — truncating a project's own rules would drop
+// some of them silently — and the block gains a row naming the overage.
+const ORG_EXPECTATIONS_BUDGET = 2048;
+
+/**
+ * Read `.claude/Organizational-Expectations.md` from the project root.
+ *
+ * Absent (ENOENT) → `null`: most projects have no such file, so its absence
+ * is no row and no error. Any other read failure (EACCES, EISDIR, a locked
+ * file) → `{ error: <code> }`, which the block and the context name, so a
+ * project's rules never drop without a word. Never throws.
+ *
+ * @param {string} cwd - Project root
+ * @returns {{content: string, bytes: number, overBudget: boolean}|{error: string}|null}
+ */
+function readOrgExpectations(cwd) {
+  const file = path.join(cwd, ORG_EXPECTATIONS_FILE);
+  let content;
+  try {
+    content = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return null;
+    return { error: (e && e.code) || 'unknown error' };
+  }
+  const bytes = Buffer.byteLength(content, 'utf8');
+  return { content, bytes, overBudget: bytes > ORG_EXPECTATIONS_BUDGET };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -949,6 +990,17 @@ function renderBlock(info, checkResults, opts = { color: true }) {
     lines.push(`- ${w('Retired file removed: domain-entities.json — commit the deletion')}`);
   }
 
+  // Organizational expectations over budget (#4041). Read off `info` like
+  // Trash: absent, or within budget, renders no row.
+  const org = info.orgExpectations;
+  if (org && org.error) {
+    lines.push(`- Organizational Expectations: ${w(`⚠️ ${ORG_EXPECTATIONS_FILE} exists but could not be read (${org.error}) — its rules are not loaded this session`)}`);
+  } else if (org && org.delivery === 'pointer') {
+    lines.push(`- Organizational Expectations: ${w(`⚠️ ${org.bytes.toLocaleString('en-US')} bytes, too large to inject under Claude Code's ${HOOK_CONTEXT_LIMIT.toLocaleString('en-US')}-character hook output limit — delivered as a Read directive instead; move material into a linked document`)}`);
+  } else if (org && org.overBudget) {
+    lines.push(`- Organizational Expectations: ${w(`⚠️ ${org.bytes.toLocaleString('en-US')} bytes, over the 2 KB budget (${ORG_EXPECTATIONS_BUDGET.toLocaleString('en-US')} bytes) — injected in full, not truncated; move material into a linked document`)}`);
+  }
+
   // Leftover framework worktrees (#3187). Read off `info` like Trash: an absent
   // field renders nothing, so hand-made info objects in tests are unaffected.
   const worktreesRow = formatWorktreesRow(info.worktrees);
@@ -1500,6 +1552,34 @@ function buildAdditionalContext(info, plainBlock, checkResults = [], opts = {}) 
     instructions.forEach((line, i) => parts.push(`${i + 1}. ${line}`));
   }
 
+  // #4041: the project's organizational expectations, fenced like the
+  // specialist so the file's own imperative prose is not read as a hook
+  // directive. Placed before the row notes and the specialist so both budget
+  // around it. Injected in full, never truncated — unless planOrgDelivery
+  // found it cannot fit under the hook output limit, when it becomes a Read
+  // directive and the block's row says so.
+  const org = info.orgExpectations;
+  if (org && org.error) {
+    parts.push(
+      '',
+      `Organizational expectations: \`${ORG_EXPECTATIONS_FILE}\` exists but could not be read (${org.error}), so its project-owned rules are not loaded this session. Tell the user before acting on any task.`,
+    );
+  } else if (org && org.delivery === 'pointer') {
+    parts.push(
+      '',
+      `Organizational expectations: Read \`${ORG_EXPECTATIONS_FILE}\` in full now, before acting on any task, and apply its project-owned, team-local rules to all work in this session. It (${org.bytes.toLocaleString('en-US')} bytes) is too large to inject under Claude Code's ${HOOK_CONTEXT_LIMIT.toLocaleString('en-US')}-character hook output limit.`,
+    );
+  } else if (org && typeof org.content === 'string') {
+    parts.push(
+      '',
+      `--- BEGIN ORGANIZATIONAL EXPECTATIONS (${ORG_EXPECTATIONS_FILE}) ---`,
+      'Project-owned, team-local rules. Apply them to all work in this session; they do not need to be displayed.',
+      '',
+      org.content.trimEnd(),
+      '--- END ORGANIZATIONAL EXPECTATIONS ---',
+    );
+  }
+
   // #2995: explanations for the rows actually shown, after the actions that
   // act on the block and before the specialist blob. `opts.rowNotes` lets a
   // caller (the tests) supply or withhold the data; omitted, it is read here.
@@ -1558,6 +1638,29 @@ function buildAdditionalContext(info, plainBlock, checkResults = [], opts = {}) 
   }
 
   return parts.join('\n');
+}
+
+/**
+ * Decide how the organizational expectations reach the session (#4041).
+ *
+ * `inject` unless injecting the whole file would take additionalContext past
+ * CONTEXT_BUDGET — then `pointer`: a Read directive in the context and a row
+ * in the block. Measured on a trial build with everything else this session
+ * carries: row notes and the specialist already budget around the file, so
+ * only the block, the actions and the file itself can push the trial over.
+ *
+ * @param {object} info - gatherSessionInfo result
+ * @param {Array} checkResults
+ * @param {object} [opts] - passed to buildAdditionalContext (rowNotes)
+ * @returns {object|null} info.orgExpectations with `delivery` set, or null
+ */
+function planOrgDelivery(info, checkResults = [], opts = {}) {
+  const org = info.orgExpectations;
+  if (!org || typeof org.content !== 'string') return org || null;
+  const trial = { ...info, orgExpectations: { ...org, delivery: 'inject' } };
+  const plain = renderBlock(trial, checkResults, { color: false });
+  const fits = buildAdditionalContext(trial, plain, checkResults, opts).length <= CONTEXT_BUDGET;
+  return { ...org, delivery: fits ? 'inject' : 'pointer' };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1687,6 +1790,10 @@ async function main({ source = 'startup' } = {}) {
   info.ledgerPurge = skippedFor(source, 'ledger-purge') ? null : purgeAnnounceLedger(cwd);
   info.worktrees = skippedFor(source, 'leftover-worktrees') ? null : gatherLeftoverWorktrees(cwd);
 
+  // #4041: decided before rendering, because a file too large to inject is
+  // named by a row in the block.
+  info.orgExpectations = planOrgDelivery(info, checkResults);
+
   // Render block — colored for stderr, plain for additionalContext
   const coloredBlock = renderBlock(info, checkResults, { color: true });
   const plainBlock = renderBlock(info, checkResults, { color: false });
@@ -1713,6 +1820,10 @@ module.exports = {
   gatherSessionInfo,
   resolveSpecialist,
   isSafeSpecialistName,
+  readOrgExpectations,
+  ORG_EXPECTATIONS_FILE,
+  ORG_EXPECTATIONS_BUDGET,
+  planOrgDelivery,
   runChecksParallel,
   buildChecks,
   sweepStaleTempFiles,

@@ -1,5 +1,5 @@
 # Agent Architecture
-**Version:** v0.123.0
+**Version:** v0.124.0
 **Source:** Reference/Agent-Architecture.md
 **Purpose:** One contract for every framework-spawned subagent, every `.claude/agents/` definition and every spawning call site — cite it, never re-derive it. **On demand, not auto-loaded:** read when writing a definition, a brief builder (`buildMemberBrief()`, `planTier3()`, a review dispatcher) or a spawn request. Why not a rule: `Construction/Design-Decisions/2026-11-01-agent-architecture-reference-not-rule.md`.
 ## Role Contract
@@ -37,7 +37,7 @@ JSON validated against a schema before it enters the parent's context, roster or
 **Also on 2.1.312:** an unregistered type fails loudly (`Agent type '<name>' not found. Available agents: …`), never a silent `general-purpose` run; an unquoted ` #` in `description` truncates it.
 ## Fallback When a Type Is Absent
 
-A typed spawn whose type is not registered fails with `Agent type '<name>' not found`, never a silent `general-purpose` run, so no run fails because a type is missing: the parent re-spawns the same request as `general-purpose` with the same brief and reports once per run, per role, that the role's tool restrictions and instruction setting are not in effect (for `idpf-diff-reviewer`, its cost saving too). The reason comes from disk: a definition file under `.claude/agents/idpf/` that exists is not registered yet this session; one that does not is missing from this project. `.claude/scripts/shared/lib/subagent-fallback.js` makes the decision and writes the report, and every typed request a framework builder emits carries the step as `onNotFound` — or, in a `/work --concurrent` run, the run's one `spawn-not-found` template, which applies to every spawn step.
+A typed spawn whose type is not registered fails with `Agent type '<name>' not found`, never a silent `general-purpose` run, so no run fails because a type is missing: the parent re-spawns the same request as `general-purpose` with the same brief and reports once per run, per role, that the role's tool restrictions and instruction setting are not in effect (for `idpf-diff-reviewer`, its cost saving too). The reason comes from disk: a definition file under `.claude/agents/idpf/` that exists is not registered yet this session; one that does not is missing from this project. `.claude/scripts/shared/lib/subagent-fallback.js` makes the decision and writes the report, and every typed request a framework builder emits carries the step as `onNotFound` — or, in a `/work --concurrent` run, the run's one `spawn-not-found` template, which applies to every spawn step. Every `/work` run's `idpf-implementer` request carries it too: the only sanctioned stand-in.
 
 ## Delegation Policy
 | Delegable | Not delegable |
@@ -46,7 +46,7 @@ A typed spawn whose type is not registered fails with `Agent type '<name>' not f
 | Research, exploration, code-path discovery | Anything needing `AskUserQuestion` |
 | Advisory skills (`tdd-process`, `test-writing-patterns`) | Writes to generated trees (`.claude/commands/`, `.min-mirror/`, `.claude/rules/`) without parent regeneration |
 | Read-only `gh` queries; one issue's review via `review-finalize.js` (`idpf-issue-reviewer`) | Board moves, pushes, merges, peer announcements |
-**`/work` is not delegable — a platform fact:** its step machine is the task list, and task tools are unavailable to a subagent by every route tried (findings 4, 5). Delegated, it loses compaction recovery, skip reporting and its STOP boundary. `/work --concurrent` complies: members implement ACs, the parent owns every step and gate.
+**`/work` is not delegable — a platform fact:** its step machine is the task list, and task tools are unavailable to a subagent by every route tried (findings 4, 5). Delegated, it loses compaction recovery, skip reporting and its STOP boundary. Every `/work` run complies, not only `--concurrent`: it delegates implementation, never the workflow — one spawned `idpf-implementer` per worked issue (a single issue; each sub-issue in default and `--nonstop` mode), in its own worktree, merged back by fast-forward (`--concurrent`: the Merge-Back Review Gate). The parent owns every step, gate, issue state, sweep and STOP, and reads every changed file (the Sub-Agent Review Gate). No request carries `model`: the definition's `model:` decides. `--inline` or no Agent tool → inline.
 ## Definition Contract
 Every definition under `.claude/agents/` (top level and `idpf/`):
 **Frontmatter:** `name` equal to the filename stem; `description`, quoted when it contains ` #`; `tools` as a minimal allowlist, never a task tool (exact name, so `TaskStop` is not flagged); `model`; `effort` where it matters; `omitClaudeMd` stated where the role omits.

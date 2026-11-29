@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  * merge-back-gate.js — The Merge-Back Review Gate for concurrent `/work`
  * (#3130, PRD Concurrent-Work Story 1.13)
  *
@@ -9,6 +9,7 @@
  *   Tier 1 — mechanical, unconditional, over `<tracker-tip>..wt/<name>`:
  *     every commit carries `Refs #N` for this member; the worktree has
  *     nothing uncommitted; the declared scope holds (scope-drift-check.js);
+ *     no derived command output is touched (#3998 — Step 4d is the parent's);
  *     the changed files are logged (log-changed-files.js); the AC checklist
  *     is read (checkbox-scan.js); and the member's path-scoped suites re-run
  *     with `cwd` at the worktree, by the parent.
@@ -50,6 +51,7 @@
  *     review-plan, review-outcome
  *   Either:
  *     tree-snapshot — the tree before the reviewer spawns
+ *     record-post-review-fix — a `--nonstop` fix after review (#4035)
  *   Cleanup:
  *     clear-member, clear-run, reclaim
  */
@@ -233,9 +235,11 @@ function deferredNote(suiteId, reason) {
  * names why. A suite matching none of the files was never reached before
  * #3880 and stays in `selectedNone` only.
  */
-function selectedNoneDeferrals({ suites, changedFiles, selectedNone = [] }) {
+function selectedNoneDeferrals({ suites, changedFiles, selectedNone = [], exists }) {
   const ids = new Set(selectedNone.map((s) => s.suiteId));
-  const matched = scopedInvocations({ suites: suites.filter((s) => ids.has(s.id)), changedFiles, inWorktree: true });
+  // #4034: a suite whose every matched file was deleted is not reached here
+  // either — deferred, the tracker would run it over the same missing paths.
+  const matched = scopedInvocations({ suites: suites.filter((s) => ids.has(s.id)), changedFiles, inWorktree: true, exists });
   const reached = new Set([
     ...matched.runs.flatMap((r) => r.suiteIds || [r.suiteId]),
     ...(matched.notRun || []).map((n) => n.suiteId),
@@ -267,9 +271,134 @@ function selectorSelections({ suites, changedFiles, root, runSelector }) {
   return selections;
 }
 
+// #4014: the repo-state staleness test, and the check it makes.
+const STALENESS_TEST = 'tests/scripts/framework/minimize-staleness.test.js';
+
+/**
+ * The default staleness seam: getStaleMirrors over the member's worktree —
+ * its sources, outputs, records and targets — or null where the minimize
+ * chain is absent (a user project, or a worktree without it). The helper is
+ * this checkout's own, required lazily: minimize-helper.js is dev-only and
+ * never ships, and the parent process never loads a member's code.
+ */
+const OWN_MINIMIZE_HELPER = path.join(__dirname, '..', '..', 'framework', 'minimize-helper.js');
+function defaultStaleMirrors({ root }) {
+  if (!scopeDrift.hasMinimizeChain(root) || !require('fs').existsSync(OWN_MINIMIZE_HELPER)) return null;
+  const helper = require(OWN_MINIMIZE_HELPER);
+  const dir = path.join(root, '.claude', 'scripts', 'framework');
+  return helper.getStaleMirrors({
+    root,
+    recordsPath: path.join(dir, 'minimize-records.json'),
+    targetsPath: path.join(dir, 'minimize-targets.json'),
+  });
+}
+
+/**
+ * Minimize-staleness for a member's own minimized sources (#4014, generalizing
+ * #4000 beyond CommandsSrc/). A member hand-carrying a minimized source cannot
+ * restamp minimize-records.json — `record` refuses in an agent worktree
+ * (#3999) — so the repo-state staleness test fails whenever a selector picks
+ * it. When it is selected and a stale entry is the member's own (its source or
+ * output touched), the test is taken out of the selection and Tier 1 makes the
+ * check itself: the member's entries are deferred to the post-merge pass,
+ * where the parent stamps the record; every other stale entry still fails.
+ * With no own entry stale the selection is left alone, so the test's verdict
+ * stands as before.
+ *
+ * @returns {{selections: object|undefined, deferred: object[]|null, failure: object|null}}
+ */
+function deferOwnStaleness({ selections, touched, root, staleMirrors }) {
+  const none = { selections, deferred: null, failure: null };
+  if (!selections) return none;
+  const parsed = {};
+  for (const [suiteId, result] of Object.entries(selections)) {
+    try {
+      const out = result && result.exitCode === 0 ? JSON.parse(String(result.stdout || '')) : null;
+      if (out && out.mode === 'selected' && Array.isArray(out.tests) && out.tests.includes(STALENESS_TEST)) parsed[suiteId] = out;
+    } catch { /* an unparseable selection is resolveSelection's to report */ }
+  }
+  if (Object.keys(parsed).length === 0) return none;
+
+  const report = staleMirrors({ root });
+  if (!report || !Array.isArray(report.stale)) return none;
+  const own = new Set(touched.map((p) => String(p).replace(/\\/g, '/')));
+  const isOwn = (s) => own.has(s.source) || (s.outputPath && own.has(s.outputPath));
+  const deferred = report.stale.filter(isOwn);
+  if (deferred.length === 0) return none;
+
+  const next = { ...selections };
+  for (const [suiteId, out] of Object.entries(parsed)) {
+    const tests = out.tests.filter((t) => t !== STALENESS_TEST);
+    const replaced = tests.length > 0
+      ? { ...out, tests }
+      : { mode: 'none', reason: `only ${STALENESS_TEST} was selected, and Tier 1 made its check itself (#4014)` };
+    next[suiteId] = { ...selections[suiteId], stdout: JSON.stringify(replaced) };
+  }
+  // The removed file's repo-state checks that getStaleMirrors answers are made
+  // here: drift, the record history cap and no output-unverified entry (#4023).
+  // Its targetsAvailable assertion needs no check of its own — unavailable
+  // targets report no stale entry, so the selection is left alone above and
+  // the test runs. Its other tests (hashFile, synthetic fixtures, checkable
+  // entries) run at the post-merge pass, where the tracker range selects the
+  // file again and Tier 1's runs, not covering it, are never reused for it
+  // (reusableRun).
+  const others = report.stale.filter((s) => !isOwn(s));
+  const overCap = Array.isArray(report.overCap) ? report.overCap : [];
+  const unverified = Array.isArray(report.outputUnverified) ? report.outputUnverified : [];
+  const problems = [
+    ...(others.length ? [`tracked source(s) the member did not touch drifted from minimize-records.json: ${others.map((s) => `${s.source} [${s.diagnosis}]`).join(', ')}`] : []),
+    ...(overCap.length ? [`record history over the cap: ${overCap.map((o) => `${o.source} (${o.length} > ${o.cap})`).join(', ')}`] : []),
+    ...(unverified.length ? [`output-unverified record(s), a placeholder whose output was never compared: ${unverified.join(', ')}`] : []),
+  ];
+  const failure = problems.length === 0 ? null : { check: 'minimize-staleness', message: `Minimize-staleness in the worktree: ${problems.join('; ')}.` };
+  return {
+    selections: next,
+    deferred: deferred.map((s) => ({ source: s.source, outputPath: s.outputPath || null, diagnosis: s.diagnosis })),
+    deferredTests: Object.keys(parsed).map((suiteId) => ({ suiteId, test: STALENESS_TEST })),
+    failure,
+  };
+}
+
+/**
+ * The deferredSuites entries for a staleness test Tier 1 took out of a
+ * member's selection (#4000), one per suite. A member's own CommandsSrc/
+ * source is stale on purpose: the parent regenerates its Stage 1/2 outputs at
+ * rule 08 Step 4d after merge-back, and the member may not touch them. Any
+ * other own source waits for the parent's `record` stamp.
+ *
+ * @param {{deferred: Array<{source: string}>, deferredTests: Array<{suiteId: string, test: string}>}} staleness
+ * @returns {Array<{suiteId: string, concurrency: string, reason: 'minimize-staleness', test: string, sources: string[], note: string}>}
+ */
+function stalenessDeferrals({ deferred, deferredTests }) {
+  const sources = deferred.map((d) => d.source);
+  const commands = sources.filter((s) => /^CommandsSrc\/[^/]+\.md$/.test(s));
+  const others = sources.filter((s) => !commands.includes(s));
+  const why = [
+    ...(commands.length ? [`the member's command source(s) ${commands.join(', ')} are regenerated by the parent at rule 08 Step 4d after merge-back, and a member never touches their outputs`] : []),
+    ...(others.length ? [`the member's source(s) ${others.join(', ')} are stamped by the parent with \`node .claude/scripts/framework/minimize-helper.js record\` on the tracker, as \`record\` refuses in a worktree (#3999)`] : []),
+  ].join('; ');
+  return deferredTests.map(({ suiteId, test }) => ({
+    suiteId, concurrency: 'parallel', reason: 'minimize-staleness', test, sources,
+    note: `${test} (${suiteId}) was not run before merge: ${why}. It runs at the post-merge pass, where any staleness left is a real failure.`,
+  }));
+}
+
 /** A Tier 1 suite run's record, carrying the selection report when the run has one (#3880). */
 function suiteRunRecord(run, fields) {
   return { ...fields, ...(run.selection ? { selection: run.selection.report } : {}) };
+}
+
+/**
+ * The derived command outputs a member's range wrote, judged commit by commit
+ * (#4008) and de-duplicated in first-seen order.
+ */
+function memberDerivedOutputs(git, range) {
+  const raw = git(['log', '--name-status', '--pretty=format:%x1e%s%x1f', range]);
+  const seen = new Set();
+  for (const c of scopeDrift.parseCommitLog(raw)) {
+    for (const p of scopeDrift.derivedOutputPaths(c.touched)) seen.add(p);
+  }
+  return [...seen];
 }
 
 /**
@@ -285,11 +414,14 @@ function suiteRunRecord(run, fields) {
  * @returns {{tier: 1, ok: boolean, failures: Array<{check: string, message: string}>,
  *   commits: Array<{sha: string, attributed: boolean}>, uncommitted: string[],
  *   scope: object, filesChanged: string, acceptanceCriteria: object, suiteRuns: object[],
- *   deferredSuites: Array<{suiteId: string, concurrency: string, reason: 'exclusive'|'cannot-narrow', cause?: 'selected-none', note: string}>}}
+ *   deferredSuites: Array<{suiteId: string, concurrency: string, reason: 'exclusive'|'cannot-narrow'|'minimize-staleness', cause?: 'selected-none', test?: string, sources?: string[], note: string}>}}
  */
 function runTier1({
   issue, body, trackerTip, branch, worktreePath, git,
   suites = [], runSuite, runSelector, protectedPaths, registrarExemption,
+  derivedOutputCheck = scopeDrift.hasMinimizeChain(),
+  staleMirrors = defaultStaleMirrors,
+  scopeExpansion = [],
 }) {
   const range = `${memberBase({ git, trackerTip, branch })}..${branch}`;
   const failures = [];
@@ -320,6 +452,33 @@ function runTier1({
   if (!scope.ok) {
     failures.push({ check: 'scope-drift', message: `Scope-drift halt: ${scope.violations.map((v) => v.path || v.file || JSON.stringify(v)).join(', ')}.` });
   }
+  // #4021: a path the fix cycle was sent into (the fix record's
+  // expandedScope) is accepted for that cycle: it leaves the advisory
+  // out-of-scope list for `scope.expanded`. Only outside-declared-scope
+  // violations move — an always-protected path is never expanded into.
+  const expansion = new Set((Array.isArray(scopeExpansion) ? scopeExpansion : []).map((p) => String(p).replace(/\\/g, '/')));
+  const isExpanded = (v) => v.reason === 'outside-declared-scope' && expansion.has(String(v.path || v.file || '').replace(/\\/g, '/'));
+  const expandedPaths = [...new Set(scope.violations.filter(isExpanded).map((v) => String(v.path || v.file).replace(/\\/g, '/')))];
+  const scopeViolations = scope.violations.filter((v) => !isExpanded(v));
+
+  // #3998: a member never writes a derived command output. Stage 1, Stage 2
+  // and the minimize record come from rule 08 Step 4d in the parent; a hand
+  // edit stamped with `minimize-helper.js record` reads as fresh, so the
+  // regeneration never runs. The declared scope does not license these paths
+  // — it names them so the parent's regeneration commit passes.
+  // Only where the minimize chain exists — a user project's .claude/commands
+  // are hand-written (derivedOutputCheck, default hasMinimizeChain()).
+  // Per commit (#4008), as Step 4c's derivedOutputViolations reads them: over
+  // the whole range, a CommandsSrc/ edit in one commit made a sanctioned
+  // non-command hand carry's minimize-records.json write in another read as
+  // derived. No Step 4d exception here — a member never regenerates.
+  const derivedOutputs = derivedOutputCheck ? memberDerivedOutputs(git, range) : [];
+  if (derivedOutputs.length > 0) {
+    failures.push({
+      check: 'derived-outputs',
+      message: `Derived command output(s) changed by the member: ${derivedOutputs.join(', ')}. These are regenerated by the parent at rule 08 Step 4d (\`/fw-minimize-files CommandsSrc/<file>.md\` or \`carry-frontmatter\`), never edited or \`record\`-stamped by an implementer — revert them on the branch and change only the source.`,
+    });
+  }
 
   const filesChanged = logChangedFiles.run(issue, () => nameStatus);
 
@@ -345,8 +504,17 @@ function runTier1({
   // `scoped.mode: path` with a `{files}` command.
   // #3880: the selector reaches tests the member's files do not match.
   const suiteRuns = [];
-  const selections = selectorSelections({ suites, changedFiles: scope.touched, root: worktreePath, runSelector });
-  const scoped = scopedInvocations({ suites, changedFiles: scope.touched, inWorktree: true, selections, selectionTier: 'sweep' });
+  const staleness = deferOwnStaleness({
+    selections: selectorSelections({ suites, changedFiles: scope.touched, root: worktreePath, runSelector }),
+    touched: scope.touched, root: worktreePath, staleMirrors,
+  });
+  const { selections } = staleness;
+  if (staleness.failure) failures.push(staleness.failure);
+  // #4034: a path the member deleted stays in scope.touched, but handed to a
+  // {files} command it fails the run on the path itself (eslint exits 2).
+  const deleted = deletedInLog(nameStatus);
+  const exists = (f) => !deleted.has(f);
+  const scoped = scopedInvocations({ suites, changedFiles: scope.touched, inWorktree: true, selections, selectionTier: 'sweep', exists });
   const deferredSuites = (scoped.deferred || []).map((d) => ({ ...d, reason: 'exclusive', note: deferredNote(d.suiteId, 'exclusive') }));
   for (const run of scoped.runs.filter((r) => !r.narrowed)) {
     for (const suiteId of run.suiteIds || [run.suiteId]) {
@@ -354,7 +522,13 @@ function runTier1({
     }
   }
   // #3889: a selector that chose nothing over files the suite matches is not a check.
-  deferredSuites.push(...selectedNoneDeferrals({ suites, changedFiles: scope.touched, selectedNone: scoped.selectedNone }));
+  deferredSuites.push(...selectedNoneDeferrals({ suites, changedFiles: scope.touched, selectedNone: scoped.selectedNone, exists }));
+  // #4000: the staleness test taken out of the selection is a deferred check,
+  // so it is named where every other deferral is — and a suite listed here is
+  // never reused at the post-merge pass (reusableRun), which runs it after the
+  // regeneration. Its reason is its own: the tracker's deferred-suites run
+  // consumes cannot-narrow only, and the post-merge sweep selects this test.
+  if (staleness.deferred) deferredSuites.push(...stalenessDeferrals(staleness));
   for (const run of scoped.runs.filter((r) => r.narrowed)) {
     const cwd = run.cwd && run.cwd !== '.' ? path.posix.join(worktreePath, run.cwd) : worktreePath;
     const suiteIds = run.suiteIds || [run.suiteId];
@@ -383,13 +557,21 @@ function runTier1({
     testedTree: treeOf(git, branch),
     commits,
     uncommitted,
-    scope: { ok: scope.ok, mode: scope.mode, violations: scope.violations, declaredScope: scope.declaredScope, touched: scope.touched },
+    scope: { ok: scope.ok, mode: scope.mode, violations: scopeViolations, expanded: expandedPaths, declaredScope: scope.declaredScope, touched: scope.touched },
+    derivedOutputs,
     filesChanged,
     acceptanceCriteria,
     suiteRuns,
     deferredSuites,
     suitesAdvisory: notRunAdvisory(scoped),
     ...(scoped.selectedNone ? { selectedNone: scoped.selectedNone } : {}),
+    ...(staleness.deferred ? {
+      minimizeStaleness: {
+        deferred: staleness.deferred,
+        deferredTests: staleness.deferredTests,
+        note: `Minimize-staleness for the member's own source(s) ${staleness.deferred.map((d) => d.source).join(', ')} is deferred to the post-merge pass: \`record\` refuses in a worktree (#3999), so the parent runs \`node .claude/scripts/framework/minimize-helper.js record\` on the tracker and commits the stamp. ${STALENESS_TEST} was taken out of the member's selection and did not run here: Tier 1 checked only its repo-state drift, history-cap and output-unverified verdicts itself, failing any not the member's own; the whole file runs at the post-merge pass.`,
+      },
+    } : {}),
   };
 }
 
@@ -757,17 +939,45 @@ function evaluateTier3({ issue, outputPath = `.tmp-gate-${issue}-tier3.json`, ex
  * @param {{issue: number, schema?: object, root?: string}} opts
  *   `schema` defaults to the installed skill's `output-schema.json`.
  */
+/**
+ * The review text with each finding's valid `impact` removed, and those
+ * values by finding index (#4021). Text that is not one JSON object with a
+ * findings array is returned unchanged, for the validator to judge.
+ */
+function liftImpacts(text) {
+  const impacts = new Map();
+  let doc;
+  try { doc = JSON.parse(String(text)); } catch (_e) { return { text, impacts }; }
+  if (!doc || typeof doc !== 'object' || !Array.isArray(doc.findings)) return { text, impacts };
+  let changed = false;
+  const findings = doc.findings.map((f, i) => {
+    if (!f || typeof f !== 'object' || (f.impact !== 'low' && f.impact !== 'normal')) return f;
+    const { impact, ...rest } = f;
+    impacts.set(i, impact);
+    changed = true;
+    return rest;
+  });
+  return changed ? { text: JSON.stringify({ ...doc, findings }), impacts } : { text, impacts };
+}
+
 function parseReview(text, { issue, schema, root = process.cwd() } = {}) {
   const fail = (errors) => ({ tier: 3, skipped: false, ok: false, verdict: null, findings: [], errors });
   // One validator for every framework role's return (#3499): an empty reply,
   // prose, or a schema-invalid document is this reviewer's error.
-  const checked = require('./subagent-result.js').validateResult({ role: 'idpf-diff-reviewer', text, schema, root });
+  // #4021: a per-finding `impact` ('low' | 'normal') is lifted off before
+  // validation and put back after. The imported diff-review output schema has
+  // no such field yet (requested upstream); without this, a reviewer that
+  // gives one fails the document, and the gate's reviewer path is unreachable.
+  // Any other `impact` value is left in place, so the schema still rejects it.
+  const { text: body, impacts } = liftImpacts(text);
+  const checked = require('./subagent-result.js').validateResult({ role: 'idpf-diff-reviewer', text: body, schema, root });
   if (!checked.ok) return fail(checked.errors);
   const doc = checked.result;
   if (doc.issue !== issue) {
     return fail([`Review is of #${doc.issue}, not #${issue}.`]);
   }
-  return { tier: 3, skipped: false, ok: true, verdict: doc.verdict, findings: doc.findings, budget: doc.budget, errors: [] };
+  const findings = (doc.findings || []).map((f, i) => (impacts.has(i) ? { ...f, impact: impacts.get(i) } : f));
+  return { tier: 3, skipped: false, ok: true, verdict: doc.verdict, findings, budget: doc.budget, errors: [] };
 }
 
 // ─── Outcomes (#3141) ───
@@ -826,7 +1036,7 @@ const CRITERION_CLASSES_SCHEMA = path.join('.claude', 'metadata', 'review-criter
  */
 function loadCriterionClasses(root = process.cwd()) {
   const fs = require('fs');
-  const empty = (error) => ({ ok: false, error, correctness: new Set(), process: new Set(), codeReviewCategories: new Map() });
+  const empty = (error) => ({ ok: false, error, correctness: new Set(), process: new Set(), codeReviewCategories: new Map(), phrases: new Map() });
   let data;
   let schema;
   try {
@@ -845,11 +1055,17 @@ function loadCriterionClasses(root = process.cwd()) {
   } catch (e) {
     return empty(`${CRITERION_CLASSES_FILE.replace(/\\/g, '/')} could not be validated: ${String(e.message).split('\n')[0]}`);
   }
-  const out = { ok: true, correctness: new Set(), process: new Set(), codeReviewCategories: new Map() };
+  // #4021: the impact floor, schema-validated above. Absent, nothing is low
+  // impact by rule.
+  const impact = data.impact
+    ? { proseExtensions: [...data.impact.proseExtensions], lineComments: data.impact.lineComments.map((c) => ({ ...c })), blockComments: data.impact.blockComments.map((c) => ({ ...c })) }
+    : NO_IMPACT_RULE;
+  const out = { ok: true, correctness: new Set(), process: new Set(), codeReviewCategories: new Map(), phrases: new Map(), impact };
   for (const c of data.criteria) {
     if (out.correctness.has(c.id) || out.process.has(c.id)) return empty(`${CRITERION_CLASSES_FILE.replace(/\\/g, '/')} lists ${c.id} twice`);
     out[c.class].add(c.id);
     out.codeReviewCategories.set(c.id, Array.isArray(c.codeReviewCategories) ? [...c.codeReviewCategories] : []);
+    if (typeof c.phrase === 'string' && c.phrase.trim()) out.phrases.set(c.id, c.phrase.trim());
   }
   return out;
 }
@@ -894,36 +1110,231 @@ function inDeclaredScope(file, scope = []) {
   });
 }
 
+const NO_IMPACT_RULE = Object.freeze({ proseExtensions: [], lineComments: [], blockComments: [] });
+
 /**
- * What a Tier 3 `warn` asks for once its findings are classified (#3907).
- * Null for anything but a readable warn. Otherwise:
- *   admit — every non-pass finding is on a process criterion: as before;
- *   fix   — a correctness finding in the declared scope, no cycle spent yet:
- *           the one fix cycle, as a fail gets (out-of-scope ones wait in
- *           `toFile` for the fallback);
- *   file  — the fallback: a correctness finding the fix cycle cannot reach
- *           (outside the declared scope) or did not clear (the re-review
- *           still flags it). Each is filed, then the gate admits.
- * The order is fixed — no prompt chooses between fix and file.
+ * A reader of a file's lines under `root`; null when the file cannot be read,
+ * or when its path is absolute or leaves `root` — the path comes from the
+ * Tier 3 document, which is untrusted. An unreadable file is never low impact.
  */
-function correctnessDisposition({ tier3, classes, fixCycles = 0, declaredScope = [] } = {}) {
+function fileLinesReader(root) {
+  const fs = require('fs');
+  const base = path.resolve(root);
+  const cache = new Map();
+  return (file) => {
+    if (!file || path.isAbsolute(String(file)) || /^[a-zA-Z]:/.test(String(file))) return null;
+    const abs = path.resolve(base, String(file));
+    const rel = path.relative(base, abs);
+    if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) return null;
+    if (!cache.has(abs)) {
+      let lines = null;
+      try { lines = fs.readFileSync(abs, 'utf8').split(/\r?\n/); } catch (_e) { lines = null; }
+      cache.set(abs, lines);
+    }
+    return cache.get(abs);
+  };
+}
+
+/**
+ * Whether line `n` (1-based) of `lines` is wholly comment text in the syntax
+ * the rule declares for extension `ext` (#4021): it begins with a line-comment
+ * prefix (not its notPrefix), or holds nothing but block-comment text and
+ * whitespace — it lies inside a block, or opens or closes one, with no code
+ * beside it (#4025: `/* c *\/ f();` and `end *\/ g();` are code).
+ * Block state is tracked from the top of the file by a scanner that, for the
+ * `/*` syntax, skips '…', "…" and `…` string literals (a template literal may
+ * span lines) and stops a line at a line-comment prefix, so a delimiter inside
+ * a string (`'**\/*.js'`, `${DIR}/*.md`) or after `//` opens nothing. In a
+ * JS-family file (`REGEX_EXTENSIONS`) a regex literal is skipped too, so a
+ * backtick or quote inside one opens no string whose carried state would
+ * invert the rest of the file; a `/` reads as a regex only where an operand is
+ * expected (after an operator, an opening bracket, a keyword such as
+ * `return`, or at the start of the file) and the line closes it.
+ */
+function isCommentLine(lines, n, ext, rule) {
+  if (!Array.isArray(lines) || !Number.isInteger(n) || n < 1 || n > lines.length) return false;
+  const text = lines[n - 1].trim();
+  const lineComments = rule.lineComments.filter((x) => x.extensions.includes(ext));
+  for (const c of lineComments) {
+    if (text.startsWith(c.prefix) && !(c.notPrefix && text.startsWith(c.notPrefix))) return true;
+  }
+  for (const b of rule.blockComments.filter((x) => x.extensions.includes(ext))) {
+    const quotes = b.open === '/*' ? ['\'', '"', '`'] : [];
+    const regex = b.open === '/*' && REGEX_EXTENSIONS.includes(ext);
+    const state = { inside: false, quote: null, prev: '' };
+    for (let i = 0; i < n - 1; i += 1) scanCommentLine(lines[i], state, b, quotes, lineComments, regex);
+    const own = scanCommentLine(lines[n - 1], state, b, quotes, lineComments, regex);
+    if (own.comment && !own.code) return true;
+  }
+  return false;
+}
+
+/** Extensions whose `/` may open a regex literal (#4025). */
+const REGEX_EXTENSIONS = Object.freeze(['.js', '.cjs', '.mjs', '.ts', '.tsx', '.jsx']);
+/** Code characters after which a `/` starts an operand, so a regex literal. */
+const REGEX_PRECEDERS = '(,=:[!&|?{};+-*%<>~^';
+const REGEX_KEYWORD_BEFORE = /(?:^|[^\w$])(?:return|typeof|case|in|of|void|delete|throw|yield|await|new|else|do|instanceof)\s*$/;
+
+/**
+ * The index just past a regex literal whose opening `/` is `s[i]`, flags
+ * included, or -1 when the line holds no closing `/` (then it is a division).
+ */
+function regexLiteralEnd(s, i) {
+  let inClass = false;
+  for (let j = i + 1; j < s.length; j += 1) {
+    const ch = s[j];
+    if (ch === '\\') { j += 1; continue; }
+    if (inClass) { if (ch === ']') inClass = false; continue; }
+    if (ch === '[') { inClass = true; continue; }
+    if (ch === '/') {
+      let k = j + 1;
+      while (k < s.length && /[a-z]/i.test(s[k])) k += 1;
+      return k;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Scan one line for block-comment syntax `b`, carrying `state` (`inside` a
+ * block; `quote`, an open string literal; `prev`, the last code character)
+ * across lines. With `regex`, a regex literal is skipped whole. Returns
+ * whether the line carried any code (non-whitespace outside a comment) and
+ * any comment. A '…' or "…" literal ends at the line's end; a `…` literal
+ * carries over.
+ */
+function scanCommentLine(line, state, b, quotes, lineComments, regex) {
+  const s = String(line);
+  let code = false;
+  let comment = state.inside;
+  if (state.quote && state.quote !== '`') state.quote = null;
+  if (state.quote) code = true;
+  let i = 0;
+  while (i < s.length) {
+    if (state.inside) {
+      const at = s.indexOf(b.close, i);
+      if (at === -1) return { code, comment: true };
+      state.inside = false;
+      i = at + b.close.length;
+      continue;
+    }
+    if (state.quote) {
+      const ch = s[i];
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === state.quote) { state.quote = null; state.prev = ch; }
+      i += 1;
+      continue;
+    }
+    if (s.startsWith(b.open, i)) { state.inside = true; comment = true; i += b.open.length; continue; }
+    const lc = lineComments.find((c) => s.startsWith(c.prefix, i) && !(c.notPrefix && s.startsWith(c.notPrefix, i)));
+    if (lc) return { code, comment: true };
+    const ch = s[i];
+    if (quotes.includes(ch)) { state.quote = ch; code = true; i += 1; continue; }
+    if (regex && ch === '/' && (state.prev === '' || REGEX_PRECEDERS.includes(state.prev) || REGEX_KEYWORD_BEFORE.test(s.slice(0, i)))) {
+      const end = regexLiteralEnd(s, i);
+      if (end !== -1) { code = true; state.prev = 'a'; i = end; continue; }
+    }
+    if (!/\s/.test(ch)) { code = true; state.prev = ch; }
+    i += 1;
+  }
+  if (state.quote && state.quote !== '`') state.quote = null;
+  return { code, comment };
+}
+
+/**
+ * A finding's impact (#4021): the reviewer's own `impact` field when the Tier 3
+ * document carries one, otherwise the parent-side rule of
+ * review-criterion-classes.json `impact` — a prose file, or a cited line that
+ * is wholly comment text in its file's own syntax, is `low`; everything else
+ * `normal`. `fileLines(file)` returns the file's lines, or null.
+ */
+function findingImpact(finding, { rule, fileLines } = {}) {
+  if (finding && (finding.impact === 'low' || finding.impact === 'normal')) return { impact: finding.impact, source: 'reviewer' };
+  const r = rule || NO_IMPACT_RULE;
+  const file = finding && finding.file ? String(finding.file).replace(/\\/g, '/') : '';
+  const ext = path.posix.extname(file).toLowerCase();
+  if (file && r.proseExtensions.includes(ext)) return { impact: 'low', source: 'rule', why: 'prose file' };
+  const lines = file && typeof fileLines === 'function' ? fileLines(file) : null;
+  if (isCommentLine(lines, finding.line, ext, r)) return { impact: 'low', source: 'rule', why: 'comment or documentation line' };
+  return { impact: 'normal', source: 'rule' };
+}
+
+/**
+ * The always-protected paths, or null when they cannot be read — an unknown
+ * list expands nothing, so every out-of-scope finding files as before.
+ */
+function protectedPathsOf(protectedPaths, root) {
+  if (protectedPaths === null) return null;
+  if (Array.isArray(protectedPaths)) return protectedPaths;
+  try {
+    return scopeDrift.loadProtectedPaths(path.join(root, '.claude', 'metadata', 'scope-drift-protected-paths.json'));
+  } catch (_e) {
+    return null;
+  }
+}
+
+/**
+ * What a Tier 3 `warn` asks for once its findings are classified (#3907) and
+ * weighed (#4021). Null for anything but a readable warn. Otherwise:
+ *   admit — no normal-impact correctness finding: as before, with any
+ *           low-impact one listed in `notFiled`, never filed;
+ *   fix   — a normal correctness finding the cycle can reach, no cycle spent:
+ *           in the declared scope, or in its own file outside it (#4021) —
+ *           named in `expandedScope` — unless that file is always-protected
+ *           or another running member declares it (those wait in `toFile`);
+ *   file  — the fallback: a finding the cycle cannot reach is filed
+ *           `outsideScope`, one it reached but did not clear `stillFlagged`.
+ * Low-impact findings never trigger the cycle and are never filed. The order
+ * is fixed — no prompt chooses between fix and file.
+ *
+ * `protectedPaths` (`[{pattern}]`; null when unreadable — nothing expands),
+ * `peerScopes` (the paths the other running members declare; null when any
+ * member's declaration could not be read — nothing expands) and `fileLines`
+ * (file → its lines, or null) are injected; absent, the protected list comes from `root` (the gate's, never a member's worktree, which the member could edit) and lines from `linesRoot` (the reviewed tree).
+ */
+function correctnessDisposition({ tier3, classes, fixCycles = 0, declaredScope = [], protectedPaths, peerScopes = [], fileLines, root = process.cwd(), linesRoot } = {}) {
   if (!tier3 || tier3.skipped || tier3.ok === false || tier3.verdict !== 'warn') return null;
   const cls = classifyFindings(tier3.findings, classes);
   const base = { correctness: cls.correctness, process: cls.process, unclassified: cls.unclassified };
-  if (!cls.correctness.length) return { action: 'admit', ...base, toFix: [], toFile: [] };
-  const outside = cls.correctness.filter((f) => !inDeclaredScope(f.file, declaredScope));
-  const inside = cls.correctness.filter((f) => inDeclaredScope(f.file, declaredScope));
-  if (fixCycles === 0 && inside.length) {
-    return { action: 'fix', ...base, toFix: inside, toFile: outside.map((finding) => ({ finding, reason: FILE_REASONS.outsideScope })) };
+  const readLines = fileLines || fileLinesReader(linesRoot || root);
+  const weighed = cls.correctness.map((finding) => ({ finding, ...findingImpact(finding, { rule: classes && classes.impact, fileLines: readLines }) }));
+  const notFiled = weighed.filter((w) => w.impact === 'low').map(({ finding, source, why }) => ({ finding, source, ...(why ? { why } : {}) }));
+  const normal = weighed.filter((w) => w.impact !== 'low').map((w) => w.finding);
+  if (!normal.length) return { action: 'admit', ...base, toFix: [], toFile: [], notFiled, expandedScope: [] };
+
+  const prot = protectedPathsOf(protectedPaths, root);
+  // Unknown means strict: an unreadable protected list or peer set expands nothing.
+  const peers = peerScopes === null ? null : (Array.isArray(peerScopes) ? peerScopes : []);
+  const expandable = (f) => {
+    if (!f.file || !prot || !peers) return false;
+    const file = String(f.file).replace(/\\/g, '/');
+    if (scopeDrift.matchesAny(file, prot.map((p) => (p && typeof p === 'object' ? p.pattern : p)))) return false;
+    return !(peers.length && inDeclaredScope(file, peers));
+  };
+  const inside = normal.filter((f) => inDeclaredScope(f.file, declaredScope));
+  const expanded = normal.filter((f) => !inDeclaredScope(f.file, declaredScope) && expandable(f));
+  const unreachable = normal.filter((f) => !inDeclaredScope(f.file, declaredScope) && !expandable(f));
+  const reachable = [...inside, ...expanded];
+  const expandedScope = [...new Set(expanded.map((f) => String(f.file).replace(/\\/g, '/')))];
+  const outsideScope = unreachable.map((finding) => ({ finding, reason: FILE_REASONS.outsideScope }));
+  if (fixCycles === 0 && reachable.length) {
+    return { action: 'fix', ...base, toFix: reachable, expanded, expandedScope, toFile: outsideScope, notFiled };
   }
   return {
-    action: 'file', ...base, toFix: [],
-    toFile: [
-      ...outside.map((finding) => ({ finding, reason: FILE_REASONS.outsideScope })),
-      ...inside.map((finding) => ({ finding, reason: FILE_REASONS.stillFlagged })),
-    ],
+    action: 'file', ...base, toFix: [], expanded: [], expandedScope: [], notFiled,
+    toFile: [...outsideScope, ...reachable.map((finding) => ({ finding, reason: FILE_REASONS.stillFlagged }))],
   };
 }
+
+/** The comment's `### Not filed (low impact)` section, or none (#4021). */
+const lowImpactLines = (notFiled = []) => (notFiled.length
+  ? ['', '### Not filed (low impact)', ...notFiled.map((n) => `- ${mdAt(n.finding)} — ${String(n.finding.evidence || '').replace(/\n/g, ' ')} (${n.source === 'reviewer' ? 'reviewer: low impact' : n.why || 'low impact'})`)]
+  : []);
+
+/** The fix message's lines naming each path the cycle may expand into (#4021). */
+const expansionLines = (paths = []) => (paths.length
+  ? [`Scope expanded for this fix cycle only (#4021): ${paths.map((p) => `\`${p}\``).join(', ')} — outside the declared scope, but the file a correctness finding names. Change it only to fix that finding.`]
+  : []);
 
 /** The run report's line naming unclassified criteria, or none. */
 const unclassifiedLines = (ids = []) => (ids.length ? [`Unclassified criteria, treated as correctness (fix-first): ${ids.join(', ')} — classify them in ${CRITERION_CLASSES_FILE.replace(/\\/g, '/')}.`] : []);
@@ -933,7 +1344,7 @@ const unclassifiedLines = (ids = []) => (ids.length ? [`Unclassified criteria, t
  * merges (#3141): every tier's result and every finding, so the review is
  * on the record where the issue is.
  */
-function formatFindingsComment({ issue, tier1, tier3, fixCycles = 0 } = {}) {
+function formatFindingsComment({ issue, tier1, tier3, fixCycles = 0, notFiled = [] } = {}) {
   const verdict = !tier3 || tier3.skipped ? (tier1 && tier1.ok ? 'pass' : 'fail') : (tier3.verdict || 'fail');
   const lines = [`## Merge-Back Review — #${issue}`, '', `Verdict: **${verdict}**${fixCycles > 0 ? ` (after ${fixCycles} fix cycle${fixCycles === 1 ? '' : 's'})` : ''}`];
   lines.push(`Tier 1: **${tier1 && tier1.ok ? 'pass' : 'fail'}**`);
@@ -944,6 +1355,10 @@ function formatFindingsComment({ issue, tier1, tier3, fixCycles = 0 } = {}) {
   }
   const findings = findingLines(tier1, tier3);
   if (findings.length) lines.push('', '### Findings', ...findings);
+  lines.push(...lowImpactLines(notFiled));
+  // #4021: paths the fix cycle followed a correctness finding into.
+  const expanded = (tier1 && tier1.scope && tier1.scope.expanded) || [];
+  if (expanded.length) lines.push('', '### Scope expanded by the fix cycle', ...expanded.map((p) => `- \`${p}\``));
   // Advisory per issue (#2520), but recorded (#3272): nothing else says a member strayed.
   const outside = ((tier1 && tier1.scope && tier1.scope.violations) || []).filter((v) => v.reason === 'outside-declared-scope');
   if (outside.length) lines.push('', '### Outside declared scope (advisory)', ...outside.map((v) => `- \`${v.path || v.file}\``));
@@ -974,22 +1389,37 @@ function formatFindingsComment({ issue, tier1, tier3, fixCycles = 0 } = {}) {
  * fallback `file` both merge. `cycles` is the fix-cycle count after the
  * compaction adjustment.
  */
-function admission({ tier1, tier3, cycles = 0, classes, root = process.cwd() } = {}) {
+function admission({ tier1, tier3, cycles = 0, classes, root = process.cwd(), protectedPaths, peerScopes = [], fileLines, lineRoot } = {}) {
   // #3907: a warn is classified before it is admitted — a correctness finding
   // gets the fix cycle, or the filing fallback once that cycle is spent.
+  // #4021: weighed by impact, and reachable in its own file outside the scope.
   const disp = tier1 && tier1.ok && tier3 && tier3.verdict === 'warn'
-    ? correctnessDisposition({ tier3, classes: classes || loadCriterionClasses(root), fixCycles: cycles, declaredScope: (tier1.scope && tier1.scope.declaredScope) || [] })
+    ? correctnessDisposition({
+      tier3, classes: classes || loadCriterionClasses(root), fixCycles: cycles, declaredScope: (tier1.scope && tier1.scope.declaredScope) || [],
+      protectedPaths, peerScopes, fileLines, root, linesRoot: lineRoot || root,
+    })
     : null;
   return { admitted: gatePassed(tier1, tier3) && !(disp && disp.action === 'fix'), disp };
 }
 
-function decideOutcome({ member = {}, tier1, tier3, fixCycles = 0, reviewRetries = 0, resumedFromCompaction = false, epic, unswept = [], classes, root = process.cwd() } = {}) {
+/** The correctness fields every outcome carries (#3907, #4021). */
+const correctnessFieldsOf = (disp) => (disp
+  ? { correctness: disp.correctness, unclassified: disp.unclassified, toFile: disp.toFile, notFiled: disp.notFiled || [], expanded: disp.expanded || [], expandedScope: disp.expandedScope || [] }
+  : { correctness: [], unclassified: [], toFile: [], notFiled: [], expanded: [], expandedScope: [] });
+
+/**
+ * `peerScopes` (#4021): the paths the other running members of the group
+ * declare — the fix cycle never expands into one. `fileLines` reads a cited
+ * line for the impact rule; absent, it reads the member's worktree.
+ */
+function decideOutcome({ member = {}, tier1, tier3, fixCycles = 0, reviewRetries = 0, resumedFromCompaction = false, epic, unswept = [], classes, root = process.cwd(), protectedPaths, peerScopes = [], fileLines } = {}) {
   const cycles = resumedFromCompaction ? Math.max(fixCycles, 1) : fixCycles;
   const issue = member.issue;
-  const { admitted, disp } = admission({ tier1, tier3, cycles, classes, root });
-  const correctnessFields = disp ? { correctness: disp.correctness, unclassified: disp.unclassified, toFile: disp.toFile } : { correctness: [], unclassified: [], toFile: [] };
+  const lineRoot = member.worktreePath ? path.resolve(root, member.worktreePath) : root;
+  const { admitted, disp } = admission({ tier1, tier3, cycles, classes, root, protectedPaths, peerScopes, fileLines, lineRoot });
+  const correctnessFields = correctnessFieldsOf(disp);
   if (admitted) {
-    return { action: 'merge', issue, fixCycles: cycles, ...correctnessFields, comment: { issue, body: formatFindingsComment({ issue, tier1, tier3, fixCycles: cycles }) } };
+    return { action: 'merge', issue, fixCycles: cycles, ...correctnessFields, comment: { issue, body: formatFindingsComment({ issue, tier1, tier3, fixCycles: cycles, notFiled: correctnessFields.notFiled }) } };
   }
   const findings = findingLines(tier1, tier3);
   if (tier1 && tier1.ok && isReviewerProcessFailure(tier3)) {
@@ -1013,6 +1443,7 @@ function decideOutcome({ member = {}, tier1, tier3, fixCycles = 0, reviewRetries
       `Merge-Back Review findings for #${issue} — fix cycle 1 of 1`,
       ...findings,
       ...(disp ? [`The verdict is warn, but ${disp.toFix.length} finding${disp.toFix.length === 1 ? ' is' : 's are'} on a correctness criterion: fix ${disp.toFix.length === 1 ? 'it' : 'them'} before merge (#3907).`] : []),
+      ...expansionLines(correctnessFields.expandedScope),
       ...unclassifiedLines(correctnessFields.unclassified),
       `Fix these in your worktree (${member.worktreePath}) and commit each fix as \`Refs #${issue} — <what>\`. Do not push, do not merge, do not move the issue. Reply when done; every tier re-runs once, and a second fail halts the run.`,
     ].join('\n');
@@ -1076,11 +1507,76 @@ function planSequentialReview({ issue, body = '', base, git, workReview = 'alway
 }
 
 /** The review's comment on the issue (#3457): verdict and every finding. */
-function formatReviewComment({ issue, tier3, fixCycles = 0 }) {
+function formatReviewComment({ issue, tier3, fixCycles = 0, notFiled = [] }) {
   const lines = [`## Work Review — #${issue}`, '', `Verdict: **${tier3.verdict}**${fixCycles > 0 ? ` (after ${fixCycles} fix cycle${fixCycles === 1 ? '' : 's'})` : ''}`];
   const findings = findingLines(null, tier3);
   if (findings.length) lines.push('', '### Findings', ...findings);
+  lines.push(...lowImpactLines(notFiled));
   return lines.join('\n');
+}
+
+const POST_REVIEW_FIX_HEADING = '### Post-review fixes (--nonstop)';
+const POST_REVIEW_FIX_TABLE = ['| Commit | Failure | Fix | Re-review |', '|---|---|---|---|'];
+
+/**
+ * Record one post-review fix in a `## Work Review` comment body (#4035): a
+ * --nonstop sweep fix committed after the member's review passed. The section
+ * is added once; each commit gets one row, updated in place when recorded
+ * again (its re-review result arrives after the fix). Pure.
+ *
+ * @param {string} body
+ * @param {{commit: string, failure: string, detail?: string|null, rereview?: string|null}} fix
+ * @returns {string}
+ */
+function appendPostReviewFix(body, { commit, failure, detail = null, rereview = null }) {
+  const cell = (v) => String(v).replace(/\|/g, '/').replace(/\r?\n/g, ' ');
+  const row = `| ${cell(commit)} | ${cell(failure)} | ${detail ? cell(detail) : '—'} | ${rereview ? cell(rereview) : 'pending'} |`;
+  // A body edited in the web UI comes back CRLF; a trailing \r would hide the heading.
+  const lines = String(body || '').replace(/\r\n?/g, '\n').replace(/\s+$/, '').split('\n');
+  const at = lines.indexOf(POST_REVIEW_FIX_HEADING);
+  if (at === -1) return [...lines, '', POST_REVIEW_FIX_HEADING, '', ...POST_REVIEW_FIX_TABLE, row].join('\n');
+  const existing = lines.findIndex((l, i) => i > at && l.startsWith(`| ${cell(commit)} |`));
+  if (existing !== -1) {
+    lines[existing] = row;
+    return lines.join('\n');
+  }
+  let end = at + 1;
+  while (end < lines.length && (lines[end] === '' || lines[end].startsWith('|'))) end++;
+  while (end > at + 1 && lines[end - 1] === '') end--;
+  lines.splice(end, 0, row);
+  return lines.join('\n');
+}
+
+/**
+ * A review-outcome decision over --nonstop post-review fix commits (#4035):
+ * marked `postReviewFix`, its comment headed as that review, and a halt
+ * reported as the second review-gate fail it is.
+ */
+function asPostReviewFixDecision(decision, issue) {
+  const out = { ...decision, postReviewFix: true };
+  if (out.comment && typeof out.comment.body === 'string') {
+    out.comment = { ...out.comment, body: out.comment.body.replace(`## Work Review — #${issue}`, `## Work Review — #${issue} (post-review fix)`) };
+  }
+  if (out.action === 'halt') {
+    out.report = `Post-review fix for #${issue} failed its re-review: a second review-gate fail halts the --nonstop run.${out.report ? `\n${out.report}` : ''}`;
+  }
+  return out;
+}
+
+/**
+ * The newest `## Work Review — #N` comment among `comments` ({body, url}, as
+ * `gh issue view --json comments` returns them), with its numeric id from the
+ * url; null when the issue has none (#4035).
+ */
+function latestWorkReviewComment(comments, issue) {
+  // The member's own review, never a post-review-fix re-review comment: the
+  // record and its later --rereview update must land on the same comment.
+  const heading = new RegExp(`^## Work Review — #${issue}(?!\\d)(?! \\(post-review fix\\))`);
+  const hits = (Array.isArray(comments) ? comments : []).filter((c) => c && heading.test(String(c.body || '')));
+  if (!hits.length) return null;
+  const c = hits[hits.length - 1];
+  const m = String(c.url || '').match(/#issuecomment-(\d+)/);
+  return { id: m ? Number(m[1]) : null, url: c.url || null, body: String(c.body) };
 }
 
 /**
@@ -1090,24 +1586,26 @@ function formatReviewComment({ issue, tier3, fixCycles = 0 }) {
  * in_review. A reviewer-process failure re-reviews once without spending the
  * fix cycle, then halts on the reviewer (#3222). A skip proceeds, reported.
  */
-function decideReviewOutcome({ issue, tier3, fixCycles = 0, reviewRetries = 0, classes, declaredScope = [], root = process.cwd() } = {}) {
+function decideReviewOutcome({ issue, tier3, fixCycles = 0, reviewRetries = 0, classes, declaredScope = [], root = process.cwd(), protectedPaths, peerScopes = [], fileLines } = {}) {
   if (!tier3 || tier3.skipped) {
     return { action: 'proceed', issue, skipped: true, reason: tier3 && tier3.reason, comment: null, report: (tier3 && tier3.message) || `Review skipped for #${issue}.` };
   }
   // #3907: a correctness warn is fixed first, and filed only when the fix
-  // cycle cannot reach it or did not clear it.
+  // cycle cannot reach it or did not clear it. #4021: the same disposition as
+  // the Merge-Back Review Gate — scope expansion and the impact floor.
   const disp = tier3.verdict === 'warn'
-    ? correctnessDisposition({ tier3, classes: classes || loadCriterionClasses(root), fixCycles, declaredScope })
+    ? correctnessDisposition({ tier3, classes: classes || loadCriterionClasses(root), fixCycles, declaredScope, protectedPaths, peerScopes, fileLines, root })
     : null;
-  const correctnessFields = disp ? { correctness: disp.correctness, unclassified: disp.unclassified, toFile: disp.toFile } : { correctness: [], unclassified: [], toFile: [] };
+  const correctnessFields = correctnessFieldsOf(disp);
   if (tier3.verdict === 'pass' || (tier3.verdict === 'warn' && disp && disp.action !== 'fix')) {
-    return { action: 'proceed', issue, verdict: tier3.verdict, fixCycles, ...correctnessFields, comment: { issue, body: formatReviewComment({ issue, tier3, fixCycles }) } };
+    return { action: 'proceed', issue, verdict: tier3.verdict, fixCycles, ...correctnessFields, comment: { issue, body: formatReviewComment({ issue, tier3, fixCycles, notFiled: correctnessFields.notFiled }) } };
   }
   if (disp && disp.action === 'fix') {
     const message = [
       `Work Review findings for #${issue} — fix cycle 1 of 1`,
       ...findingLines(null, tier3),
       `The verdict is warn, but ${disp.toFix.length} finding${disp.toFix.length === 1 ? ' is' : 's are'} on a correctness criterion: fix ${disp.toFix.length === 1 ? 'it' : 'them'} before in_review (#3907).`,
+      ...expansionLines(disp.expandedScope),
       ...unclassifiedLines(disp.unclassified),
       `Fix each in a \`Refs #${issue} — <what>\` commit, re-run the sweep, then re-review; a correctness finding the re-review still flags is filed as a bug, and a fail halts before in_review.`,
     ].join('\n');
@@ -1203,14 +1701,72 @@ function formatFindingMarker({ issue, finding, categories = [] }) {
   return `<!-- review-finding: ${JSON.stringify(payload)} -->`;
 }
 
-/** The file-issue.js entry for one finding the fix cycle did not resolve. */
-function buildFindingBug({ issue, finding, reason, categories = [] }) {
+/** The longest title buildFindingBug() gives a filed finding, before file-issue.js adds its `[Bug]: ` prefix (#4039). */
+const FINDING_TITLE_MAX = 120;
+/** The lead of a title whose criterion has neither a phrase nor a name: never the bare id (#4039). */
+const FINDING_TITLE_GENERIC = 'Unresolved review finding';
+
+/**
+ * Each diff-review criterion's human-readable `name`, from the imported
+ * skill's review-criteria.json. NEVER THROWS: unreadable is an empty map.
+ */
+function loadCriterionNames(root = process.cwd()) {
+  const fs = require('fs');
+  try {
+    const data = JSON.parse(fs.readFileSync(path.join(root, '.claude', 'skills', 'diff-review', 'review-criteria.json'), 'utf8'));
+    const out = new Map();
+    for (const c of (Array.isArray(data.criteria) ? data.criteria : [])) {
+      if (c && typeof c.id === 'string' && typeof c.name === 'string' && c.name.trim()) out.set(c.id, c.name.trim());
+    }
+    return out;
+  } catch (_e) {
+    return new Map();
+  }
+}
+
+/** `text` cut to at most `max` characters at a word boundary, marked `…` when cut. */
+function clipAtWord(text, max) {
+  const s = String(text || '').replace(/\s+/g, ' ').trim();
+  if (s.length <= max) return s;
+  if (max < 2) return '';
+  const room = s.slice(0, max - 1);
+  const space = room.lastIndexOf(' ');
+  const cut = (space > 0 ? room.slice(0, space) : '').replace(/[\s,;:—-]+$/, '');
+  return cut ? `${cut}…` : '';
+}
+
+/**
+ * A filed finding's title, in plain language (#4039): the criterion's phrase
+ * (else its review-criteria.json name, else a generic lead — never the bare
+ * id), the file basename and line, then the evidence's first sentence or
+ * clause cut at a word boundary, all within FINDING_TITLE_MAX.
+ */
+function findingTitle({ finding, phrase = null, name = null }) {
+  const lead = String(phrase || name || FINDING_TITLE_GENERIC).trim();
+  const head = lead.charAt(0).toUpperCase() + lead.slice(1);
+  const base = finding.file ? String(finding.file).replace(/\\/g, '/').split('/').filter(Boolean).pop() : null;
+  const loc = base ? `${base}${Number.isInteger(finding.line) ? `:${finding.line}` : ''}` : null;
+  let title = clipAtWord(loc ? `${head}: ${loc}` : head, FINDING_TITLE_MAX);
+  const first = String(finding.evidence || '').replace(/\s+/g, ' ').trim().split(/(?<=[.!?;])\s+/)[0].replace(/[.;]$/, '');
+  const room = FINDING_TITLE_MAX - title.length - 3;
+  const ev = first && room > 10 ? clipAtWord(first, room) : '';
+  if (ev) title = `${title} — ${ev}`;
+  return title;
+}
+
+/**
+ * The file-issue.js entry for one finding the fix cycle did not resolve.
+ * `phrase` and `name` lead its title; either left undefined is read from
+ * `root` (#4039).
+ */
+function buildFindingBug({ issue, finding, reason, categories = [], phrase, name, root = process.cwd() }) {
   const where = at(finding);
   const evidence = finding.evidence || '(no evidence recorded)';
-  const short = evidence.length > 70 ? `${evidence.slice(0, 67)}...` : evidence;
+  const lead = phrase === undefined ? (loadCriterionClasses(root).phrases.get(finding.criterion) || null) : phrase;
+  const named = name === undefined ? (loadCriterionNames(root).get(finding.criterion) || null) : name;
   return {
     type: 'bug',
-    title: `${finding.criterion} in ${where}: ${short}`,
+    title: findingTitle({ finding, phrase: lead, name: named }),
     priority: 'p2',
     status: 'backlog',
     fields: {
@@ -1284,7 +1840,9 @@ function settleCorrectness({ issue, decision, tier3, root = process.cwd(), git, 
     const findings = decision.correctness.map((f) => ({ ...f, outOfScope: outside.some((o) => sameFinding(o, f)) }));
     // Numbers an earlier filing halt kept stay in the record (#3907 review).
     const kept = (readFixRecord(root, issue) || {}).filed;
-    fs.writeFileSync(recordPath, JSON.stringify({ issue, reviewedHead, head, findings, ...(Array.isArray(kept) && kept.length ? { filed: kept } : {}) }, null, 2) + '\n');
+    // #4021: the paths this cycle may expand into; Tier 1's re-run reads them.
+    const expandedScope = Array.isArray(decision.expandedScope) ? decision.expandedScope : [];
+    fs.writeFileSync(recordPath, JSON.stringify({ issue, reviewedHead, head, findings, ...(expandedScope.length ? { expandedScope } : {}), ...(Array.isArray(kept) && kept.length ? { filed: kept } : {}) }, null, 2) + '\n');
     return { ...decision, fixRecord: fixRecordFile(issue) };
   }
   if (decision.action !== 'proceed' && decision.action !== 'merge') return decision;
@@ -1324,7 +1882,9 @@ function settleCorrectness({ issue, decision, tier3, root = process.cwd(), git, 
   if (toFile.length) {
     const reused = toFile.map((t) => reuse(t));
     const pending = toFile.map((t, i) => ({ t, i })).filter(({ i }) => !reused[i]);
-    const entries = pending.map(({ t }) => buildFindingBug({ issue, finding: t.finding, reason: t.reason, categories: categoriesOf(t.finding.criterion) }));
+    const names = loadCriterionNames(root);
+    const phraseOf = (criterion) => (cls.phrases && cls.phrases.get(criterion)) || null;
+    const entries = pending.map(({ t }) => buildFindingBug({ issue, finding: t.finding, reason: t.reason, categories: categoriesOf(t.finding.criterion), phrase: phraseOf(t.finding.criterion), name: names.get(t.finding.criterion) || null, root }));
     let result = { ok: true, results: [] };
     if (entries.length) {
       try {
@@ -1646,7 +2206,10 @@ function runGroupTier1({
 
   const suiteRuns = [];
   const selections = selectorSelections({ suites, changedFiles: [...touched], root: cwd, runSelector });
-  const scoped = scopedInvocations({ suites, changedFiles: [...touched], inWorktree: true, selections, selectionTier: 'sweep' });
+  // #4034: the suites run in the tracker checkout, so a touched path absent
+  // from it was deleted by the group and never reaches a {files} command.
+  const exists = cwd ? (f) => require('fs').existsSync(path.resolve(cwd, f)) : undefined;
+  const scoped = scopedInvocations({ suites, changedFiles: [...touched], inWorktree: true, selections, selectionTier: 'sweep', exists });
   // #3774: a clean merge, nothing regenerated and the head's tree equal to the
   // tree Tier 1 tested — the suites Tier 1 ran would repeat its verdict, so
   // their results stand, named. A suite Tier 1 deferred always runs.
@@ -1762,15 +2325,25 @@ function postMergeOutcome({ group, tier1, tier2, worktreesKept = [], epic, unswe
  * message. Everything else is what runTier1 and planTier3 take. `briefContext`
  * ({domains, frameworkPath}), when given, replaces projectContext(root)'s
  * read of framework-config.json (#3575).
+ *
+ * The fix-cycle scope contract is the tier1 and outcome CLIs' (#4021, #4026):
+ * the member's fix record's `expandedScope` reaches runTier1, and
+ * `peerScopes` (the paths the other running members declare; null when any
+ * is unknown — nothing expands) and `protectedPaths` reach decideOutcome.
  */
 function evaluateMember({
   member = {}, body, trackerTip, git, suites = [], runSuite, runSelector, protectedPaths, registrarExemption,
   acceptanceCriteria, filesToModify = [], charterPath, noReview = false, skillPresent, review, schema,
-  fixCycles = 0, resumedFromCompaction = false, epic, root = process.cwd(), briefContext,
+  fixCycles = 0, resumedFromCompaction = false, epic, root = process.cwd(), briefContext, peerScopes = [],
+  derivedOutputCheck = scopeDrift.hasMinimizeChain(root),
 } = {}) {
+  // The minimize chain is detected in `root`, not process.cwd(): the two
+  // differ whenever the caller names a root (#3998 review).
+  const record = readFixRecord(root, member.issue);
   const tier1 = runTier1({
     issue: member.issue, body, trackerTip, branch: member.branch, worktreePath: member.worktreePath,
-    git, suites, runSuite, runSelector, protectedPaths, registrarExemption,
+    git, suites, runSuite, runSelector, protectedPaths, registrarExemption, derivedOutputCheck,
+    scopeExpansion: (record && Array.isArray(record.expandedScope)) ? record.expandedScope : [],
   });
   const acs = acceptanceCriteria || tier1.acceptanceCriteria.items;
   const plan = planTier3({ issue: member.issue, acceptanceCriteria: acs, filesToModify, range: tier1.range, charterPath, noReview, skillPresent, ...briefOf(briefContext, root) });
@@ -1786,7 +2359,7 @@ function evaluateMember({
     tier3 = parseReview(text, { issue: member.issue, schema, root });
   }
   const tier2 = buildTier2({ issue: member.issue, files: tier1.scope.touched, acceptanceCriteria: acs });
-  return { tier1, tier2, tier3, ...decideOutcome({ member, tier1, tier3, fixCycles, resumedFromCompaction, epic, root }) };
+  return { tier1, tier2, tier3, ...decideOutcome({ member, tier1, tier3, fixCycles, resumedFromCompaction, epic, root, protectedPaths, peerScopes }) };
 }
 
 // ─── Reviewed hashes in .code-review-manifest.json (#3131) ───
@@ -1808,6 +2381,26 @@ function parseNameStatus(raw) {
       if ((status === 'R' || status === 'C') && b) return { status: 'R', path: b, oldPath: a };
       return { status, path: a, oldPath: null };
     });
+}
+
+/**
+ * The paths a `git log --name-status` read leaves deleted at its tip (#4034):
+ * git log lists newest first, so a path's first record is its last change —
+ * `D`, or the old side of a rename. A path deleted and later re-added is
+ * present; one added and later deleted is not. A copy's source (`C`, which
+ * git log emits under diff.renames=copies) still exists, so a copy row says
+ * nothing about it — parseNameStatus folds `C` into `R`, so the raw code is
+ * read here.
+ */
+function deletedInLog(raw) {
+  const latest = new Map();
+  for (const line of String(raw || '').split('\n').map((l) => l.trim()).filter(Boolean)) {
+    const [r] = parseNameStatus(line);
+    const copied = line[0] === 'C';
+    if (r.path && !latest.has(r.path)) latest.set(r.path, r.status === 'D' ? 'deleted' : 'present');
+    if (r.oldPath && !copied && !latest.has(r.oldPath)) latest.set(r.oldPath, 'deleted');
+  }
+  return new Set([...latest].filter(([, state]) => state === 'deleted').map(([p]) => p));
 }
 
 /** The manifest's `sha256:` content hash of a file, as /code-review computes it. */
@@ -1934,9 +2527,10 @@ function verifyRecordedHashes({ cwd = process.cwd(), manifest, paths = [] } = {}
  * for the same inputs it is true exactly when `decideOutcome(...).action` is
  * `merge` (#3935) — the declared scope is read from `tier1.scope.declaredScope`.
  */
-function mayMerge({ tier1, tier3, fixCycles = 0, resumedFromCompaction = false, classes, root = process.cwd() } = {}) {
+function mayMerge({ tier1, tier3, fixCycles = 0, resumedFromCompaction = false, classes, root = process.cwd(), protectedPaths, peerScopes = [], fileLines, worktreePath } = {}) {
   const cycles = resumedFromCompaction ? Math.max(fixCycles, 1) : fixCycles;
-  return admission({ tier1, tier3, cycles, classes, root }).admitted;
+  const lineRoot = worktreePath ? path.resolve(root, worktreePath) : root;
+  return admission({ tier1, tier3, cycles, classes, root, protectedPaths, peerScopes, fileLines, lineRoot }).admitted;
 }
 
 // ─── Command-line entry point (#3158) ───
@@ -1951,7 +2545,8 @@ const USAGE = [
   '  tier1       --issue N --branch B --worktree P --tracker-tip SHA [--body-file F] [--out F]',
   '  tier3-plan  --issue N --tracker-tip SHA --branch B [--body-file F] [--no-review]',
   '  review-plan --issue N [--base SHA] [--body-file F] [--no-review] [--nonstop] — sequential /work (#3457): the issue\'s Refs #N commits since the branch base, or the reported skip',
-  '  review-outcome --issue N --tier3 F --tree-before F --tree-before-sha SHA [--body-file F] [--fix-cycles N] [--review-retries N] [--post-comment]',
+  '  review-outcome --issue N --tier3 F --tree-before F --tree-before-sha SHA [--body-file F] [--fix-cycles N] [--review-retries N] [--post-comment] [--post-review-fix: #4035 — a review over --nonstop post-review fix commits; its fix cycle is spent, so a fail halts]',
+  '  record-post-review-fix --issue N --commit SHA --failure F [--detail D] [--rereview R] — #4035: records a --nonstop post-review fix in the issue\'s ## Work Review comment (edited in place, or posted)',
   '  tree-snapshot --out F [--clear F ...]',
   '  outcome     --issue N --worktree P [--branch B] --tier1 F --tier1-sha SHA [--tier3 F --tree-before F --tree-before-sha SHA [--sibling N ...] [--ledger F: the run ledger; a worktree it names appearing or disappearing during the review is reported as runWorktrees, never failed] | --no-review] [--fix-cycles N] [--review-retries N] [--resumed] [--epic N] [--unswept N ...] [--post-comment]',
   '  merge-back  --tracker T --member N:BRANCH[:WORKTREE] ... [--epic N] [--unswept N ...] [--body-file N=F ...] [--hold-tier1 N ...] — with two or more members, fails before merging when they share a path outside their declared scope; after a clean merge it reclaims each merged member (#3799: re-check, worktree-teardown.js, git branch -d, its scratch — tier1 kept for each --hold-tier1 N) and reports reclaimed and kept; a halt reclaims nothing',
@@ -1966,7 +2561,7 @@ const USAGE = [
 const REPEATABLE = new Set(['--member', '--member-tier1', '--member-tier1-sha', '--regenerated', '--body-file', '--unswept', '--clear', '--sibling', '--prior', '--base-of', '--kept-worktree', '--own', '--file', '--reclaim', '--hold-tier1']);
 /** A commit SHA as review-plan --base accepts it (#3468): 4-40 hex characters, nothing git could read as an option or a range. */
 const BASE_SHA_PATTERN = /^[0-9a-fA-F]{4,40}$/;
-const BOOLEAN = new Set(['--no-review', '--resumed', '--post-comment', '--keep-tier1', '--tier1-only', '--nonstop', '--clean-merge']);
+const BOOLEAN = new Set(['--no-review', '--resumed', '--post-comment', '--keep-tier1', '--tier1-only', '--nonstop', '--clean-merge', '--post-review-fix']);
 
 /** `<subcommand> --flag value ...` → `{sub, opts}`; repeatable flags collect arrays. */
 function parseCliArgs(argv) {
@@ -2291,10 +2886,15 @@ function runCli(argv, seams = {}) {
     if (miss) return fail(miss);
     const issue = num(opts['--issue']);
     const { resolveSuites } = require('./test-runner.js');
+    // #4021: a fix cycle sent into a path outside the declared scope recorded
+    // it in the member's fix record; the re-run accepts it for that cycle.
+    const record = readFixRecord(root, issue);
     const tier1 = runTier1({
       issue, body: bodyOf(issue, bodyFileMap(opts['--body-file'], issue)), trackerTip: opts['--tracker-tip'],
       branch: opts['--branch'], worktreePath: path.resolve(root, opts['--worktree']), git,
       suites: resolveSuites(root).suites, runSuite, runSelector,
+      derivedOutputCheck: scopeDrift.hasMinimizeChain(root),
+      scopeExpansion: (record && Array.isArray(record.expandedScope)) ? record.expandedScope : [],
     });
     const tier2 = buildTier2({ issue, files: tier1.scope.touched, acceptanceCriteria: tier1.acceptanceCriteria.items });
     const doc = { ok: tier1.ok, subcommand: sub, tier1, tier2 };
@@ -2343,6 +2943,21 @@ function runCli(argv, seams = {}) {
     }
     const t1doc = JSON.parse(t1text);
     const tier1 = t1doc.tier1 || t1doc;
+    // #4021: the paths every other running member declares — the fix cycle
+    // never expands into one (it would collide). Read from each --sibling's
+    // Tier 1 document. One that cannot be read, or records no declared scope,
+    // makes the set unknown (null), and an unknown set expands nothing — the
+    // same strict fallback as the runPaths read below.
+    let peerScopes = [];
+    for (const m of (opts['--sibling'] || []).map(Number).filter(Number.isInteger)) {
+      let s;
+      try {
+        const d = JSON.parse(require('fs').readFileSync(path.resolve(root, `.tmp-gate-${m}-tier1.json`), 'utf8'));
+        s = ((d.tier1 || d).scope || {}).declaredScope;
+      } catch (_e) { s = undefined; }
+      if (!Array.isArray(s)) { peerScopes = null; break; }
+      peerScopes.push(...s);
+    }
     let tier3;
     if (opts['--no-review']) {
       tier3 = planTier3({ issue, range: '', noReview: true });
@@ -2379,7 +2994,7 @@ function runCli(argv, seams = {}) {
     const decided = decideOutcome({
       member: { issue, worktreePath: opts['--worktree'], branch: opts['--branch'] },
       tier1, tier3, fixCycles: num(opts['--fix-cycles']) || 0, reviewRetries: num(opts['--review-retries']) || 0, resumedFromCompaction: !!opts['--resumed'], epic: num(opts['--epic']), unswept: unsweptOf(opts),
-      root,
+      root, peerScopes,
     });
     // #3907: the fix record on a fix cycle; the filing fallback and the record
     // section on a merge — read against the member branch, not HEAD.
@@ -2438,9 +3053,14 @@ function runCli(argv, seams = {}) {
       treeBefore, treeBeforeIntact: sha256(treeBefore) === String(opts['--tree-before-sha']).toLowerCase(),
       treeAfter: git(TREE_STATUS_ARGS), root, ...(runPaths.length ? { runPaths } : {}),
     });
-    const decided = decideReviewOutcome({ issue, tier3, fixCycles: num(opts['--fix-cycles']) || 0, reviewRetries: num(opts['--review-retries']) || 0, declaredScope: runPaths, root });
+    // #4035: a review over --nonstop post-review fix commits has no fix cycle
+    // left — the member's own review spent it — so a fail halts at once.
+    const postReviewFix = !!opts['--post-review-fix'];
+    const fixCycles = Math.max(num(opts['--fix-cycles']) || 0, postReviewFix ? 1 : 0);
+    const decided = decideReviewOutcome({ issue, tier3, fixCycles, reviewRetries: num(opts['--review-retries']) || 0, declaredScope: runPaths, root });
     // #3907: the fix record on a fix cycle; the filing fallback and the record section on proceed.
-    const decision = settleCorrectness({ issue, decision: decided, tier3, root, git, head: 'HEAD', fileIssues: seams.fileIssues });
+    const settled = settleCorrectness({ issue, decision: decided, tier3, root, git, head: 'HEAD', fileIssues: seams.fileIssues });
+    const decision = postReviewFix ? asPostReviewFixDecision(settled, issue) : settled;
     if (opts['--post-comment'] && decision.comment && decision.action !== 'halt') {
       try {
         const posted = postComment({ issue, body: decision.comment.body, root, ghExec: seams.ghExec || cliGhExec });
@@ -2452,6 +3072,52 @@ function runCli(argv, seams = {}) {
       }
     }
     return { code: decision.action === 'halt' ? 1 : 0, envelope: { ok: true, subcommand: sub, tier3, ...decision } };
+  }
+
+  if (sub === 'record-post-review-fix') {
+    // #4035: a --nonstop sweep fix committed after the member's review passed,
+    // recorded in its ## Work Review comment (edited in place, or posted).
+    const miss = requireOpts(opts, ['--issue', '--commit', '--failure']);
+    if (miss) return fail(miss);
+    if (!BASE_SHA_PATTERN.test(opts['--commit'])) return fail('--commit takes a 4-40 character hex commit SHA');
+    const issue = num(opts['--issue']);
+    const fix = { commit: opts['--commit'], failure: opts['--failure'], detail: opts['--detail'] || null, rereview: opts['--rereview'] || null };
+    const ghExec = seams.ghExec || cliGhExec;
+    // gh contract (verified 2026-11-28, fixture tests/fixtures/merge-back-gate/
+    // gh-issue-view-comments.json): `issue view --json comments` gives each
+    // comment a `url` ending #issuecomment-<id> (its `id` is a node id); `gh api`
+    // fills {owner}/{repo}; `--input -` reads the request body from stdin.
+    const view = () => latestWorkReviewComment(JSON.parse(String(ghExec(['issue', 'view', String(issue), '--json', 'comments'], { cwd: root }))).comments, issue);
+    const rowOf = (body) => body.split(/\r?\n/).find((l) => l.startsWith(`| ${fix.commit} |`)) || null;
+    try {
+      const latest = view();
+      if (latest && latest.id) {
+        // Read-then-PATCH has no lock on GitHub's side, so the edit is read
+        // back: a concurrent edit that dropped the row gets one retry, and a
+        // row still missing is reported, never claimed (#4035 review).
+        const write = (current) => {
+          const body = appendPostReviewFix(current.body, fix);
+          ghExec(['api', '-X', 'PATCH', `repos/{owner}/{repo}/issues/comments/${current.id}`, '--input', '-'], { cwd: root, input: JSON.stringify({ body }) });
+          return rowOf(body);
+        };
+        const want = write(latest);
+        let after = view();
+        let retried = false;
+        if (!after || rowOf(after.body) !== want) {
+          retried = true;
+          if (after && after.id) write(after);
+          after = view();
+        }
+        const verified = !!after && rowOf(after.body) === want;
+        const envelope = { ok: verified, subcommand: sub, issue, action: 'updated', commentId: latest.id, url: latest.url, fix, verified, retried };
+        if (!verified) envelope.error = `the ## Work Review comment on #${issue} does not show the row for ${fix.commit} after one retry`;
+        return { code: verified ? 0 : 1, envelope };
+      }
+      const posted = postComment({ issue, body: appendPostReviewFix(`## Work Review — #${issue}`, fix), root, ghExec });
+      return { code: 0, envelope: { ok: true, subcommand: sub, issue, action: 'posted', commentId: posted.id, url: posted.url, fix } };
+    } catch (e) {
+      return { code: 1, envelope: { ok: false, subcommand: sub, issue, error: String(e.stderr || e.message).trim() } };
+    }
   }
 
   if (sub === 'tree-snapshot') {
@@ -2679,18 +3345,27 @@ module.exports = {
   reclaimMerged,
   notRunFailure,
   runTier1,
+  defaultStaleMirrors,
+  reusableRun,
   memberBase,
   buildTier2,
   planTier3,
   planSequentialReview,
   decideReviewOutcome,
   formatReviewComment,
+  appendPostReviewFix,
+  latestWorkReviewComment,
+  asPostReviewFixDecision,
   loadCriterionClasses,
   classifyFindings,
   correctnessDisposition,
+  fileLinesReader,
   fixingCommits,
   formatFindingMarker,
   buildFindingBug,
+  findingTitle,
+  loadCriterionNames,
+  FINDING_TITLE_MAX,
   formatFixCycleRecord,
   settleCorrectness,
   clearFixRecord,

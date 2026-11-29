@@ -49,7 +49,7 @@
   "actionMeanings": {
     "review": "Review the issue before its first AC through one idpf-issue-reviewer agent (node .claude/scripts/shared/lib/issue-reviewer-brief.js --issue N, --stale for stale-reviewed; always --step-wise), with no status move. Its verdict decides: reviewed proceeds; pending is handled as findings-pending for the same shape; a failed review (labelAssigned null, or the reviewer failed) stops — never treated as clean.",
     "stop": "STOP and offer the named command via AskUserQuestion; accepting hands off to it and STOPs with the issue's status unchanged; declining also STOPs unless the waiver flag (--unreviewed) was passed.",
-    "halt": "Halt the --nonstop run on the same terms as any test/AC/QA/gh pmu failure.",
+    "halt": "Halt the --nonstop run as a HALT-class failure (`findings-pending`) — Reference/work-execution-conditional.md § Step 6 failure classes.",
     "proceed": "Proceed without prompting."
   }
 }

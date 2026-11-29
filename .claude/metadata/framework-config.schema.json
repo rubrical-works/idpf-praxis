@@ -355,6 +355,20 @@
       },
       "additionalProperties": false
     },
+    "nonstopFixes": {
+      "type": "object",
+      "description": "Bounds on the automatic fix loops `/work --nonstop` (and `--nonstop --concurrent`) runs instead of halting (#4035): a test failing after GREEN inside an AC's TDD cycle, and a failing end-of-run Step 4f sweep attributed to its owning member. Default mode keeps its unbounded fix loop because a human steps in at every STOP; an unattended run needs a limit, or it can keep committing guesses. An object like reviewExpansion, so later nonstop-fix settings join it rather than adding top-level keys. Read through .claude/scripts/shared/lib/framework-config.js resolveNonstopFixes(), once per invocation; attempts are counted by announce-ledger.js `fix-attempt`, never by the session, so the limit survives compaction. An absent, unreadable or invalid value resolves to the default, never to an unbounded loop. It lives here rather than in .claude/metadata/ for the reason #2702 recorded: that directory is a read-only hub junction in deployed projects. Recorded in Construction/Design-Decisions/2026-11-28-nonstop-fix-vs-halt.md.",
+      "properties": {
+        "attempts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5,
+          "default": 2,
+          "description": "Fix attempts per failure before the run halts, the halt report listing every attempt made. Absent → 2."
+        }
+      },
+      "additionalProperties": false
+    },
     "reviewAgents": {
       "type": "integer",
       "minimum": 1,

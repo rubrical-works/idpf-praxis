@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.123.0
+ * @framework-script 0.124.0
  * paths-marker.js
  *
  * Mechanical half of recording `/paths` application on the proposal issue
@@ -27,6 +27,9 @@
  * Explicit non-goal (#2642): no classifier, and no gate that consults the
  * marker. Recording the state and consuming it are separate work; `hasMarker`
  * is not exported for that reason, even though the replace path needs it.
+ * The one consumer since #4002 is `parsePathMarker`, which reads the run shape
+ * back for `paths-preamble.js`'s resume detection — kept here so the writer and
+ * the reader share one format.
  */
 
 // The review footer this module inserts above, defined once for every reader
@@ -79,6 +82,13 @@ const RUN_QUALIFIERS = {
 };
 
 /**
+ * How an automatic (`/paths --auto`, #4001) run is named on the marker. It is
+ * orthogonal to the run kind — an automatic run can still be a quick or a
+ * partial pass — so it is a separate qualifier, not a fourth RUN_QUALIFIERS key.
+ */
+const AUTOMATIC_QUALIFIER = 'Automatic pass';
+
+/**
  * Today's date in the `YYYY-MM-DD` form the marker uses.
  *
  * Only reached when the caller omits `date`. Tests always pass one explicitly,
@@ -100,9 +110,12 @@ function today() {
  * @param {object} [input.run] - Run shape. `{kind}` is one of `full`, `quick`,
  *   `partial`; `quick` and `partial` also require `categoriesDone` and
  *   `categoriesTotal`. Omitted means a full run.
+ * @param {boolean} [input.automatic] - `/paths --auto` (#4001): records the
+ *   run as an automatic pass, placed before any run qualifier so
+ *   `parsePathMarker` still reads the run kind from the line's end.
  * @returns {string}
  */
-function composePathMarker({ pathCount, destination, date, run } = {}) {
+function composePathMarker({ pathCount, destination, date, run, automatic } = {}) {
   // Absence of the marker has to mean "no analysis was applied". Step 5's
   // Discard and no-paths-confirmed outcomes STOP without writing the file and
   // must not write a marker either — a zero-path marker would make those
@@ -118,6 +131,11 @@ function composePathMarker({ pathCount, destination, date, run } = {}) {
   if (typeof destination !== 'string' || destination.trim() === '') {
     throw new Error('composePathMarker: destination is required (a file path, or "issue comment")');
   }
+
+  if (automatic !== undefined && typeof automatic !== 'boolean') {
+    throw new Error(`composePathMarker: automatic must be a boolean (got ${typeof automatic})`);
+  }
+  const automaticText = automatic ? ` — ${AUTOMATIC_QUALIFIER}` : '';
 
   const kind = run && run.kind ? run.kind : 'full';
   if (!Object.prototype.hasOwnProperty.call(RUN_QUALIFIERS, kind)) {
@@ -143,7 +161,7 @@ function composePathMarker({ pathCount, destination, date, run } = {}) {
   const noun = pathCount === 1 ? 'path' : 'paths';
   const stamp = date || today();
 
-  return `${MARKER_HEADING} ${pathCount} ${noun} — ${destination.trim()}${qualifierText} (${stamp})`;
+  return `${MARKER_HEADING} ${pathCount} ${noun} — ${destination.trim()}${automaticText}${qualifierText} (${stamp})`;
 }
 
 /**
@@ -190,9 +208,52 @@ function applyPathMarker(body, marker) {
   return `${base.trimEnd()}\n\n${marker}\n`;
 }
 
+/**
+ * Read back the run shape a `composePathMarker` line records (#4002).
+ *
+ * The reader sits beside the writer so the two share one format: the marker
+ * line is found with the same anchored `MARKER_LINE` predicate the replace path
+ * uses, and the qualifier is matched against the same `RUN_QUALIFIERS` words
+ * `composePathMarker` emits. `/paths` Step 3's resume branch depends on this —
+ * a detector reading a form the command never writes leaves every interrupted
+ * run unresumable.
+ *
+ * @param {string} body - Issue body; a missing body is treated as empty.
+ * @returns {{kind: 'full'|'quick'|'partial', categoriesDone: number|null,
+ *   categoriesTotal: number|null}|null} null when the body carries no marker.
+ */
+function parsePathMarker(body) {
+  const base = typeof body === 'string' ? body : '';
+  const match = MARKER_LINE.exec(base);
+  if (!match) return null;
+
+  const rest = base.slice(match.index + match[0].length);
+  const lineBreak = rest.indexOf('\n');
+  const line = (lineBreak === -1 ? rest : rest.slice(0, lineBreak)).trimEnd();
+
+  for (const [kind, qualifier] of Object.entries(RUN_QUALIFIERS)) {
+    if (!qualifier) continue;
+    const pattern = new RegExp(
+      ` — ${qualifier}, (\\d+)\\/(\\d+) categories \\([^)]*\\)$`
+    );
+    const q = pattern.exec(line);
+    if (q) {
+      return {
+        kind,
+        categoriesDone: parseInt(q[1], 10),
+        categoriesTotal: parseInt(q[2], 10)
+      };
+    }
+  }
+
+  return { kind: 'full', categoriesDone: null, categoriesTotal: null };
+}
+
 module.exports = {
   MARKER_HEADING,
   RUN_QUALIFIERS,
+  AUTOMATIC_QUALIFIER,
   composePathMarker,
-  applyPathMarker
+  applyPathMarker,
+  parsePathMarker
 };

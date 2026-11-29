@@ -83,7 +83,7 @@ The framework is not opposed to agent delegation. It uses it — along a specifi
 
 Three places in the codebase enforce this:
 
-**`/work` spawns implementation Agents, then distrusts them.** Rule `08-work-execution.md` imposes a Sub-Agent Review Gate after any Agent returns: `git diff --name-only`, then read each modified file and verify the changes match the current acceptance criterion. The rule is explicit that the gate is *"NOT satisfied by agent summaries or passing tests alone — file content must be read and verified."* Delegation moves the typing, not the responsibility.
+**`/work` spawns implementation Agents, then distrusts them.** By default every `/work` run hands each issue's acceptance criteria to an `idpf-implementer` agent (`--inline` keeps the implementation in the main session), while the main session keeps the gates, the issue's status and the STOP. Rule `08-work-execution.md` imposes a Sub-Agent Review Gate after any Agent returns: list the files each of its commits changed (`git show --name-only`), then read each one and verify the changes match the current acceptance criterion. The rule is explicit that *"Agent summaries or passing tests never satisfy it — file content must be read and verified."* Delegation moves the typing, not the responsibility.
 
 **`/overwatch --auto-create` delegates bug filing to stay responsive.** Filing is multi-step — sweep, compose, create — and running it inline blocks the monitor. As the spec puts it, *"a monitor that stops monitoring while it files has stopped being one."* So filing goes to a subagent.
 
