@@ -4,7 +4,7 @@
   "title": "idpf-implementer result",
   "description": "The JSON result one idpf-implementer instance returns for its member issue (#3499, PRD #3493). The parent validates it with .claude/scripts/shared/lib/subagent-result.js before it enters the Merge-Back Review Gate or a member report; a result failing validation, an empty reply or an errored Agent call is that instance's error, never a guessed outcome. Role contract: Reference/Agent-Architecture.md.",
   "type": "object",
-  "required": ["issue", "commits", "acVerification", "unfinished", "docJudgment"],
+  "required": ["issue", "commits", "acVerification", "selfCheck", "unfinished", "docJudgment"],
   "additionalProperties": false,
   "properties": {
     "issue": {
@@ -36,6 +36,33 @@
           "criterion": { "type": "string", "minLength": 1 },
           "status": { "type": "string", "enum": ["verified", "unverifiable", "skipped"] },
           "evidence": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "selfCheck": {
+      "type": "array",
+      "description": "The pre-return self-check (#4138): the instance reviewed its branch diff against every criteria[] entry in .claude/skills/diff-review/review-criteria.json — the criteria the idpf-diff-reviewer applies at Tier 3 — and records one entry per criterion id: none missing, none twice, none unknown. pass: nothing found; fixed: found and fixed in a commit; warn / fail: still present, and also stated in unfinished. The ids are not restated here (#4150): .claude/scripts/shared/lib/subagent-result.js checks them at run time against that file.",
+      "items": {
+        "type": "object",
+        "required": ["criterion", "status"],
+        "additionalProperties": false,
+        "properties": {
+          "criterion": { "type": "string", "minLength": 1 },
+          "status": { "type": "string", "enum": ["pass", "fixed", "warn", "fail"] }
+        }
+      }
+    },
+    "scopeRequest": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Optional (#4137): the paths outside the issue's declared scope (`Files to modify:`) an acceptance criterion needs, reported before the first commit touching any of them. A result carrying it is an early return and still a full result: commits may be empty, unfinished names the ACs not yet worked. The parent routes it before Tier 1 — a protected path asks the user to add it to `Files to modify:`, any other path joins the member's fix record as expandedScope — then re-spawns with resume-brief.",
+      "items": {
+        "type": "object",
+        "required": ["path", "reason"],
+        "additionalProperties": false,
+        "properties": {
+          "path": { "type": "string", "minLength": 1 },
+          "reason": { "type": "string", "minLength": 1 }
         }
       }
     },

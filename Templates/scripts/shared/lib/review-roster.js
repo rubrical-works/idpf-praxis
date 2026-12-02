@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * @description Multi-issue review aggregator (#3807): renders a `#N <state> (M/T)` progress line as each review result returns, then one closing roster in typed order naming every member's state and reviewer. Pure renderers; no aggregate verdict. A reviewer's raw reply becomes its member only through issue-reviewer-result-schema.json validation (#3806): a failed reply is an error under its issue with no verdict event, never retried; a skipped 2a-ii or 2a-iv write is flagged on its roster line.
  * @checksum sha256:placeholder
  *
@@ -69,12 +69,14 @@ function renderProgress(results, total) {
 }
 
 /**
- * Who reviewed: a dispatched `idpf-issue-reviewer` subagent on Sonnet, or the
- * parent session inline. review-finalize.js writes the same label into the
- * review comment, so the roster and the comment cannot disagree.
+ * Who reviewed: a dispatched `idpf-issue-reviewer` subagent, or the parent
+ * session inline. The dispatch sets no model (#4044), so the agent
+ * definition's `model:` line decides it — the label names none (#4047).
+ * review-finalize.js writes the same label into the review comment, so the
+ * roster and the comment cannot disagree.
  */
 const REVIEWER_LABELS = Object.freeze({
-  dispatched: 'idpf-issue-reviewer (sonnet)',
+  dispatched: 'idpf-issue-reviewer (definition model)',
   inline: 'inline (session model)',
 });
 

@@ -10,10 +10,11 @@ View, create, or manage the project charter.
 | `--update` | No | Update specific charter sections through the section menu |
 | `--refresh` | No | Re-extract the charter from the codebase, merge with the existing one, show the Key Entities counts derived from disk, repair a legacy-shaped charter and bring it back to summary shape |
 | `--testing` | No | Run harness selection per language and role, writing `testing.suites[]` |
-| `--dry-run` | No | Show what would change and write nothing. Works with `--refresh`, `--testing`, `--sweep-e2e` and `--sweep-scope` |
+| `--dry-run` | No | Show what would change and write nothing. Works with `--refresh`, `--testing`, `--sweep-e2e`, `--sweep-scope` and `--ac-scope` |
 | `--check` | No | With `--testing`: non-interactive audit for CI, ending in a `clean` or `drift` verdict |
 | `--sweep-e2e on\|off` | No | Set whether every e2e suite runs in the full test sweep `/work` runs before review, without re-running selection |
 | `--sweep-scope all\|touched` | No | Set whether the full test sweep runs every suite or only the suites whose files changed, without re-running selection |
+| `--ac-scope paired\|default` | No | Set whether the test run `/work` makes after each acceptance criterion runs only the tests paired with the changed files, without re-running selection |
 | `--register-proj` | No | Register a companion repository or board |
 | `--deregister-proj <owner/name>` | No | Remove a companion registration; asks for `<owner/name>` if you leave it out |
 | `--list-proj` | No | List registered companions with their capability flags |
@@ -22,7 +23,8 @@ View, create, or manage the project charter.
 **Combining arguments:**
 
 - `--update`, `--refresh` and `--testing` are mutually exclusive. Giving two of them is rejected with a message naming the three valid forms.
-- `--dry-run` works with `--refresh`, `--testing`, `--sweep-e2e` and `--sweep-scope`. Anywhere else it is rejected with a message naming those forms.
+- `--dry-run` works with `--refresh`, `--testing`, `--sweep-e2e`, `--sweep-scope` and `--ac-scope`. Anywhere else it is rejected with a message naming those forms.
+- `--ac-scope` stands alone: it runs no harness selection and combines with nothing but `--dry-run`.
 - `--sweep-e2e` and `--sweep-scope` can be given together. Neither combines with `--check`.
 - `--sweep-e2e`, `--sweep-scope` and `--check` used to need `--testing --dry-run` or `--testing` in front of them, and the companion flags used to need `--update`. Those longer forms still work and do exactly the same thing. The companion flags never open the `--update` section menu.
 - Anything else, including a bare `update` or `refresh`, is reported as an unrecognized argument.
@@ -41,6 +43,8 @@ View, create, or manage the project charter.
 /charter --sweep-e2e on
 /charter --sweep-scope all
 /charter --sweep-scope touched
+/charter --ac-scope paired
+/charter --ac-scope default
 /charter --register-proj
 /charter --deregister-proj owner/name
 /charter --list-proj
@@ -92,6 +96,22 @@ Before an issue moves to review, `/work` runs every test suite in full (the "ful
   - Before switching to `touched`, `/charter` warns about any suite whose patterns match only test files, naming it. Such a suite would be skipped when an issue changes source files but not their tests. The warning does not stop the change.
   - The previous and new value are reported, or `unchanged` if it was already set. `all` is saved explicitly rather than by removing the setting.
   - With `--dry-run` it shows what would change. A missing or unknown value is rejected with the valid form.
+- **`/charter --ac-scope paired` or `default`** decides what `/work` runs after each acceptance criterion. `paired` runs only the tests whose file names pair with the changed source files, plus any changed test file; the full sweep before review still runs everything it ran before. `default` goes back to the earlier behavior.
+  - `paired` is set on every suite whose test runner supports pairing (Jest, Vitest, `node --test` and pytest); other suites are left unchanged and named. A suite that already has its own selector command keeps it. Manual-only suites are named and left alone.
+  - `default` removes the paired setting, so the suite falls back to its sweep selector, if it declares one, or else to its changed files.
+  - A change with no paired test, or a project without the pairing conventions, runs the changed files as before and says why.
+  - A suite whose scoped test command has no `{files}` placeholder cannot run its paired tests, and is named in a warning.
+  - Each suite is reported as changed or unchanged. Running it twice gives the same result. With `--dry-run` it shows what would change. A missing or unknown value is rejected with the valid form.
+
+### Per-AC Paired Tests and the Jest Sweep Selector
+
+Two more questions can follow a harness pick. Each is an offer: nothing is written unless you accept, and you can change your answer later.
+
+- **Run paired tests per AC.** After you pick a harness whose runner supports pairing (Jest, Vitest, `node --test` and pytest unit harnesses), `/charter` asks whether `/work` should run only the paired tests after each acceptance criterion. **Run paired tests per AC** is recommended; **Keep the default** writes nothing. The question explains the effect: after each criterion `/work` runs the tests whose file names pair with each changed source file, plus any changed test file; a change with no pair, or a project without those naming conventions, runs the changed files as today and says why; the full sweep before review still runs its full selection. A suite whose command cannot carry the paired tests runs its changed files instead, and the question says so. Change it later with `/charter --ac-scope paired|default`. A harness that does not support pairing is not asked.
+- **Select related tests for the sweep (Jest only).** After you pick a Jest harness, `/charter` offers the framework's Jest selector for the full sweep. **Select related tests for the sweep** makes the full sweep before review run only the Jest tests related to the changed files by Jest's import graph — and the per-AC run too, unless the suite takes the paired tests above. **Keep the full suite** writes nothing. The question explains the fallbacks: a change to `package.json`, a lockfile or a Jest or Babel config file, a deleted file, a Jest failure, or Jest not being found runs the full suite and says why. A test that reads a changed file with `fs` is not related to it by Jest's import graph, so a project whose tests read fixtures that way should keep the full suite or write its own selector. A declined offer is not asked again in the same run.
+  - Only Jest suites are offered the selector; other runners are asked nothing.
+  - A suite that already declares its own sweep selector is not offered it, and its selector is never replaced.
+  - A suite that runs from a directory other than the project root is not offered it either, because the selector would always fall back to the full suite there; `/charter` says so.
 
 ### Tooling Verification and Guided Install
 
@@ -113,7 +133,7 @@ After selection completes, the tooling each selected harness requires (packages,
 
 `/charter --refresh` re-applies harness selection against what changed rather than re-asking everything:
 
-- Only newly gained language/role pairs are asked about; an existing suite is never re-asked or overwritten. A language whose `unit` or `e2e` role has neither a suite nor a "none applicable" record is named and selection runs for it.
+- Only newly gained language/role pairs are asked about; an existing suite is never re-asked or overwritten. A newly selected harness gets the same paired-tests and Jest-selector offers as at creation. A language whose `unit` or `e2e` role has neither a suite nor a "none applicable" record is named and selection runs for it.
 - Suites whose file patterns match nothing are reported, never removed.
 - Suites marked `install pending` are re-checked; if the tooling is now present you are offered the option to restore them to the verification gate, otherwise the missing requirement and retry command are reported.
 - An e2e suite created before the sweep question existed (it has no `sweep` setting) is offered `sweep: false`. Nothing changes unless you confirm, and a suite that already has an answer is not asked again.

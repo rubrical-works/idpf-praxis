@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * workflow-trigger.js
  *
  * UserPromptSubmit hook that:
@@ -466,33 +466,12 @@ function handlePrompt() {
                 // Branch assigned - route to /work command
                 let contextMessage = `[INVOKE: ${withWorkFlags(`/work ${issueNumber}`)}]\n`;
 
-                // PRD Tracker Auto-Move (#1193)
-                // Check issue body for **PRD Tracker:** #NNN and move to in_progress if needed
+                // No PRD tracker move here (#4072). The #1193 auto-move ran at
+                // UserPromptSubmit, before /work's Review-State Gate, which
+                // defers that move (#3259) when it will review or stop. The
+                // hook only reads the board; work-preamble.js and the Pre-Work
+                // Status Gate own the tracker's move to in_progress.
                 const body = issueData.body || '';
-                const prdTrackerMatch = body.match(/\*\*PRD Tracker:\*\*\s*#(\d+)/);
-                // Optional: skipped once the budget is spent (#3743).
-                const prdViewTimeout = prdTrackerMatch ? ghBudget.timeout(GH_BUDGET_MS) : null;
-                if (prdTrackerMatch && prdViewTimeout) {
-                    const prdNumber = prdTrackerMatch[1];
-                    try {
-                        const prdResult = execSync(
-                            `gh pmu view ${prdNumber} --json=status`,
-                            { encoding: 'utf-8', timeout: prdViewTimeout }
-                        );
-                        const prdData = JSON.parse(prdResult);
-                        const prdStatus = (prdData.status || '').toLowerCase();
-                        const prdMoveTimeout = ghBudget.timeout(GH_BUDGET_MS);
-                        if ((prdStatus === 'backlog' || prdStatus === 'ready') && prdMoveTimeout) {
-                            execSync(
-                                `gh pmu move ${prdNumber} --status in_progress`,
-                                { encoding: 'utf-8', timeout: prdMoveTimeout }
-                            );
-                            contextMessage += `\nPRD tracker #${prdNumber} moved to In Progress\n`;
-                        }
-                    } catch (_prdError) {
-                        // Fail silently - PRD tracker query is non-blocking
-                    }
-                }
 
                 // Auto-task: Extract acceptance criteria or sub-issues for task list
                 const labels = issueData.labels || [];

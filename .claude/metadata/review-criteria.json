@@ -56,6 +56,18 @@
           "autoCheck": "Pipe the body to the helper — gh pmu view <N> --body-stdout | node .claude/scripts/shared/lib/declared-scope-check.js — never through a temp file, whose root write would void a concurrent Tier 3 review (#3351); report the status it returns with its evidence; do not re-parse the block here — the helper reuses scope-drift-check.js parseDeclaredScope. pass -> ✅ with the parsed paths as evidence. warn -> ⚠️ naming the problem the evidence states: a header not at top level (off its own line, or inside a list item such as a Steps to Reproduce step — #3239, which concurrency-plan then classified undeclared and sent to the sequential tail), parseDeclaredScope's warning (section found but no backticked paths parsed), or no top-level declaration at all. Step 2a-ii (b) writes the declaration after this evaluation: when it does, re-run the helper on the written body and report that result, naming the repair. Advisory — a warning, never ❌."
         },
         {
+          "id": "hub-linked-scope",
+          "name": "No hub-linked path in Files to modify",
+          "autoCheck": "Pipe the body to the helper — gh pmu view <N> --body-stdout | node .claude/scripts/shared/lib/worktree-links.js hub-linked-scope — never through a temp file (#3351); report the status it returns with its evidence; do not re-derive the hub-linked set here (#4088). The helper decides the layout with detectLayout and reads the hub-linked directories from framework-manifest.json deploymentFiles. In a Praxis Hub Manager project those directories are links into the hub every project on the machine shares, so a declared path under one is a write into the hub. fail -> ❌ naming each hub-linked path; the fix is to file the change upstream as a companion filing (/bug --target or /enhancement --target) and drop the path from the issue's local work, never to edit the linked copy. pass -> ✅ with its evidence: a self-hosted project, where these paths are authored, never fails. ok: false (exit 2: bad usage or an unreadable body) -> ⚠️ relaying its error verbatim as unverified, never ✅."
+        },
+        {
+          "id": "mirror-cap-headroom",
+          "advisory": true,
+          "name": "Capped mirror headroom reported",
+          "env": "dev",
+          "autoCheck": "Pipe the body to the helper — gh pmu view <N> --body-stdout | node .claude/scripts/framework/mirror-headroom-check.js — never through a temp file (#3351); report the status it returns with its evidence; do not re-read the caps here. The helper reads .claude/scripts/framework/mirror-caps.json, the file each mirror size-cap test reads its cap from (#4135), and reports, for every listed rule source or mirror the authored Files to modify names, the mirror size, its cap and the headroom in characters. pass -> ✅ with its evidence (no capped source listed, or headroom at or above the entry's warnBelow). warn -> ⚠️ with its evidence: headroom under warnBelow, so ask now whether the change fits or the cap must move, rather than when the size-cap test fails mid-work; an unreadable mirror is reported unverified. ok: false (exit 2) -> ⚠️ relaying its error verbatim as unverified, never ✅. Advisory — a warning, never ❌; it never lowers the recommendation."
+        },
+        {
           "id": "references-valid",
           "advisory": true,
           "name": "References resolve (paths, #N, /commands)",
@@ -132,6 +144,18 @@
           "advisory": true,
           "name": "Files to modify declared at top level",
           "autoCheck": "Pipe the body to the helper — gh pmu view <N> --body-stdout | node .claude/scripts/shared/lib/declared-scope-check.js — never through a temp file, whose root write would void a concurrent Tier 3 review (#3351); report the status it returns with its evidence; do not re-parse the block here — the helper reuses scope-drift-check.js parseDeclaredScope. pass -> ✅ with the parsed paths as evidence. warn -> ⚠️ naming the problem the evidence states: a header not at top level (off its own line, or inside a list item such as a Steps to Reproduce step — #3239, which concurrency-plan then classified undeclared and sent to the sequential tail), parseDeclaredScope's warning (section found but no backticked paths parsed), or no top-level declaration at all. Step 2a-ii (b) writes the declaration after this evaluation: when it does, re-run the helper on the written body and report that result, naming the repair. Advisory — a warning, never ❌."
+        },
+        {
+          "id": "hub-linked-scope",
+          "name": "No hub-linked path in Files to modify",
+          "autoCheck": "Pipe the body to the helper — gh pmu view <N> --body-stdout | node .claude/scripts/shared/lib/worktree-links.js hub-linked-scope — never through a temp file (#3351); report the status it returns with its evidence; do not re-derive the hub-linked set here (#4088). The helper decides the layout with detectLayout and reads the hub-linked directories from framework-manifest.json deploymentFiles. In a Praxis Hub Manager project those directories are links into the hub every project on the machine shares, so a declared path under one is a write into the hub. fail -> ❌ naming each hub-linked path; the fix is to file the change upstream as a companion filing (/bug --target or /enhancement --target) and drop the path from the issue's local work, never to edit the linked copy. pass -> ✅ with its evidence: a self-hosted project, where these paths are authored, never fails. ok: false (exit 2: bad usage or an unreadable body) -> ⚠️ relaying its error verbatim as unverified, never ✅."
+        },
+        {
+          "id": "mirror-cap-headroom",
+          "advisory": true,
+          "name": "Capped mirror headroom reported",
+          "env": "dev",
+          "autoCheck": "Pipe the body to the helper — gh pmu view <N> --body-stdout | node .claude/scripts/framework/mirror-headroom-check.js — never through a temp file (#3351); report the status it returns with its evidence; do not re-read the caps here. The helper reads .claude/scripts/framework/mirror-caps.json, the file each mirror size-cap test reads its cap from (#4135), and reports, for every listed rule source or mirror the authored Files to modify names, the mirror size, its cap and the headroom in characters. pass -> ✅ with its evidence (no capped source listed, or headroom at or above the entry's warnBelow). warn -> ⚠️ with its evidence: headroom under warnBelow, so ask now whether the change fits or the cap must move, rather than when the size-cap test fails mid-work; an unreadable mirror is reported unverified. ok: false (exit 2) -> ⚠️ relaying its error verbatim as unverified, never ✅. Advisory — a warning, never ❌; it never lowers the recommendation."
         },
         {
           "id": "references-valid",
@@ -225,6 +249,18 @@
           "advisory": true,
           "name": "Files to modify declared at top level",
           "autoCheck": "Pipe the body to the helper — gh pmu view <N> --body-stdout | node .claude/scripts/shared/lib/declared-scope-check.js — never through a temp file, whose root write would void a concurrent Tier 3 review (#3351); report the status it returns with its evidence; do not re-parse the block here — the helper reuses scope-drift-check.js parseDeclaredScope. pass -> ✅ with the parsed paths as evidence. warn -> ⚠️ naming the problem the evidence states: a header not at top level (off its own line, or inside a list item such as a Steps to Reproduce step — #3239, which concurrency-plan then classified undeclared and sent to the sequential tail), parseDeclaredScope's warning (section found but no backticked paths parsed), or no top-level declaration at all. Step 2a-ii (b) writes the declaration after this evaluation: when it does, re-run the helper on the written body and report that result, naming the repair. Advisory — a warning, never ❌."
+        },
+        {
+          "id": "hub-linked-scope",
+          "name": "No hub-linked path in Files to modify",
+          "autoCheck": "Pipe the body to the helper — gh pmu view <N> --body-stdout | node .claude/scripts/shared/lib/worktree-links.js hub-linked-scope — never through a temp file (#3351); report the status it returns with its evidence; do not re-derive the hub-linked set here (#4088). The helper decides the layout with detectLayout and reads the hub-linked directories from framework-manifest.json deploymentFiles. In a Praxis Hub Manager project those directories are links into the hub every project on the machine shares, so a declared path under one is a write into the hub. fail -> ❌ naming each hub-linked path; the fix is to file the change upstream as a companion filing (/bug --target or /enhancement --target) and drop the path from the issue's local work, never to edit the linked copy. pass -> ✅ with its evidence: a self-hosted project, where these paths are authored, never fails. ok: false (exit 2: bad usage or an unreadable body) -> ⚠️ relaying its error verbatim as unverified, never ✅."
+        },
+        {
+          "id": "mirror-cap-headroom",
+          "advisory": true,
+          "name": "Capped mirror headroom reported",
+          "env": "dev",
+          "autoCheck": "Pipe the body to the helper — gh pmu view <N> --body-stdout | node .claude/scripts/framework/mirror-headroom-check.js — never through a temp file (#3351); report the status it returns with its evidence; do not re-read the caps here. The helper reads .claude/scripts/framework/mirror-caps.json, the file each mirror size-cap test reads its cap from (#4135), and reports, for every listed rule source or mirror the authored Files to modify names, the mirror size, its cap and the headroom in characters. pass -> ✅ with its evidence (no capped source listed, or headroom at or above the entry's warnBelow). warn -> ⚠️ with its evidence: headroom under warnBelow, so ask now whether the change fits or the cap must move, rather than when the size-cap test fails mid-work; an unreadable mirror is reported unverified. ok: false (exit 2) -> ⚠️ relaying its error verbatim as unverified, never ✅. Advisory — a warning, never ❌; it never lowers the recommendation."
         },
         {
           "id": "references-valid",

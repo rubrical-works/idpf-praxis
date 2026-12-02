@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * minimize-byproducts.js — Name the files a minimized source drags into a
  * change, so a review can declare them up front (#3275).
  *
@@ -20,7 +20,9 @@
  *   |                                 | `.claude/metadata/extension-points.json`, and  |
  *   |                                 | the targets file only when untracked (#3352)   |
  *   | tracked rule source             | `.claude/rules/<dest>` (env dev/both), mirror  |
- *   |                                 | (env both/deployed), the records file          |
+ *   |                                 | (env both/deployed), the `.dev.md` side-file   |
+ *   |                                 | (devPreserveFrameworkOnly, #4120), the records |
+ *   |                                 | file                                           |
  *   | any other tracked source        | `.min-mirror/<src>`, the records file          |
  *   | untracked source                | nothing                                        |
  *
@@ -32,8 +34,16 @@
  * re-implemented here rather than required because minimize-helper.js is
  * dev-only (it exits when its config is absent) and this file ships.
  *
- * Inert by construction in a user project: `minimize-targets.json` lives under
- * `.claude/scripts/framework/`, which never ships, so every input yields `[]`.
+ * Generated artifacts (#4136): a source a generator script reads drags that
+ * generator and its outputs in too — `Reference/review-execution.md` →
+ * `build-issue-review-steps.js` and `.claude/metadata/issue-review-steps.json`.
+ * The map is data, `.claude/scripts/framework/derived-outputs.json`, and
+ * applies to a source whether or not it is tracked for minimization; a parity
+ * test fails when a generator reads a source its entry does not list.
+ *
+ * Inert by construction in a user project: `minimize-targets.json` and
+ * `derived-outputs.json` live under `.claude/scripts/framework/`, which never
+ * ships, so every input yields `[]`.
  *
  * Built-ins only (runtime dependency contract, #2418). Never throws for a
  * missing or unreadable file — an unreadable sidecar is treated as absent.
@@ -49,6 +59,7 @@ const FRAMEWORK_DIR = '.claude/scripts/framework';
 const TARGETS_REL = `${FRAMEWORK_DIR}/minimize-targets.json`;
 const RECORDS_REL = `${FRAMEWORK_DIR}/minimize-records.json`;
 const CONFIG_REL = `${FRAMEWORK_DIR}/minimize-config.json`;
+const DERIVED_REL = `${FRAMEWORK_DIR}/derived-outputs.json`;
 const EXTENSION_POINTS_REL = '.claude/metadata/extension-points.json';
 const COMMANDS_SRC = 'CommandsSrc/';
 const COMMANDS_DIR = '.claude/commands/';
@@ -129,6 +140,11 @@ function outputsFor(source, ctx) {
       if (rule.env === 'both' || rule.env === 'deployed') owesMirror = true;
     }
     if (owesMirror) out.push(`.min-mirror/${source}`);
+    // write-rule-outputs builds a devPreserveFrameworkOnly rule from the
+    // .dev.md side-file beside the mirror (#4120).
+    if (rules.some((rule) => rule.devPreserveFrameworkOnly)) {
+      out.push(`.min-mirror/${source.replace(/\.md$/, '.dev.md')}`);
+    }
   } else {
     out.push(`.min-mirror/${source}`);
   }
@@ -147,25 +163,51 @@ function outputsFor(source, ctx) {
  */
 function resolveByproducts(sources, opts = {}) {
   const root = opts.root || process.cwd();
-  const targets = readJson(root, TARGETS_REL);
-  if (!targets || typeof targets !== 'object') return [];
-  const ctx = {
-    root,
-    tracked: (targets.files && typeof targets.files === 'object') ? targets.files : {},
-    config: readJson(root, CONFIG_REL) || {},
-    rules: ruleIndex(readJson(root, 'framework-manifest.json')),
-  };
   const declared = new Set((sources || []).map(norm));
   const result = [];
-  for (const src of declared) {
-    for (const p of outputsFor(src, ctx)) {
-      if (!declared.has(p) && !result.includes(p)) result.push(p);
-    }
+  const add = (p) => {
+    if (!declared.has(p) && !result.includes(p)) result.push(p);
+  };
+  const targets = readJson(root, TARGETS_REL);
+  if (targets && typeof targets === 'object') {
+    const ctx = {
+      root,
+      tracked: (targets.files && typeof targets.files === 'object') ? targets.files : {},
+      config: readJson(root, CONFIG_REL) || {},
+      rules: ruleIndex(readJson(root, 'framework-manifest.json')),
+    };
+    for (const src of declared) outputsFor(src, ctx).forEach(add);
   }
+  const generators = readDerivedMap(root);
+  for (const src of declared) derivedFor(src, generators).forEach(add);
   return result;
 }
 
-module.exports = { resolveByproducts };
+/**
+ * The generator entries of `derived-outputs.json` (#4136), `[]` when the map
+ * is absent, unreadable or malformed — always so in a user project.
+ *
+ * @param {string} root
+ * @returns {Array<{generator: string, sources: string[], outputs: string[]}>}
+ */
+function readDerivedMap(root) {
+  const map = readJson(root, DERIVED_REL);
+  if (!map || !Array.isArray(map.generators)) return [];
+  return map.generators.filter((g) => g && typeof g.generator === 'string'
+    && Array.isArray(g.sources) && Array.isArray(g.outputs));
+}
+
+/** A source's generated artifacts: each generator that reads it, then its outputs. */
+function derivedFor(source, generators) {
+  const out = [];
+  for (const g of generators) {
+    if (!g.sources.map(norm).includes(source)) continue;
+    out.push(norm(g.generator), ...g.outputs.map(norm));
+  }
+  return out;
+}
+
+module.exports = { resolveByproducts, readDerivedMap };
 
 if (require.main === module) {
   process.stdout.write(`${JSON.stringify(resolveByproducts(process.argv.slice(2)), null, 2)}\n`);

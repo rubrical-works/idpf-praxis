@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * @description Validate a framework subagent's returned result against its role's schema before the parent uses it (#3499)
  *
  * The role contract (`Reference/Agent-Architecture.md` § Role Contract,
@@ -19,6 +19,11 @@
  * brief it was spawned with kept (`respawnable: true`) — and never parsed into
  * a guessed verdict. `validateResults()` validates each instance on its own,
  * so one bad reply never affects a sibling's.
+ *
+ * An idpf-implementer result's `selfCheck` names each `criteria[]` id of
+ * `.claude/skills/diff-review/review-criteria.json` exactly once. JSON Schema
+ * cannot read that file, so the ids are checked here at run time (#4150): an
+ * id missed, repeated or unknown to the file is that instance's error.
  *
  * Runtime dependencies: Node built-ins and `ajv` (declared in
  * framework-manifest.json runtimeNpmDependencies).
@@ -69,7 +74,7 @@ function compileSchema(schemaPath) {
  * @param {string} [input.instance]   A label for the instance (e.g. `#42`, `shard 2`)
  * @param {string} [input.root]       Project root (default: cwd)
  * @param {object} [input.schema]     A schema object that replaces the role default (tests, callers holding their own copy)
- * @returns {{ok: true, role: string, instance: string|null, result: object}
+ * @returns {{ok: true, role: string, instance: string|null, result: object, warnings?: string[]}
  *         | {ok: false, role: string, instance: string|null, error: string, errors: string[], brief: string|null, respawnable: boolean}}
  */
 function validateResult({ role, text, value, agentError, brief = null, instance = null, root = process.cwd(), schema } = {}) {
@@ -104,7 +109,69 @@ function validateResult({ role, text, value, agentError, brief = null, instance 
   if (!validate(doc)) {
     return fail('schema', validate.errors.map((e) => `${e.instancePath || '(root)'} ${e.message}`));
   }
-  return { ok: true, role, instance, result: doc };
+  // The implementer's selfCheck ids are checked against the criteria file at
+  // run time (#4150); a caller-supplied schema replaces the role contract, so
+  // the check is the role default's alone.
+  const warnings = [];
+  if (role === 'idpf-implementer' && !schema) {
+    const criteria = readCriterionIds(root);
+    // An unreadable criteria file is the parent's setup failing, not the instance's.
+    if (criteria.error) return fail('criteria-unreadable', [criteria.error], false);
+    if (criteria.missing) warnings.push(criteria.missing);
+    else {
+      const errors = selfCheckErrors(doc.selfCheck, criteria.ids, criteria.file);
+      if (errors.length) return fail('self-check', errors);
+    }
+  }
+  return { ok: true, role, instance, result: doc, ...(warnings.length ? { warnings } : {}) };
+}
+
+/** The diff-review criteria the implementer's selfCheck covers, relative to the project root. */
+const REVIEW_CRITERIA = '.claude/skills/diff-review/review-criteria.json';
+
+/**
+ * Read the criteria[] ids from the project's review-criteria.json.
+ * A file that does not exist (the diff-review skill is not installed) is
+ * `missing`, a warning — Tier 3 degrades the same way. A file that cannot be
+ * read, is not JSON or holds no criteria[] of string ids is an `error`.
+ *
+ * @returns {{file: string, ids: string[]} | {file: string, missing: string} | {file: string, error: string}}
+ */
+function readCriterionIds(root) {
+  const file = path.join(root, REVIEW_CRITERIA);
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    if (e.code === 'ENOENT') return { file, missing: `${file} not found: the selfCheck criterion ids were not checked (the diff-review skill is not installed).` };
+    return { file, error: `Cannot read ${file}: ${e.message}` };
+  }
+  let doc;
+  try {
+    doc = JSON.parse(text);
+  } catch (e) {
+    return { file, error: `${file} is not valid JSON: ${e.message}` };
+  }
+  const criteria = doc && doc.criteria;
+  if (!Array.isArray(criteria) || criteria.length === 0
+    || !criteria.every((c) => c && typeof c.id === 'string' && c.id !== '')) {
+    return { file, error: `${file} holds no criteria[] of entries with a non-empty string id.` };
+  }
+  return { file, ids: criteria.map((c) => c.id) };
+}
+
+/** Name each id the selfCheck misses, repeats, or names that the criteria file lacks. */
+function selfCheckErrors(selfCheck, ids, file) {
+  const counts = new Map();
+  for (const entry of selfCheck) counts.set(entry.criterion, (counts.get(entry.criterion) || 0) + 1);
+  const known = new Set(ids);
+  const errors = [];
+  for (const id of known) if (!counts.has(id)) errors.push(`/selfCheck misses criterion "${id}"`);
+  for (const [id, n] of counts) {
+    if (n > 1) errors.push(`/selfCheck names criterion "${id}" ${n} times`);
+    if (!known.has(id)) errors.push(`/selfCheck names criterion "${id}", which ${file} lacks`);
+  }
+  return errors;
 }
 
 /**

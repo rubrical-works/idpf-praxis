@@ -1,5 +1,5 @@
 # /work Execution Rule
-**Version:** v0.124.0
+**Version:** v0.125.0
 **Source:** Reference/work-execution.md
 Auto-loaded execution rule for `/work` — hybrid shell + auto-loaded rule architecture. Shell `.claude/commands/work.md` covers arguments/prereqs/errors; this rule covers the Workflow. Two companions are read on demand, never auto-loaded: `{frameworkPath}/Reference/work-execution-conditional.md` (bodies that fire only for an epic, a branch tracker, `--nonstop`, `--concurrent`, a multi-issue selection or host-process mode — loaded at Step 1d or Step 2a) and `{frameworkPath}/Reference/work-execution-rationale.md` (why each directive is as it is — read when questioning one).
 ## Execution Instructions
@@ -29,9 +29,9 @@ Trigger: `context.type` is `epic` or `branch`, or `--nonstop`, or `--concurrent`
 ### Step 1a: CI Wait (--wait)
 **Trigger:** `context.wait == true`.
 ```bash
-node .claude/scripts/shared/wait-for-ci.js --branch $(git branch --show-current) --timeout 300
+node .claude/scripts/shared/wait-for-ci.js --branch $(git branch --show-current) --sha "$(git rev-parse HEAD)" --timeout 300
 ```
-Exit codes: `wait-for-ci.js --schema`. 0 (pass) and 3 (no runs for this branch/commit) continue; 1 (fail, bad arguments, or `gh` unavailable after retries), 2 (timeout, no jobs running) and 5 (timeout with jobs still running at the 15-minute cap) → **STOP**. Only a run on the branch/commit passed satisfies the gate.
+Exit codes: `wait-for-ci.js --schema`. 0 (pass) and 3 (no runs for this branch/commit) continue; 1 (fail, bad arguments, or `gh` unavailable after retries), 2 (timeout, no jobs running) and 5 (timeout with jobs still running at the 15-minute cap) → **STOP**. Only a run on the head commit passed satisfies the gate.
 ### Step 1b: Epic Complexity Assessment
 Body: conditional file § Step 1b, loaded at Step 1d when `context.type == "epic"` with `--nonstop`. Signals: `.claude/metadata/epic-complexity-signals.json`.
 ### Step 1c: Branch Sync
@@ -144,7 +144,7 @@ Verification sweep (4 suites declared, 3 commands run):
 ```
 Any command failing blocks Step 5. A run merging several suites (`suiteIds`, `collapsed`, #3025) names every id and `kind` on its line and is never re-run per suite.
 **Report each phase's verdict verbatim from `classifyRunResult()`; never re-derive it.** Non-zero `prepare` → `prerequisite failed`, and that suite's `full` is **not run**; non-zero `full` → `tests failed`; exit 127 or `spawnError: 'ENOENT'` (`.claude/scripts/shared/lib/runner-probe.js`) → `runner not found` naming the runner. Block `in_review` whenever a verdict carries `blocksReview: true`. **`manual-only` suites are listed as declared-but-not-run**, and **`sweep: false` suites as declared-but-not-swept** — one `NOT SWEPT` line from the helper's `skipped` list.
-**A suite declaring `sweepSelect` is swept by selection.** Run `selectorInvocations()` first (`{files}` = every changed file) and pass each result (`exitCode`, `stdout`, `spawnError`) to `sweepInvocations()` as `selections`; put each run's `selection` (`selected N of M`, or `full — <reason>`) on its line. A suite in `selectedNone` reports `selected none` — never a pass; its `notPassed` line reads `NOT A PASS`. The framework supplies no selector.
+**A suite declaring `sweepSelect` is swept by selection.** Run `selectorInvocations()` first (`{files}` = every changed file) and pass each result (`exitCode`, `stdout`, `spawnError`) to `sweepInvocations()` as `selections`; put each run's `selection` (`selected N of M`, or `full — <reason>`) on its line. A suite in `selectedNone` reports `selected none` — never a pass; its `notPassed` line reads `NOT A PASS`. **For a Jest suite the framework ships one:** `node .claude/scripts/shared/select-related-tests.js --files {files}`, offered by `/charter`, selects the tests Jest's import graph relates to the changed files. A project writing its own prints one JSON document: `mode` (`selected`, `none` or `full`) and `tests` (for `selected`), optionally `total` and `reason`; one that cannot decide answers `full`, never fewer tests.
 **When nothing is declared (`source: "none"`), report the gap and do not substitute one.** Emit:
 ```
 No verificationCommands or testCommand is declared in

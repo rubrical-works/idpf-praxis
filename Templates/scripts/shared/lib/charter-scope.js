@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * @description Charter scope inputs shared by the commands that create work (#3001, #3645).
  * @checksum sha256:placeholder
  *
@@ -36,6 +36,14 @@
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
+// #4090: a mutating gh inside an idpf-implementer run is refused before it spawns.
+// gh.js ships only with enableGitHubWorkflow and this script ships without it, so
+// the guard is loaded at call time and skipped where gh.js is absent (#3669).
+function guardGhArgs(args, opts) {
+  let guard;
+  try { guard = require('./gh.js').guardGhArgs; } catch (err) { if (err && err.code === 'MODULE_NOT_FOUND') return; throw err; }
+  guard(args, opts);
+}
 const { classifyCharterFile, tryLoadCharterContract, contractHeadings, headingMatches, fencedLines } = require('./charter-template');
 const { readFlagValues } = require('./command-args');
 
@@ -121,7 +129,7 @@ function boardRepo(root) {
  * @param {{run?: (args: string[]) => string}} [opts] injectable gh runner
  */
 function readBoardThemes(root, opts = {}) {
-  const run = opts.run || ((args) => execFileSync('gh', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: BOARD_TIMEOUT_MS }));
+  const run = opts.run || ((args) => guardGhArgs(args, { cwd: root, spawnFns: [execFileSync], source: 'charter-scope.js' }) || execFileSync('gh', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: BOARD_TIMEOUT_MS }));
   const repo = boardRepo(root);
   const titles = (label) => {
     const args = ['issue', 'list', '--state', 'open', '--label', label, '--json', 'title', '--limit', '100'];

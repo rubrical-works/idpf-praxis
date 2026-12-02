@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * @description Epic complexity classifier for /work --nonstop. Scans sub-issue titles for functional vs restyle signals and returns classification with strictTDD flag.
  * @checksum sha256:placeholder
  *
@@ -85,7 +85,10 @@ if (require.main === module) {
   // Spawns bounded via lib/exec.js (#2469).
   const { execFileTimed: execFileSync } = require('./lib/exec.js');
   try {
-    const output = execFileSync('gh', ['pmu', 'sub', 'list', issueArg, '--json'], { encoding: 'utf8' });
+    const subListArgs = ['pmu', 'sub', 'list', issueArg, '--json'];
+    // #4090: read-only, so never refused — guarded so every gh spawn is.
+    require('./lib/gh.js').guardGhArgs(subListArgs, { spawnFns: [execFileSync], source: 'epic-complexity.js' });
+    const output = execFileSync('gh', subListArgs, { encoding: 'utf8' });
     const data = JSON.parse(output);
     const subIssues = (data.children || []).map((c) => ({ title: c.title || '', body: '' }));
     const result = classifyEpic(subIssues);

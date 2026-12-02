@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * @description Resolve the PRD tracker issue for a test-plan approval issue. Exports resolvePrdTracker(). Tries the explicit PRD Tracker marker, then a tracker referencing the approval issue, then the PRD file path. Never throws; a miss is a not-found result.
  * @checksum sha256:placeholder
  *
@@ -53,6 +53,15 @@ const PRD_PATH = /\*\*PRD:\*\*\s*(\S+)/;
  * backlog is created, and a closed tracker's review state is exactly as
  * relevant to a test plan derived from it as an open one's.
  */
+// #4090: a mutating gh inside an idpf-implementer run is refused before it spawns.
+// gh.js ships only with enableGitHubWorkflow and this script ships without it, so
+// the guard is loaded at call time and skipped where gh.js is absent (#3669).
+function guardGhArgs(args, opts) {
+  let guard;
+  try { guard = require('./gh.js').guardGhArgs; } catch (err) { if (err && err.code === 'MODULE_NOT_FOUND') return; throw err; }
+  guard(args, opts);
+}
+
 function defaultRunGh() {
   const { execFileSync } = require('child_process');
   try {
@@ -60,10 +69,9 @@ function defaultRunGh() {
     // an unbounded spawn freezes the review with no feedback and no upper
     // bound — and a timeout here is not a failure mode worth avoiding: it
     // resolves to `ok: false`, which the gate reports and proceeds past.
-    const out = execFileSync('gh', [
-      'issue', 'list', '--label', 'prd', '--state', 'all',
-      '--limit', '200', '--json', 'number,body'
-    ], { encoding: 'utf-8', timeout: 15000 });
+    const listArgs = ['issue', 'list', '--label', 'prd', '--state', 'all', '--limit', '200', '--json', 'number,body'];
+    guardGhArgs(listArgs, { spawnFns: [execFileSync], source: 'prd-tracker-lookup.js' });
+    const out = execFileSync('gh', listArgs, { encoding: 'utf-8', timeout: 15000 });
     return { ok: true, issues: JSON.parse(out) };
   } catch (e) {
     return { ok: false, error: e && e.message ? e.message : String(e) };

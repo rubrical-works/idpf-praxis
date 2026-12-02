@@ -2,7 +2,7 @@
 // Rubrical Works (c) 2026
 
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * @description Monitor GitHub Actions workflow runs by commit SHA with configurable polling intervals (default 60s) and timeout (default 5min, or `--timeout auto` sized from recent job durations). Returns structured JSON with run status, conclusion, and URL. Multiple exit codes for scripting. Used by /done background CI monitoring.
  * @checksum sha256:placeholder
  *
@@ -11,6 +11,8 @@
  */
 
 const { execFileSync } = require('child_process');
+// #4090: a mutating gh inside an idpf-implementer run is refused before it spawns.
+const { guardGhArgs } = require('./lib/gh.js');
 const fs = require('fs');
 const path = require('path');
 const { sanitizeShellArg } = require('./lib/shell-safe.js');
@@ -102,7 +104,9 @@ function getCurrentBranch(execCmd = defaultExecCmd) {
  * @returns {string} stdout
  */
 function defaultRunGh(args) {
-  return execFileSync('gh', args.split(/\s+/), { encoding: 'utf-8', timeout: 30000 });
+  const argv = args.split(/\s+/);
+  guardGhArgs(argv, { spawnFns: [execFileSync], source: 'ci-watch.js' });
+  return execFileSync('gh', argv, { encoding: 'utf-8', timeout: 30000 });
 }
 
 /**

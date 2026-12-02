@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * @description Extract CHANGELOG section and update GitHub Release page with formatted notes. Transforms raw CHANGELOG entries into standardized release page format with title, date, summary, and category sections. Used by /prepare-release post-tag phase.
  * @checksum sha256:placeholder
  *
@@ -14,6 +14,14 @@ const path = require('path');
 // Spawns bounded via lib/exec.js (#2469) — aliased to the original names
 // so call sites are unchanged.
 const { execTimed: execSync, execFileTimed: execFileSync } = require('./lib/exec.js');
+// #4090: a mutating gh inside an idpf-implementer run is refused before it spawns.
+const { guardGhArgs } = require('./lib/gh.js');
+
+/** Every gh call this script makes, behind the #4090 implementer guard. */
+function ghSync(args) {
+    guardGhArgs(args, { spawnFns: [execFileSync], source: 'update-release-notes.js' });
+    return execFileSync('gh', args, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
+}
 const { validateVersion } = require('./lib/input-validation.js');
 
 /**
@@ -109,10 +117,7 @@ function isPrereleaseVersion(version) {
  */
 function releaseExists(version) {
     try {
-        execFileSync('gh', ['release', 'view', version, '--json', 'tagName'], {
-            encoding: 'utf8',
-            stdio: ['pipe', 'pipe', 'pipe']
-        });
+        ghSync(['release', 'view', version, '--json', 'tagName']);
         return true;
     } catch {
         return false;
@@ -127,7 +132,26 @@ function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-/** gh error substrings that mark a retryable race (#4032). */
+/**
+ * gh error substrings that mark a retryable race (#4032). Each phrase is
+ * cited to its source (#4053), checked against gh 2.82.0 (2025-10-15):
+ *
+ * - 'already exists' — `gh release create` on a tag that already has a
+ *   release. gh returns `api.HandleHTTPError(resp)` (cli/cli v2.82.0
+ *   `pkg/cmd/release/create/http.go` createRelease), formatted by go-gh v2.12.2
+ *   `pkg/api/errors.go`: an error item with code `already_exists` becomes
+ *   `<Resource>.<Field> already exists` (errorCodeToMessage), appended to
+ *   `HTTP 422: Validation Failed (<url>)`. The phrase comes from go-gh, not
+ *   from the resource or field names, which GitHub's API supplies.
+ * - 'release not found' — `shared.ErrReleaseNotFound`
+ *   (cli/cli v2.82.0 `pkg/cmd/release/shared/fetch.go`), returned by
+ *   FetchRelease, which `gh release edit` and `gh release view` call. Recorded:
+ *   `gh release view v0.0.0-nonexistent-4053 --repo cli/cli --json tagName`
+ *   with gh 2.82.0 printed `release not found` and exited 1.
+ *
+ * A create race reported in any other wording is still caught: a failed
+ * create re-checks releaseExists() before deciding to throw (#4053).
+ */
 const RETRYABLE_RELEASE_ERRORS = ['already exists', 'release not found'];
 
 /**
@@ -147,25 +171,21 @@ async function updateOrCreateRelease(version, notesFile, maxRetries = 3, retryDe
     const prerelease = isPrereleaseVersion(version);
 
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
+        let createAttempted = false;
         try {
             if (releaseExists(version)) {
                 // Release exists - update it. The flag is passed in both
                 // directions so a re-run converges on the correct state rather
                 // than leaving a wrong flag in place (#2584).
-                execFileSync('gh', ['release', 'edit', version, '--notes-file', notesFile,
-                    prerelease ? '--prerelease' : '--prerelease=false'], {
-                    encoding: 'utf8',
-                    stdio: ['pipe', 'pipe', 'pipe']
-                });
+                ghSync(['release', 'edit', version, '--notes-file', notesFile,
+                    prerelease ? '--prerelease' : '--prerelease=false']);
                 return { action: 'updated' };
             } else {
                 // Release doesn't exist - create it. Stable versions pass no
                 // flag at all, so GitHub's default "latest" handling applies.
-                execFileSync('gh', ['release', 'create', version, '--title', `Release ${version}`, '--notes-file', notesFile,
-                    ...(prerelease ? ['--prerelease'] : [])], {
-                    encoding: 'utf8',
-                    stdio: ['pipe', 'pipe', 'pipe']
-                });
+                createAttempted = true;
+                ghSync(['release', 'create', version, '--title', `Release ${version}`, '--notes-file', notesFile,
+                    ...(prerelease ? ['--prerelease'] : [])]);
                 return { action: 'created' };
             }
         } catch (err) {
@@ -175,7 +195,11 @@ async function updateOrCreateRelease(version, notesFile, maxRetries = 3, retryDe
             // the edit path) and "release not found" (not propagated yet).
             // Anything else — auth, network, a bad argument — will not heal
             // on a back-to-back retry, so it is thrown after one attempt.
-            const retryable = RETRYABLE_RELEASE_ERRORS.some(m => errorMsg.includes(m));
+            // A failed create re-checks releaseExists() first (#4053): when
+            // the release now exists the race happened whatever gh's wording,
+            // and the next attempt takes the edit path.
+            const retryable = RETRYABLE_RELEASE_ERRORS.some(m => errorMsg.includes(m))
+                || (createAttempted && releaseExists(version));
             if (!retryable) {
                 throw err;
             }
@@ -205,10 +229,7 @@ async function updateOrCreateRelease(version, notesFile, maxRetries = 3, retryDe
 function checkLatestRelease() {
     let tag;
     try {
-        tag = String(execFileSync('gh', ['api', 'repos/{owner}/{repo}/releases/latest', '--jq', '.tag_name'], {
-            encoding: 'utf8',
-            stdio: ['pipe', 'pipe', 'pipe']
-        })).trim();
+        tag = String(ghSync(['api', 'repos/{owner}/{repo}/releases/latest', '--jq', '.tag_name'])).trim();
     } catch {
         return [];
     }
@@ -627,6 +648,7 @@ async function main() {
 module.exports = {
     isPrereleaseVersion,
     releaseExists,
+    RETRYABLE_RELEASE_ERRORS,
     getPreviousTag,
     countCategoryItems,
     generateSummary,

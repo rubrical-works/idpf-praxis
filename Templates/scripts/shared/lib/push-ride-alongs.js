@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  *
  * Which other issues' commits a `/done` push would carry (#3640).
  *
@@ -36,6 +36,8 @@
 'use strict';
 
 const { execFileSync } = require('child_process');
+// #4090: a mutating gh inside an idpf-implementer run is refused before it spawns.
+const { guardGhArgs } = require('./gh.js');
 const { issueRefRegExp } = require('./issue-ref-match.js');
 
 const KEYWORDS = ['Refs', 'Fixes', 'Closes'];
@@ -49,6 +51,7 @@ function defaultRunGit(args, cwd) {
 }
 
 function defaultRunGh(args) {
+  guardGhArgs(args, { spawnFns: [execFileSync], source: 'push-ride-alongs.js' });
   return execFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 30000 });
 }
 

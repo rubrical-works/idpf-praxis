@@ -534,7 +534,7 @@ Each acceptance criterion goes through this cycle. You'll see progress as it wor
 
 **Three ways to run an epic.** The default above is one story at a time with a STOP after each. `--nonstop` removes the STOPs and runs every story to `in_review` before stopping once. `--concurrent` keeps the one-at-a-time safety where it matters and adds parallelism where it is provably safe: stories whose declared files do not overlap and whose `**Depends on:**` lines are satisfied run at once, each in its own worktree with its own agent, and are merged back through a review gate. It runs every group in one go — no STOP per group — and **STOPs once, at the end**, with a report naming every group and each story's status; stories the plan cannot prove safe run one at a time after the last group. Anything that needs you (a merge conflict, a failed gate, unresolved review findings, a failing test sweep) halts the run with every worktree kept. Add `--nonstop` for the rolling schedule: a story starts as soon as a slot frees rather than when its whole group has finished.
 
-**Under `--nonstop`, recoverable failures are fixed before the run halts.** A test that fails after the GREEN step, or a failing end-of-run test sweep (attributed to the one story that owns it), gets a bounded number of automatic fix attempts — 2 per failure unless you change it with `/nonstop-config --attempts N` (1 to 5). A failed `gh pmu` call is retried once. The run still halts when a fix limit is reached, when a sweep failure cannot be traced to a single story, on a second review-gate failure, on unresolved review findings, or on a merge conflict; the halt report lists every fix attempt made.
+**Under `--nonstop`, recoverable failures are fixed before the run halts.** A test that fails after the GREEN step, or a failing end-of-run test sweep (attributed to the one story that owns it), gets a bounded number of automatic fix attempts — 2 per failure unless you change it with `/nonstop-config --attempts N` (1 to 5). A review that fails gets a bounded number of fix cycles too — 2 unless you change it with `/nonstop-config --review-cycles N` (1 to 5); without `--nonstop` a failed review always gets exactly one. A failed `gh pmu` call is retried once. The run still halts when a fix limit is reached, when a sweep failure cannot be traced to a single story, when a review still fails after its last fix cycle, on unresolved review findings, or on a merge conflict; the halt report lists every fix attempt made.
 
 | Choose | When |
 |---|---|
@@ -578,7 +578,7 @@ All three levels of review are valid. The depth of your review is a quality mult
 **What happens:**
 1. Validates the issue is in `in_review` status
 2. Runs your declared test suites over the files changed in the unpushed commits (whenever a push will follow). A failing test stops `/done` with nothing closed or pushed; files no suite tested are named and never counted as a pass
-3. Moves to `done`; the board's **Auto-close issue** workflow then closes the issue (see [Kanban Template Setup, step 5](06-Kanban-Template-Setup.md#5-confirm-the-auto-close-issue-workflow))
+3. Moves to `done`; the board's **Auto-close issue** workflow then closes the issue (see [Kanban Template Setup, step 5](06-Kanban-Template-Setup.md#5-confirm-the-auto-close-issue-workflow)). That close happens asynchronously and not always, so `/done` reads each moved issue's GitHub state afterward: an issue that is Done on the board but still open is reported as **NOT closed**, by number, never as a plain `→ Done`
 4. Offers to document design decisions in `Construction/Design-Decisions/`
 5. Commits and pushes changes. If someone else pushed to the branch in the meantime, your commits are rebased onto theirs before the push, and the tests run again on the rebased commits — `/done` only pushes a head it tested. A conflict stops the push with the tree unchanged; `/sync-branch` then shows what diverged and resolves it.
 
@@ -824,7 +824,7 @@ This prevents issues from closing before they're truly complete.
 | Close PRD | `/complete-prd #N` | Verify all stories done, close PRD |
 | Release | `/prepare-release` | Full release workflow |
 | Merge | `/merge-branch` | Merge branch without release tagging |
-| Configure | `/nonstop-config` | Show or set how many automatic fix attempts `/work --nonstop` makes per failure |
+| Configure | `/nonstop-config` | Show or set the fix-attempt and review fix-cycle limits `/work --nonstop` works within |
 | Coordinate | `/x-session-config` | Control what concurrent sessions announce to each other |
 | Observe | `/overwatch` | Dedicate a session to watching cross-session activity |
 

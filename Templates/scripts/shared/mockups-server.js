@@ -1,5 +1,5 @@
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  *
  * Static file server for /mockups --serve, built on http-server (#3023).
  *
@@ -44,7 +44,7 @@ const httpServer = require('http-server');
 const lib = require('./lib/local-server.js');
 // Shared request-safety primitives (#2468) — one implementation for every
 // local server; local-server-call-sites.test.js fails on a private copy.
-const { resolveSafe, decodePathname, isLoopbackHost } = lib;
+const { resolveSafe, resolveSafeReal, decodePathname, isLoopbackHost } = lib;
 
 /**
  * http-server `before` middleware: refuse what the shared primitives refuse,
@@ -57,6 +57,8 @@ const { resolveSafe, decodePathname, isLoopbackHost } = lib;
  *   process; http-server is never handed a path it would have to decode.
  * - A path resolveSafe rejects (traversal above the root, encoded traversal)
  *   → 400, so http-server's own containment is never the only defense.
+ * - A path whose real location is outside the root (a link leaving it) → 400,
+ *   the same answer a traversal gets (#4079).
  */
 function requestGuard(root) {
   return function guard(req, res) {
@@ -75,7 +77,11 @@ function requestGuard(root) {
     }
     // The root itself is a directory request, not a file; resolveSafe maps it
     // to /index.html, which is inside the root by construction.
-    if (!resolveSafe(root, rawUrl)) {
+    // Lexical containment first, then the real path (#4079): a path whose real
+    // location — through a symlink or junction — is outside the root is
+    // refused too, because http-server stats through links and the lexical
+    // check alone served a linked target.
+    if (!resolveSafe(root, rawUrl) || !resolveSafeReal(root, rawUrl)) {
       res.statusCode = 400;
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       res.end('400 Bad Request');

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * Validate Mockups/screen-catalog.json against 9 invariants.
  *
  * Invariants:

@@ -17,11 +17,19 @@
  * projects from the hub framework root, so an undeclared external `require`
  * would throw MODULE_NOT_FOUND at module load.
  *
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * Refs #2665
  */
 
 const { execFileSync } = require('child_process');
+// #4090: a mutating gh inside an idpf-implementer run is refused before it spawns.
+// gh.js ships only with enableGitHubWorkflow and this script ships without it, so
+// the guard is loaded at call time and skipped where gh.js is absent (#3669).
+function guardGhArgs(args, opts) {
+  let guard;
+  try { guard = require('./gh.js').guardGhArgs; } catch (err) { if (err && err.code === 'MODULE_NOT_FOUND') return; throw err; }
+  guard(args, opts);
+}
 
 /** Canonical column order for the Companion Repositories table. The first
  *  three are the #2209 shape and must keep their positions -- a legacy charter
@@ -662,7 +670,9 @@ function formatUnresolvedBoardFields(repo, resolution) {
 
 /** Default reader. Isolated so tests never touch the filesystem. */
 function defaultBoardConfigReader(entry) {
-  const raw = execFileSync('gh', ['api', `repos/${entry.repo}/contents/.gh-pmu.json`, '--jq', '.content'], {
+  const apiArgs = ['api', `repos/${entry.repo}/contents/.gh-pmu.json`, '--jq', '.content'];
+  guardGhArgs(apiArgs, { spawnFns: [execFileSync], source: 'companion-projects.js' });
+  const raw = execFileSync('gh', apiArgs, {
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: 15000,
     encoding: 'utf8'
@@ -672,6 +682,7 @@ function defaultBoardConfigReader(entry) {
 
 /** Default runner. Isolated so tests never touch the network. */
 function defaultReachabilityRunner(repo) {
+  guardGhArgs(['repo', 'view', repo, '--json', 'name'], { spawnFns: [execFileSync], source: 'companion-projects.js' });
   execFileSync('gh', ['repo', 'view', repo, '--json', 'name'], {
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: 15000

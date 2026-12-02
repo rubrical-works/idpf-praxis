@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * @description File bug and enhancement issues on the local board — one entry
  * or a batch — with the standard template (#3049). The single creation path
  * for `/bug`, `/enhancement` and `/code-review` Step 8.
@@ -199,7 +199,17 @@ function firstLine(err) {
 
 // ─── Filing ─────────────────────────────────────────────────
 
+// #4090: a mutating gh inside an idpf-implementer run is refused before it spawns.
+// gh.js ships only with enableGitHubWorkflow and this script ships without it, so
+// the guard is loaded at call time and skipped where gh.js is absent (#3669).
+function guardGhArgs(args, opts) {
+  let guard;
+  try { guard = require('./lib/gh.js').guardGhArgs; } catch (err) { if (err && err.code === 'MODULE_NOT_FOUND') return; throw err; }
+  guard(args, opts);
+}
+
 function defaultRunGh(args) {
+  guardGhArgs(args, { spawnFns: [execFileTimed], source: 'file-issue.js' });
   return execFileTimed('gh', args, { stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
@@ -569,5 +579,6 @@ module.exports = {
   fileQueue,
   renderDuplicateComment,
   applyScopeAdditions,
+  defaultRunGh,
   main,
 };

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * @description Shared epic-creation helper (#2408). Used by /add-story and
  * /split-story to create epics through a single, testable code path. Returns
  * the standard JSON envelope { ok, epicNumber, labelsVerified, branchAssigned,
@@ -30,6 +30,8 @@ const path = require('path');
 // Spawns bounded via lib/exec.js (#2469) — aliased to the original names
 // so call sites are unchanged.
 const { execFileTimed: execFileSync } = require('./lib/exec.js');
+// #4090: a mutating gh inside an idpf-implementer run is refused before it spawns.
+const { guardGhArgs } = require('./lib/gh.js');
 // #2599: assignee comes from the --assignee override, else a JS constant.
 // No configuration file is consulted (see lib/gh-pmu-config.js).
 const { resolveAssignee, DEFAULT_ASSIGNEE } = require('./lib/gh-pmu-config.js');
@@ -270,12 +272,14 @@ function createIssueReal({ theme, body, priority, assignee }) {
     // An explicitly configured but unresolvable login makes gh pmu exit 1
     // before the createIssue mutation. That error propagates out of here to
     // run(), which reports it — it is never caught and retried unassigned.
-    const raw = execFileSync('gh', buildCreateArgs({
+    const createArgs = buildCreateArgs({
       theme,
       priority,
       assignee: resolveAssignee(assignee),
       bodyFile: tmp
-    }), { encoding: 'utf-8' });
+    });
+    guardGhArgs(createArgs, { spawnFns: [execFileSync], source: 'create-epic.js' });
+    const raw = execFileSync('gh', createArgs, { encoding: 'utf-8' });
     const number = parseCreatedIssueNumber(raw);
     return { number, labels: null, rawOutput: raw };
   } finally {
@@ -285,9 +289,9 @@ function createIssueReal({ theme, body, priority, assignee }) {
 
 function verifyLabelsReal(number) {
   try {
-    const raw = execFileSync('gh', [
-      'pmu', 'view', String(number), '--json=labels'
-    ], { encoding: 'utf-8' });
+    const viewArgs = ['pmu', 'view', String(number), '--json=labels'];
+    guardGhArgs(viewArgs, { spawnFns: [execFileSync], source: 'create-epic.js' });
+    const raw = execFileSync('gh', viewArgs, { encoding: 'utf-8' });
     return JSON.parse(raw).labels || [];
   } catch (_e) {
     return [];
@@ -303,7 +307,9 @@ function currentBranchReal() {
 }
 
 function assignBranchReal(number, _branch) {
-  execFileSync('gh', ['pmu', 'move', String(number), '--branch', 'current'], {
+  const moveArgs = ['pmu', 'move', String(number), '--branch', 'current'];
+  guardGhArgs(moveArgs, { spawnFns: [execFileSync], source: 'create-epic.js' });
+  execFileSync('gh', moveArgs, {
     encoding: 'utf-8'
   });
   return { ok: true };

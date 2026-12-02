@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * framework-config.js — Read/validate/write helper for framework-config.json
  *
  * Purpose: Single entry point for all writers of framework-config.json. Every
@@ -64,6 +64,9 @@ const REVIEW_EXPANSION_BOUNDS = Object.freeze({ minimum: 1, maximum: 50 });
  */
 const DEFAULT_NONSTOP_FIX_ATTEMPTS = 2;
 const NONSTOP_FIX_ATTEMPT_BOUNDS = Object.freeze({ minimum: 1, maximum: 5 });
+// #4117: review fix cycles under --nonstop — one, as before, unless configured.
+const DEFAULT_NONSTOP_REVIEW_CYCLES = 2;
+const NONSTOP_REVIEW_CYCLE_BOUNDS = Object.freeze({ minimum: 1, maximum: 5 });
 const SCHEMA_REL_PATH = '.claude/metadata/framework-config.schema.json';
 
 let cachedValidator = null;
@@ -618,27 +621,48 @@ function resolveReviewExpansion(cwd = process.cwd()) {
  * @returns {{ attempts: number, source: 'project-config'|'default', ignored?: *, warning?: string }}
  */
 function resolveNonstopFixes(cwd = process.cwd()) {
-  const fallback = { attempts: DEFAULT_NONSTOP_FIX_ATTEMPTS, source: 'default' };
+  return resolveNonstopKey(cwd, { key: 'attempts', def: DEFAULT_NONSTOP_FIX_ATTEMPTS, bounds: NONSTOP_FIX_ATTEMPT_BOUNDS, unit: 'attempts' });
+}
+
+/**
+ * How many review fix cycles a `fail` buys under `/work --nonstop` (#4117):
+ * `nonstopFixes.reviewCycles`, default 2 (raised from 1 before release,
+ * #4117) — the Step 4g review and the
+ * Merge-Back Review Gate alike. A value distinct from `attempts`: that one
+ * counts Step 4f sweep fix attempts, this one review fix cycles. A default-mode
+ * run never reads it — a human is present at its STOP, so it keeps one cycle.
+ * Every invalid path resolves to the default, as resolveNonstopFixes() does.
+ *
+ * @param {string} [cwd] - Project root
+ * @returns {{ reviewCycles: number, source: 'project-config'|'default', ignored?: *, warning?: string }}
+ */
+function resolveNonstopReviewCycles(cwd = process.cwd()) {
+  return resolveNonstopKey(cwd, { key: 'reviewCycles', def: DEFAULT_NONSTOP_REVIEW_CYCLES, bounds: NONSTOP_REVIEW_CYCLE_BOUNDS, unit: 'review cycles' });
+}
+
+/** One `nonstopFixes` key, resolved by the shared rule (#4035, #4117). */
+function resolveNonstopKey(cwd, { key, def, bounds, unit }) {
+  const fallback = { [key]: def, source: 'default' };
   let config;
   try {
     config = read(cwd);
   } catch (err) {
     if (!fs.existsSync(path.join(cwd, CONFIG_FILENAME))) return fallback;
-    return { ...fallback, warning: `nonstopFixes resolved to the default (${DEFAULT_NONSTOP_FIX_ATTEMPTS} attempts): ${err.message}` };
+    return { ...fallback, warning: `nonstopFixes resolved to the default (${def} ${unit}): ${err.message}` };
   }
   const block = config && config.nonstopFixes;
   if (block === undefined) return fallback;
   if (!block || typeof block !== 'object' || Array.isArray(block)) {
-    return { ...fallback, ignored: block, warning: `nonstopFixes ${JSON.stringify(block)} is not an object; resolved to ${DEFAULT_NONSTOP_FIX_ATTEMPTS} attempts.` };
+    return { ...fallback, ignored: block, warning: `nonstopFixes ${JSON.stringify(block)} is not an object; resolved to ${def} ${unit}.` };
   }
-  const v = block.attempts;
+  const v = block[key];
   if (v === undefined) return fallback;
-  const { minimum, maximum } = NONSTOP_FIX_ATTEMPT_BOUNDS;
-  if (Number.isInteger(v) && v >= minimum && v <= maximum) return { attempts: v, source: 'project-config' };
+  const { minimum, maximum } = bounds;
+  if (Number.isInteger(v) && v >= minimum && v <= maximum) return { [key]: v, source: 'project-config' };
   return {
     ...fallback,
     ignored: v,
-    warning: `nonstopFixes.attempts ${JSON.stringify(v)} is not an integer from ${minimum} to ${maximum}; resolved to ${DEFAULT_NONSTOP_FIX_ATTEMPTS}.`,
+    warning: `nonstopFixes.${key} ${JSON.stringify(v)} is not an integer from ${minimum} to ${maximum}; resolved to ${def}.`,
   };
 }
 
@@ -931,8 +955,130 @@ function normalizeSuite(suite) {
   };
 }
 
+/** The values `/charter --ac-scope` accepts (#4164). */
+const AC_SCOPE_VALUES = Object.freeze(['paired', 'default']);
+
+/** The `scopedSelect` value naming test-runner.js's built-in per-AC selector (#4164). */
+const PAIRED_SCOPED_SELECT = 'paired';
+
+/** Harness ids whose merged-registry entry recommends `scopedSelect: "paired"`. */
+function pairingHarnessIds(registry) {
+  const ids = new Set();
+  for (const group of [registry && registry.languages, registry && registry.platforms]) {
+    for (const roles of Object.values(group || {})) {
+      for (const list of Object.values(roles || {})) {
+        for (const h of Array.isArray(list) ? list : []) {
+          if (h && h.scopedSelect === PAIRED_SCOPED_SELECT && typeof h.id === 'string') ids.add(h.id);
+        }
+      }
+    }
+  }
+  return ids;
+}
+
+/**
+ * `/charter --ac-scope paired|default` (#4164): set or remove the built-in
+ * per-AC selector on the declared suites, without re-running selection.
+ *
+ * `paired` writes `scopedSelect: "paired"` on every gate suite whose harness —
+ * the merged-registry entry with the suite's id — recommends it; a suite whose
+ * harness does not is left unchanged and named in `notSupported`. A suite
+ * declaring its own selector command keeps it (`ownSelector`): a project's
+ * command is its declaration, and replacing it would discard work the setter
+ * cannot restore. `default` removes `scopedSelect: "paired"` wherever it is, so
+ * the suite falls back to its `sweepSelect` selector, else its touched files;
+ * a selector command is never touched. A value-setter: a second run changes
+ * nothing. A `path`-mode suite with no `scoped.command` runs its paired tests
+ * appended to its `full` command; any other suite set to `paired` whose
+ * `scoped.command` carries no `{files}` placeholder is named in `warnings` —
+ * its paired selections fall back to the touched files until it does.
+ *
+ * Written through `updateKey` → `write`, so the result is schema-validated
+ * against the file as it is now; a config the schema rejects throws and
+ * nothing is written. `dryRun` reports the same result and writes nothing.
+ *
+ * @param {string} cwd - Project root
+ * @param {string} value - `paired` or `default`
+ * @param {{dryRun?: boolean, registry?: object}} [options] - `registry` is the
+ *   merged harness registry; absent, harness-registry.js loads it from `cwd`
+ * @returns {{ok: true, value: string, dryRun: boolean, written: boolean,
+ *   changed: {suiteId: string, from: string|null, to: string|null}[], unchanged: string[],
+ *   notSupported: string[], ownSelector: string[], manualOnly: string[], warnings: string[],
+ *   message?: string}|{ok: false, error: string}}
+ */
+function setAcScope(cwd, value, { dryRun = false, registry } = {}) {
+  if (!AC_SCOPE_VALUES.includes(value)) {
+    const what = value === undefined ? 'A missing value' : `An unrecognized value ${JSON.stringify(value)}`;
+    return { ok: false, error: `${what} for --ac-scope is rejected — the valid form is /charter --ac-scope paired|default.` };
+  }
+  const supported = pairingHarnessIds(registry || require('./harness-registry.js').loadMergedRegistry(cwd).merged);
+  const isPaired = (s) => s.scopedSelect === PAIRED_SCOPED_SELECT;
+
+  /** The suites with this setter's change applied, and the report of it. */
+  const plan = (config) => {
+    const result = { changed: [], unchanged: [], notSupported: [], ownSelector: [], manualOnly: [], warnings: [] };
+    const suites = config && config.testing && Array.isArray(config.testing.suites) ? config.testing.suites : [];
+    const next = suites.map((s) => {
+      if (!s || typeof s !== 'object') return s;
+      if (s.execution === 'manual-only') {
+        result.manualOnly.push(s.id);
+        return s;
+      }
+      if (value === 'default') {
+        if (!isPaired(s)) return s;
+        result.changed.push({ suiteId: s.id, from: PAIRED_SCOPED_SELECT, to: null });
+        const copy = { ...s };
+        delete copy.scopedSelect;
+        return copy;
+      }
+      if (isPaired(s)) {
+        result.unchanged.push(s.id);
+        return s;
+      }
+      if (typeof s.scopedSelect === 'string' && s.scopedSelect.trim() !== '') {
+        result.ownSelector.push(s.id);
+        return s;
+      }
+      if (!supported.has(s.id)) {
+        result.notSupported.push(s.id);
+        return s;
+      }
+      result.changed.push({ suiteId: s.id, from: null, to: PAIRED_SCOPED_SELECT });
+      // A path-mode suite with no command carries the paired tests on its full
+      // command (test-runner.js selectedTemplate); any other suite needs {files}.
+      const scoped = s.scoped || {};
+      const command = typeof scoped.command === 'string' ? scoped.command : null;
+      const appends = command === null && scoped.mode === 'path';
+      if (!appends && !(command || '').includes('{files}')) {
+        result.warnings.push(`Suite "${s.id}" has no scoped.command carrying {files}, so its paired selections fall back to the touched files until it does.`);
+      }
+      return { ...s, scopedSelect: PAIRED_SCOPED_SELECT };
+    });
+    return { result, suites, next };
+  };
+
+  const current = plan(read(cwd));
+  const base = { ok: true, value, dryRun: Boolean(dryRun), ...current.result };
+  if (current.suites.length === 0) {
+    return { ...base, written: false, message: 'No suite is declared in framework-config.json testing.suites[], so there is nothing to set.' };
+  }
+  if (dryRun || current.result.changed.length === 0) return { ...base, written: false };
+  // Applied to the file as it is now (#3063 item 2), validated by write().
+  let applied = current.result;
+  const written = updateKey(cwd, (fresh) => {
+    const p = plan(fresh);
+    applied = p.result;
+    if (p.result.changed.length === 0) return null;
+    return { ...fresh, testing: { ...fresh.testing, suites: p.next } };
+  });
+  return { ok: true, value, dryRun: false, ...applied, written };
+}
+
 module.exports = {
   read,
+  setAcScope,
+  AC_SCOPE_VALUES,
+  PAIRED_SCOPED_SELECT,
   resolveVerificationMode,
   resolveVerificationModeDetail,
   resolveVerificationCommands,
@@ -947,6 +1093,9 @@ module.exports = {
   resolveNonstopFixes,
   DEFAULT_NONSTOP_FIX_ATTEMPTS,
   NONSTOP_FIX_ATTEMPT_BOUNDS,
+  resolveNonstopReviewCycles,
+  DEFAULT_NONSTOP_REVIEW_CYCLES,
+  NONSTOP_REVIEW_CYCLE_BOUNDS,
   resolveReviewConcurrency,
   DEFAULT_REVIEW_AGENTS: DEFAULT_MAX_AGENTS,
   VERIFICATION_MODES,

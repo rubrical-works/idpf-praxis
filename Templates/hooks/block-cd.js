@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * block-cd.js
  *
  * PreToolUse hook that blocks working-directory changes in the Bash and
@@ -11,31 +11,281 @@
  * subdirectory silently corrupts all subsequent relative paths,
  * causing scripts and commands to fail with misleading errors.
  *
- * This hook reads tool_input.command, checks if it starts with a
- * cwd-changing command as a standalone command (not substring), and
- * returns a deny decision if matched.
+ * This hook reads tool_input.command, splits it into command segments
+ * (at unquoted separators, skipping heredoc bodies), and returns a deny
+ * decision when any segment's command word — past leading NAME=value
+ * assignments, reserved words and the command / builtin prefixes — is a
+ * cwd-changing command standing alone (not a substring) (#4119).
+ *
+ * One exception (#4178): a leading plain `cd <path>` whose target is already
+ * the session's cwd is stripped through `updatedInput` instead of denied —
+ * with no permissionDecision, so the rest still meets the permission rules.
  */
+
+const fs = require('fs');
+const path = require('path');
 
 const DENY_REASON =
   'The `cd` command is blocked because it silently changes the working directory for all subsequent shell calls, breaking relative paths. ' +
   'Use absolute paths instead (e.g., `ls /full/path/to/dir`), or pass the directory to the command directly (e.g., `git -C /path log`).';
 
+const SEPARATORS = ['&&', '||', ';', '|', '&', '(', ')', '\n'];
+
 /**
- * Check if a command string starts with a working-directory change as a
- * standalone command, in either shell the hook is registered for (#3017).
+ * Split a command line into the raw text of each command segment (#4119):
+ * at unquoted `;`, `&&`, `||`, `|`, `&`, `(`, `)`, newlines, and `{` / `}`
+ * standing as words. Quoted text, escapes and `${…}` stay inside their
+ * segment; `#` comments are dropped. The shell decides the rest: Bash
+ * escapes with `\`, and has heredocs (bodies dropped) and `(( … ))`
+ * arithmetic; PowerShell escapes with a backtick and reads `\` as a path
+ * character (`C:\; Set-Location x` is two commands). Vendored, not
+ * `gh.js` `splitShell`: `gh.js` ships only where `enableGitHubWorkflow` is on,
+ * and a hook requires only what every install has. Not a full shell parser.
+ * @param {string} command
+ * @param {'bash'|'powershell'} shell
+ * @returns {string[]}
+ */
+function splitSegments(command, shell) {
+  const s = String(command);
+  const bash = shell !== 'powershell';
+  const esc = bash ? '\\' : '`';
+  const segments = [];
+  let current = '';
+  const heredocs = [];
+  const atWordStart = () => current === '' || /\s/.test(current[current.length - 1]);
+  const endSegment = () => { segments.push(current); current = ''; };
+  let i = 0;
+  while (i < s.length) {
+    const c = s[i];
+    if (c === "'" || c === '"') {
+      let j = i + 1;
+      while (j < s.length && s[j] !== c) j += (c === '"' && s[j] === esc) ? 2 : 1;
+      current += s.slice(i, j + 1);
+      i = j + 1;
+      continue;
+    }
+    if (c === esc) { current += s.slice(i, i + 2); i += 2; continue; }
+    if (c === '$' && s[i + 1] === '{') {
+      const end = s.indexOf('}', i);
+      const j = end === -1 ? s.length : end + 1;
+      current += s.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (c === '#' && atWordStart()) {
+      while (i < s.length && s[i] !== '\n') i++;
+      continue;
+    }
+    // Arithmetic `$(( … ))` / `(( … ))` is one word: its `<<` is a shift, never a heredoc.
+    if (bash && (s.startsWith('$((', i) || (s.startsWith('((', i) && atWordStart()))) {
+      let j = i + (c === '$' ? 1 : 0);
+      let depth = 0;
+      do {
+        if (s[j] === '(') depth++;
+        else if (s[j] === ')') depth--;
+        j++;
+      } while (j < s.length && depth > 0);
+      current += s.slice(i, j);
+      i = j;
+      continue;
+    }
+    // A `<<<` here-string is one operator: never let its last two `<` read as a heredoc.
+    if (bash && s.startsWith('<<<', i)) { current += '<<<'; i += 3; continue; }
+    if (bash && s.startsWith('<<', i)) {
+      let j = i + 2;
+      const strip = s[j] === '-';
+      if (strip) j++;
+      while (s[j] === ' ' || s[j] === '\t') j++;
+      let delim = '';
+      if (s[j] === "'" || s[j] === '"') {
+        const end = s.indexOf(s[j], j + 1);
+        const k = end === -1 ? s.length : end;
+        delim = s.slice(j + 1, k);
+        j = k + 1;
+      } else {
+        while (j < s.length && !/[\s;&|()<>]/.test(s[j])) delim += s[j++];
+      }
+      if (delim) heredocs.push({ delim, strip });
+      current += ' ';
+      i = j;
+      continue;
+    }
+    if (c === '\n' && heredocs.length) {
+      endSegment();
+      i++;
+      for (const { delim, strip } of heredocs.splice(0)) {
+        while (i < s.length) {
+          const nl = s.indexOf('\n', i);
+          const end = nl === -1 ? s.length : nl;
+          const line = s.slice(i, end).replace(/\r$/, '');
+          i = end + 1;
+          if ((strip ? line.replace(/^\t+/, '') : line) === delim) break;
+        }
+      }
+      continue;
+    }
+    if ((c === '{' || c === '}') && atWordStart() && (i + 1 >= s.length || /[\s;]/.test(s[i + 1]))) {
+      endSegment();
+      i++;
+      continue;
+    }
+    const op = SEPARATORS.find((o) => s.startsWith(o, i));
+    if (op) { endSegment(); i += op.length; continue; }
+    current += c;
+    i++;
+  }
+  endSegment();
+  return segments;
+}
+
+/**
+ * Drop a segment's leading `NAME=value` words; a value may join quoted and
+ * unquoted parts (`W=".tmp-x"`, `A='two words'b`).
+ * @param {string} segment
+ * @returns {string}
+ */
+function stripAssignments(segment) {
+  let rest = segment;
+  for (;;) {
+    const name = /^\s*[A-Za-z_][A-Za-z0-9_]*=/.exec(rest);
+    if (!name) return rest;
+    let i = name[0].length;
+    while (i < rest.length && !/\s/.test(rest[i])) {
+      const c = rest[i];
+      if (c === "'" || c === '"') {
+        let j = i + 1;
+        while (j < rest.length && rest[j] !== c) j += (c === '"' && rest[j] === '\\') ? 2 : 1;
+        i = j + 1;
+      } else {
+        i += c === '\\' ? 2 : 1;
+      }
+    }
+    rest = rest.slice(i);
+  }
+}
+
+/**
+ * Check if a command line changes the working directory anywhere — at its
+ * start, after a separator, or behind leading `NAME=value` words (#4119) —
+ * in either shell the hook is registered for (#3017).
  * Matched case-insensitively — PowerShell names are case-insensitive.
  * Must match: cd, cd /, cd .., cd "path", cd ~, Set-Location, sl, chdir,
  *   Push-Location, pushd, and the space-less built-ins cd.. and cd\
  * Must NOT match: abcd, lcd, cdir, echo cd, Get-Location, slack
+ * `options.shell` picks how the line is read: `powershell` for the
+ * PowerShell tool, otherwise `bash` (the Bash tool, and the default).
+ * @param {string} command
+ * @param {{shell?: 'bash'|'powershell'}} [options]
+ * @returns {boolean}
  */
-function isCdCommand(command) {
-  const trimmed = command.trimStart();
+function isCdCommand(command, { shell = 'bash' } = {}) {
+  return splitSegments(command, shell).some((segment) => startsWithCd(stripLeadingWords(segment)));
+}
+
+// The shell each registered tool runs; any other tool name reads as Bash.
+const TOOL_SHELLS = { Bash: 'bash', PowerShell: 'powershell' };
+
+// Words that can stand before a command in its segment without being the
+// command: reserved words opening a body or condition, `!`, the `time`
+// reserved word (with its `-p`), and the `command` / `builtin` prefixes,
+// which still run the built-in `cd`.
+const LEADING_WORD = /^\s*(?:do|then|else|elif|if|while|until|!|time(?: -p)?|command|builtin)(?=\s)/;
+
+/**
+ * Drop a segment's leading `NAME=value` words and the reserved words and
+ * prefixes in LEADING_WORD, in any order, up to the command word.
+ * @param {string} segment
+ * @returns {string}
+ */
+function stripLeadingWords(segment) {
+  let rest = segment;
+  for (;;) {
+    const next = stripAssignments(rest);
+    const word = LEADING_WORD.exec(next);
+    if (!word) return next;
+    rest = next.slice(word[0].length);
+  }
+}
+
+/**
+ * Check if one command segment starts with a working-directory change as a
+ * standalone command.
+ * @param {string} segment
+ * @returns {boolean}
+ */
+function startsWithCd(segment) {
+  const trimmed = segment.trimStart();
   // A cwd-changing name at start, followed by end-of-string, whitespace, or shell operators
   if (/^(?:cd|chdir|sl|set-location|pushd|push-location)(?:\s|$|;|&|\|)/i.test(trimmed)) {
     return true;
   }
   // PowerShell's space-less built-ins: `cd..` and `cd\`
   return /^cd(?:\.\.|\\)/i.test(trimmed);
+}
+
+// A plain `cd <path>` alone in a segment, its target one literal word (#4178):
+// single-quoted, double-quoted with no expansion, or unquoted with no shell
+// metacharacter. Bash reads an unquoted `\` as an escape and a quoted `\$`,
+// `\``, `\"`, `\\` as one; PowerShell reads `\` as a path character, expands
+// `$` and escapes with a backtick inside double quotes.
+const PLAIN_CD = {
+  bash: /^\s*cd\s+('[^']*'|"(?:[^"$`\\]|\\(?![$`"\\\n]))*"|[^\s'"$`\\;&|<>(){}*?[\]~#-][^\s'"$`\\;&|<>(){}*?[\]~#]*)\s*$/,
+  powershell: /^\s*cd\s+('[^']*'|"[^"$`]*"|[^\s'"$`;&|<>(){}*?[\]~#-][^\s'"$`;&|<>(){}*?[\]~#]*)\s*$/i,
+};
+
+// The separators after which the rest runs exactly as it would after a
+// successful cd: `;`, `&&` and a newline. `||`, `|` and `&` change whether
+// or where the rest runs, so they are never stripped.
+const STRIPPABLE_SEPARATOR = /^(?:&&|;|\r?\n)\s*/;
+
+function defaultRealpath(p) {
+  try { return fs.realpathSync.native(p); } catch { return null; }
+}
+
+/**
+ * Resolve a cd target and the session cwd to comparable keys under the
+ * platform's path rules: an MSYS `/e/…` drive path read as `E:/…` on win32,
+ * realpath applied where both exist, case folded on win32.
+ * @returns {boolean} true when the target is the cwd
+ */
+function sameDirectory(target, cwd, { platform, realpath }) {
+  const win = platform === 'win32';
+  const p = win ? path.win32 : path.posix;
+  const drive = (s) => (win ? s.replace(/^\/([A-Za-z])(?=\/|$)/, '$1:') : s);
+  const resolvedCwd = p.resolve(drive(cwd));
+  const resolvedTarget = p.resolve(resolvedCwd, drive(target));
+  const realCwd = realpath(resolvedCwd);
+  const realTarget = realpath(resolvedTarget);
+  const [a, b] = realCwd && realTarget ? [realCwd, realTarget] : [resolvedCwd, resolvedTarget];
+  return win ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+/**
+ * The command with a leading no-op `cd` removed (#4178), or null when the
+ * command must be denied as before. Rewritten only when the first segment is
+ * a plain `cd <literal path>` resolving to `cwd`, the separator after it is
+ * `;`, `&&` or a newline, something follows, and nothing after it changes
+ * the working directory. Anything unresolvable — a missing cwd, an
+ * expansion, a quote the pattern cannot close — yields null (fail closed).
+ * @param {string} command
+ * @param {string} cwd - the hook input's cwd
+ * @param {{shell?: 'bash'|'powershell', platform?: string, realpath?: (p: string) => string|null}} [options]
+ * @returns {string|null}
+ */
+function noOpCdRewrite(command, cwd, { shell = 'bash', platform = process.platform, realpath = defaultRealpath } = {}) {
+  if (typeof command !== 'string' || typeof cwd !== 'string' || cwd === '') return null;
+  const [first] = splitSegments(command, shell);
+  if (!command.startsWith(first)) return null;
+  const match = PLAIN_CD[shell === 'powershell' ? 'powershell' : 'bash'].exec(first);
+  if (!match) return null;
+  const word = match[1];
+  const target = /^['"]/.test(word) ? word.slice(1, -1) : word;
+  if (target === '' || target.startsWith('-')) return null;
+  const separator = STRIPPABLE_SEPARATOR.exec(command.slice(first.length));
+  if (!separator) return null;
+  const rest = command.slice(first.length + separator[0].length);
+  if (rest.trim() === '' || isCdCommand(rest, { shell })) return null;
+  return sameDirectory(target, cwd, { platform, realpath }) ? rest : null;
 }
 
 // Heartbeat (#2917): records this hook's outcome under the project root for the
@@ -66,7 +316,23 @@ async function main() {
     return;
   }
 
-  if (isCdCommand(command)) {
+  const shell = TOOL_SHELLS[data.tool_name];
+  if (isCdCommand(command, { shell })) {
+    const rewritten = noOpCdRewrite(command, data.cwd, { shell });
+    if (rewritten !== null) {
+      // No permissionDecision (#4178): `allow` would skip the permission
+      // prompt for whatever follows the cd, so the rewritten command goes
+      // through the session's permission rules and mode unchanged.
+      const stripped = command.slice(0, command.length - rewritten.length).trim().replace(/\s*(?:&&|;)$/, '');
+      console.log(JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          updatedInput: { ...data.tool_input, command: rewritten },
+          additionalContext: `block-cd: removed the leading \`${stripped}\` — that directory is already the working directory, so the prefix is unnecessary; run the command without it.`,
+        },
+      }));
+      return;
+    }
     console.log(JSON.stringify({
       decision: 'block',
       reason: DENY_REASON
@@ -81,5 +347,5 @@ main().catch((err) => {
 });
 
 if (typeof module !== 'undefined') {
-  module.exports = { isCdCommand, DENY_REASON };
+  module.exports = { isCdCommand, noOpCdRewrite, DENY_REASON };
 }

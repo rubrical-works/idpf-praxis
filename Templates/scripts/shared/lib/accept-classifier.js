@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * @description Sort a review's Pass 2 findings for --accept (#3879): each needsUserInput finding is `accept` (applied through the Accept-suggestion path) or `hold` (asked through AskUserQuestion), with the reason. Shared by /review-issue Step 3c and /resolve-review Pass 2, so the two cannot disagree about which findings are held.
  * @checksum sha256:placeholder
  *

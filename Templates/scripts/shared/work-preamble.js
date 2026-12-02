@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * @description Consolidate deterministic setup for the /work command into a single script invocation. Replaces 7-9 sequential tool round-trips. Fetches issue metadata, validates state and labels, detects epic vs story vs branch tracker, checks branch assignment, and returns structured JSON envelope for LLM workflow routing.
  * @checksum sha256:placeholder
  *
@@ -34,6 +34,24 @@ const { buildRun, nextSteps, carryOwedTier1, memberTasks, memberBriefs, extractB
 // (tests observe the calls). A stale issue keeps its `reviewed` label (#4030).
 const reviewState = require('./review-state.js');
 const { evaluateBranchReviewGate } = require('./lib/branch-review-gate.js');
+// #4094: the worktree-exclusion preflight of a --concurrent plan.
+const { resolveSuites, worktreeExcludeWarnings } = require('./lib/test-runner.js');
+
+/**
+ * The project's resolved suites for the #4094 preflight: `options.resolveSuites()`
+ * when injected, else test-runner.js resolveSuites() at the working directory.
+ * A declaration that cannot be resolved checks nothing and says so: `error`.
+ *
+ * @returns {{suites: object[], error: string|null}}
+ */
+function resolveProjectSuites(options = {}) {
+  try {
+    const suites = options.resolveSuites ? options.resolveSuites() : resolveSuites(process.cwd()).suites;
+    return { suites: Array.isArray(suites) ? suites : [], error: null };
+  } catch (e) {
+    return { suites: [], error: e && e.message ? e.message : String(e) };
+  }
+}
 const { dirtyTrackerPaths } = require('./lib/merge-back-gate.js');
 
 /**
@@ -1160,8 +1178,15 @@ function trackerTreeDirtyWarning(raw) {
  * matchKeptWorktrees. Either read failing reads as none: a missing ledger
  * lists every wt/* worktree unmatched rather than skipping them.
  *
- * @param {number} tracker
- * @returns {Promise<{worktrees: object[], ledger: object|null}>}
+ * A tracker-rooted run also reads the selection run's ledger on the same
+ * tracker (`.tmp-concurrent-<tracker>-selection.json`, #4100), whether or not
+ * it has its own, so a worktree a halted selection run kept is matched and
+ * held, never planned as a fresh spawn. `ledgers` lists each ledger read with
+ * its key, its own first — a prune writes each back to the file it came from;
+ * `ledger` is their union and `ledgerKey` the first one's key.
+ *
+ * @param {number|string} tracker - the run key
+ * @returns {Promise<{worktrees: object[], ledger: object|null, ledgerKey: number|string, ledgers: Array<{key: number|string, ledger: object}>}>}
  */
 async function readResumeWorktreesFromDisk(tracker) {
   let worktrees = [];
@@ -1169,12 +1194,38 @@ async function readResumeWorktreesFromDisk(tracker) {
     const { stdout } = await execFileAsync('git', ['worktree', 'list', '--porcelain'], { cwd: process.cwd() });
     worktrees = parseWorktreeList(stdout);
   } catch (_e) { /* no worktrees readable */ }
-  let ledger = null;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(path.join(process.cwd(), `.tmp-concurrent-${tracker}.json`), 'utf8'));
-    if (parsed && Array.isArray(parsed.members)) ledger = parsed;
-  } catch (_e) { /* no ledger */ }
-  return { worktrees, ledger };
+  const readLedger = (key) => {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(process.cwd(), `.tmp-concurrent-${key}.json`), 'utf8'));
+      return parsed && Array.isArray(parsed.members) ? parsed : null;
+    } catch (_e) {
+      return null;
+    }
+  };
+  const keys = String(tracker).endsWith('-selection') ? [tracker] : [tracker, selectionRunKey(tracker)];
+  const ledgers = keys.map((key) => ({ key, ledger: readLedger(key) })).filter((l) => l.ledger);
+  return { worktrees, ledger: unionLedgers(ledgers), ledgerKey: ledgers.length ? ledgers[0].key : tracker, ledgers };
+}
+
+/**
+ * The union of several run ledgers (#4100), the first's fields kept and each
+ * worktree named once — the earlier ledger's entry wins. null when none.
+ * @param {Array<{key: number|string, ledger: object}>} ledgers
+ * @returns {object|null}
+ */
+function unionLedgers(ledgers) {
+  if (!ledgers.length) return null;
+  const seen = new Set();
+  const members = [];
+  for (const { ledger } of ledgers) {
+    for (const m of ledger.members || []) {
+      const at = m && m.worktreePath ? normalizeWorktreePath(m.worktreePath) : null;
+      if (at && seen.has(at)) continue;
+      if (at) seen.add(at);
+      members.push(m);
+    }
+  }
+  return { ...ledgers[0].ledger, members };
 }
 
 /**
@@ -1273,9 +1324,13 @@ function resolveRunBriefContext(root = process.cwd()) {
  *   `briefContext` (#3570) is the resolveRunBriefContext() result, injectable so a
  *   test never reads the real framework-config.json or specialist file — absent, it is resolved from disk;
  *   `deferStart` (#3846): `rolling-start` is the only step — nothing starts until the selection review gate has run;
- *   `readRunState` (#4068) reads an earlier rolling state file on the same key (null when absent), injectable for tests
+ *   `readRunState` (#4068) reads an earlier rolling state file on the same key (null when absent), injectable for tests;
+ *   `selection` (#4100): a selection run's members, recorded in the run state so its halt reports resume it with --issues
  */
-function buildConcurrentRun(plan, active, nonstop, { writeBrief = (p, text) => fs.writeFileSync(p, text), readRunState = readRunStateFromDisk, warnings = [], tracker, noReview = false, briefContext: injectedBriefContext, deferStart = false } = {}) {
+function buildConcurrentRun(plan, active, nonstop, { writeBrief = (p, text) => fs.writeFileSync(p, text), readRunState = readRunStateFromDisk, warnings = [], tracker, noReview = false, briefContext: injectedBriefContext, deferStart = false, selection = null } = {}) {
+  // #4100: a selection run records its members, so every halt it prints
+  // resumes it with /work --issues — its ledger is <tracker>-selection.
+  const selectionState = Array.isArray(selection) && selection.length ? { selection: [...selection] } : {};
   const members = {};
   const scopeOf = (n) => {
     const info = ((plan && plan.members) || []).find(m => m.number === n);
@@ -1315,7 +1370,7 @@ function buildConcurrentRun(plan, active, nonstop, { writeBrief = (p, text) => f
     const stateFile = `${rootDir}/.tmp-rolling-${tracker}.json`;
     const input = {
       layers: plan.layers || [], dependsOn: plan.dependsOn || {}, maxAgents: plan.maxAgents, members, tddChecklist,
-      root: process.cwd(), inlineBriefs, noReview, tail: (plan.tail || []).map(t => t.number), stateFile, ledgerFile, finishOnly: plan.finishOnly || [], briefContext, verificationMode,
+      root: process.cwd(), inlineBriefs, noReview, tail: (plan.tail || []).map(t => t.number), stateFile, ledgerFile, finishOnly: plan.finishOnly || [], briefContext, verificationMode, ...selectionState,
     };
     // #4068: the write below replaces an earlier run's state file on this
     // key, so the tier1 cleanup it still owed (pendingTier1) is reconciled
@@ -1370,7 +1425,7 @@ function buildConcurrentRun(plan, active, nonstop, { writeBrief = (p, text) => f
   // worktree creation decide after this plan is built, and a re-plan drops a
   // stopped or never-started member's later steps. A failed write leaves the
   // steps without re-plan instructions rather than naming a missing file.
-  const inputs = { plan, members, nonstop: !!nonstop, tddChecklist, root: process.cwd(), inlineBriefs, noReview, ledgerFile, briefContext, verificationMode };
+  const inputs = { plan, members, nonstop: !!nonstop, tddChecklist, root: process.cwd(), inlineBriefs, noReview, ledgerFile, briefContext, verificationMode, ...selectionState };
   let stateFile = `${rootDir}/.tmp-run-${tracker}.json`;
   try {
     writeBrief(stateFile, JSON.stringify(inputs, null, 2));
@@ -1393,11 +1448,12 @@ function buildConcurrentRun(plan, active, nonstop, { writeBrief = (p, text) => f
  *
  * @param {{active: object[], processingOrder: number[], dependencyGraph: object,
  *   runKey: number|string, nonstop: boolean, options: object, warnings: object[],
- *   deferStart?: boolean}} input - `deferStart` (#3846): `rolling-start` is the only
- *   step of a rolling run — nothing starts until the selection review gate has run
+ *   deferStart?: boolean, selection?: number[]}} input - `deferStart` (#3846): `rolling-start` is the only
+ *   step of a rolling run — nothing starts until the selection review gate has run;
+ *   `selection` (#4100): a selection run's members, for its halt reports' resume command
  * @returns {Promise<{concurrencyPlan: object, concurrentRun: object}>}
  */
-async function planConcurrentRun({ active, processingOrder, dependencyGraph, runKey, nonstop, options, warnings, deferStart = false }) {
+async function planConcurrentRun({ active, processingOrder, dependencyGraph, runKey, nonstop, options, warnings, deferStart = false, selection = null }) {
   // #3224: a member worktree starts from the tracker's HEAD only when the
   // WorktreeCreate hook is registered; absent (or unreadable settings),
   // the plan falls back to sequential. Injectable so tests read no disk.
@@ -1414,15 +1470,30 @@ async function planConcurrentRun({ active, processingOrder, dependencyGraph, run
   const logs = await (options.readResumeLogs || readResumeLogsFromGit)(numbers);
   const { merged } = classifyResume({ members: numbers, logs });
   const found = await (options.readResumeWorktrees || readResumeWorktreesFromDisk)(runKey);
+  // #4100: a tracker-rooted run reads the selection run's ledger on this
+  // tracker too — with or without its own — so a worktree a halted
+  // selection run kept is matched. Each ledger is pruned on its own and
+  // written back to the file it was read from; matching uses their union.
+  const sources = Array.isArray(found.ledgers)
+    ? found.ledgers.filter((l) => l && l.ledger)
+    : (found.ledger ? [{ key: found.ledgerKey !== undefined && found.ledgerKey !== null ? found.ledgerKey : runKey, ledger: found.ledger }] : []);
+  for (const s of sources.filter((l) => String(l.key) !== String(runKey))) {
+    warnings.push({ code: 'SELECTION_LEDGER_READ', message: `The selection run's ledger .tmp-concurrent-${s.key}.json was read beside this run's own${sources.some((l) => String(l.key) === String(runKey)) ? '' : ' (none was found)'}: the worktrees it records are matched and held. To resume that selection run itself, run /work --issues "<its members>" with the same flags.` });
+  }
   // #3350: drop ledger entries whose worktree is gone and whose member is
   // not active, before matching; a kept worktree's entry always stays.
-  const pruned = pruneRunLedger(found.ledger, { worktrees: found.worktrees, active: numbers });
-  if (pruned.dropped.length) {
+  const prunedSources = sources.map((s) => ({ key: s.key, ...pruneRunLedger(s.ledger, { worktrees: found.worktrees, active: numbers }) }));
+  const dropped = [];
+  for (const p of prunedSources.filter((x) => x.dropped.length)) {
     try {
-      (options.writeResumeLedger || writeResumeLedgerToDisk)(runKey, pruned.ledger);
+      (options.writeResumeLedger || writeResumeLedgerToDisk)(p.key, p.ledger);
     } catch (_e) { /* the in-memory prune still applies to this run */ }
-    warnings.push({ code: 'RUN_LEDGER_PRUNED', dropped: pruned.dropped, message: `Pruned ${pruned.dropped.length} run-ledger ${pruned.dropped.length === 1 ? 'entry' : 'entries'} with no worktree and no active member: ${pruned.dropped.map((n) => `#${n}`).join(', ')}.` });
+    dropped.push(...p.dropped);
   }
+  if (dropped.length) {
+    warnings.push({ code: 'RUN_LEDGER_PRUNED', dropped, message: `Pruned ${dropped.length} run-ledger ${dropped.length === 1 ? 'entry' : 'entries'} with no worktree and no active member: ${dropped.map((n) => `#${n}`).join(', ')}.` });
+  }
+  const pruned = { ledger: unionLedgers(prunedSources.map((p) => ({ key: p.key, ledger: p.ledger }))) };
   // #3714: a worktree that holds nothing — its branch on the tracker, its
   // tree clean — is reclaimable, recorded or not: reported apart from the
   // unmatched and kept ones, never held, and offered for teardown first.
@@ -1455,6 +1526,15 @@ async function planConcurrentRun({ active, processingOrder, dependencyGraph, run
     layer: (hook && typeof hook.layer === 'string') ? hook.layer : null,
     base: hookRegistered ? 'tracker tip' : 'sequential fallback'
   };
+  // #4094: before the first spawn, name each suite whose root-launched runs
+  // (the post-merge pass, Step 4f) would collect live member worktrees.
+  if (Array.isArray(concurrencyPlan.groups) && concurrencyPlan.groups.length > 0) {
+    const resolved = resolveProjectSuites(options);
+    if (resolved.error) {
+      warnings.push({ code: 'WORKTREE_EXCLUDE_UNCHECKED', message: `The project's suites could not be resolved (${resolved.error}), so no suite was checked for a worktreeExclude before the first spawn.` });
+    }
+    warnings.push(...worktreeExcludeWarnings(resolved.suites));
+  }
   const concurrentRun = buildConcurrentRun(concurrencyPlan, active, nonstop, {
     ...(options.writeBrief ? { writeBrief: options.writeBrief } : {}),
     ...(options.readRunState ? { readRunState: options.readRunState } : {}),
@@ -1462,7 +1542,8 @@ async function planConcurrentRun({ active, processingOrder, dependencyGraph, run
     warnings,
     tracker: runKey,
     noReview: !!options.noReview,
-    deferStart
+    deferStart,
+    selection
   });
   concurrencyPlan.reclaimable = reclaimable;
   // The offer comes before every other step, so no member is spawned first;
@@ -1541,7 +1622,7 @@ async function planSelection(results, tracker, options, warnings) {
   const dependencyGraph = { edges: dependencies.graph.edges, blockedBy: dependencies.graph.blockedBy, invalid: dependencies.graph.invalid };
   const planned = await planConcurrentRun({
     active, processingOrder: dependencies.order, dependencyGraph,
-    runKey: selectionRunKey(tracker), nonstop: !!options.nonstop, options, warnings, deferStart: true
+    runKey: selectionRunKey(tracker), nonstop: !!options.nonstop, options, warnings, deferStart: true, selection: dependencies.order
   });
   planned.concurrencyPlan.excluded = excluded;
   planned.concurrencyPlan.tracker = tracker;
@@ -2675,7 +2756,7 @@ function buildSchema() {
     context: {
       name: 'context',
       type: 'object',
-      description: 'Issue data (number, title, labels, body, state), branch/status data, unreviewed (true only under --unreviewed, #3537: the Review-State Gate is waived for this run; absent otherwise), implementation (#3882: how Step 3 implements — { path: "spawn"|"inline", reason: "default"|"inline-flag", notice, requests, verificationMode, specialistNotice }; on the spawn path requests holds one { issue, request, onReturn } per worked issue — the issue itself, or the sub-issue a default-mode epic or branch tracker works next, or every remaining one under --nonstop — each request an idpf-implementer worktree spawn naming its brief at .tmp-brief-<N>.md (inline when the write failed, warned BRIEF_WRITE_FAILED) and carrying no model; --inline gives path inline and no requests; absent when a --concurrent plan owns the run; a session with no Agent tool re-decides inline with concurrent-orchestration.js decideImplementationPath), type ("branch"/"epic"/"standard"), tracker number, framework config, sub-issues, skipped, and processing order. On an epic or branch tracker (#3128): processingOrder is a topological sort of the **Depends on:** graph with declaredOrder (the **Processing Order:** section, else ascending) breaking ties, and dependencyGraph { edges, blockedBy, invalid } carries the graph; a cycle fails the preamble with DEPENDENCY_CYCLE before any status move, and so — under --nonstop only — does a dependency on a skipped qa-required member (DEPENDS_ON_QA_REQUIRED; a warning otherwise). in_review/done members satisfy their dependents. With --concurrent on an epic or branch tracker (#3126): concurrencyPlan { maxAgents, source ("default"|"flag"), groups (number[][] in Processing Order, each at most maxAgents), tail ([{ number, cause, reason }]), members, noGroupReason, worktreeBase { registered, layer, base } } — worktreeBase is present in both cases (#3568): layer names the first settings layer registering the hook (project, project-local, user) or null, and base is "tracker tip" when registered, "sequential fallback" when not; zero groups, every member in the tail and a noGroupReason naming the hook when no settings layer (.claude/settings.json, .claude/settings.local.json, ~/.claude/settings.json) registers the WorktreeCreate hook worktree-create-hook.js; an unreadable or malformed layer warns WORKTREE_HOOK_SETTINGS_UNREADABLE and counts as absent (#3224) — and concurrentRun { steps, total, templates, tasks, specialistNotice } (#3129; specialistNotice, #3501, is the one specialist notice of the run for the parent to report — a string when no specialist was loaded, else null — on both schedules) — the parent\'s step sequence from concurrent-orchestration.js, a worktree spawn request on each group member\'s spawn step whose prompt names the member brief written to .tmp-brief-<N>.md at the root (request.briefPath; the brief is inline only when a write failed, warned BRIEF_WRITE_FAILED — #3280), and one task per member naming its group. A step carries either instruction text or, for the per-member gate steps (gate-tier1, gate-tier2, gate-tier3, gate-outcome), a template id and params: its instruction is templates[template] with each {{key}} replaced by params[key] (instructionOf in concurrent-orchestration.js, #3280). concurrentRun.schedule is "groups" (default --concurrent: fixed groups run to the end in one invocation — each next group follows the previous group\'s merge-back — with one STOP after the run report, a final summary step whose text names every group, each member\'s status and the tail; a hard stop halts with a halt step, #3846) or "rolling" (--nonstop --concurrent, #3274): steps are only what runs first, start names the members started, and stateFile (.tmp-rolling-<tracker>.json) holds the run state — after each member\'s merge-back, and after each batch\'s reports, run `node .claude/scripts/shared/lib/concurrent-orchestration.js next-steps --state <stateFile> [--merged N ...] [--passed N ...]` and execute the steps it prints, until done is true; a member the Review-State Gate stops, or whose worktree cannot be created, is reported with next-steps --stopped N / --not-started N[=<path>] and halts the run. Under "groups" stateFile (.tmp-run-<tracker>.json) holds the run\'s inputs: the review-state-gate and spawn steps name `node .claude/scripts/shared/lib/concurrent-orchestration.js replan --state <stateFile> --stopped N` / `--not-started N[=<path>]` — either halts the run (#3846) — and `replan --state <stateFile> --excluded N` drops a member the selection review gate excluded and carries on (#3269). --no-review turns every Tier 3 reviewer spawn into a review-skip step under --concurrent, and skips the sequential /work review otherwise (#3457); it applies in every mode and sets context.noReview. A resumed run (#3264): concurrencyPlan.finishOnly names members whose Refs #N commits reached the tracker through a merge — each gets a resume-finish step and its remaining steps, never a spawn; concurrencyPlan.held names members with a worktree kept from an earlier run (matched through the run ledger, concurrentRun.ledgerFile = .tmp-concurrent-<tracker>.json, which the record-spawn command in each spawn step onSpawned writes) and heldBehind what depends on them — warned KEPT_WORKTREE with the merge-back command; a wt/* worktree no ledger names is warned UNMATCHED_WORKTREE. A .tmp-wt-* worktree on a wt/* branch that holds nothing — its branch an ancestor of the tracker HEAD, its tree clean, untracked files included — is reclaimable whether the ledger records it or not (#3714): warned RECLAIMABLE_WORKTREE instead of UNMATCHED_WORKTREE or KEPT_WORKTREE, never held, listed in concurrencyPlan.reclaimable ([{ branch, worktreePath, issue, recorded }]), and offered by a reclaim-offer step ahead of every spawn whose accept command is merge-back-gate.js reclaim (decline runs nothing). With --concurrent on a selection (--issues, several #N, or --status — #3681) the batch envelope carries concurrencyPlan and concurrentRun at its top level, built the same way over the workable members (ok, not redirected) in selection order with **Depends on:** edges among them; concurrencyPlan adds tracker (the current branch\'s tracker, the merge-back target) and excluded ([{ number, reason, detail }]: reason "redirect" with the command, or the member\'s error code such as TREE_IN_BATCH). Its concurrentRun.steps open with one selection-review-gate step (step "2b-ii", members in plan order) before any spawn, naming the replan --excluded N command for a member the gate excludes (under the rolling schedule nothing starts before the gate: the only other step is rolling-start, which runs next-steps with --excluded N — #3846). Its state files are keyed <tracker>-selection (.tmp-concurrent-<tracker>-selection.json and the .tmp-run-/.tmp-rolling- files), never a tracker-rooted run\'s. Fewer than two workable members warns CONCURRENT_IGNORED, no open tracker warns CONCURRENT_NO_TRACKER — no plan either way, the members run sequentially; a **Depends on:** cycle among members fails the batch with DEPENDENCY_CYCLE; --nonstop --concurrent runs the rolling schedule as on an epic or branch tracker (#3846); NONSTOP_IGNORED is warned only when --nonstop meets a selection with no concurrent plan.'
+      description: 'Issue data (number, title, labels, body, state), branch/status data, unreviewed (true only under --unreviewed, #3537: the Review-State Gate is waived for this run; absent otherwise), implementation (#3882: how Step 3 implements — { path: "spawn"|"inline", reason: "default"|"inline-flag", notice, requests, verificationMode, specialistNotice }; on the spawn path requests holds one { issue, request, onReturn } per worked issue — the issue itself, or the sub-issue a default-mode epic or branch tracker works next, or every remaining one under --nonstop — each request an idpf-implementer worktree spawn naming its brief at .tmp-brief-<N>.md (inline when the write failed, warned BRIEF_WRITE_FAILED) and carrying no model; --inline gives path inline and no requests; absent when a --concurrent plan owns the run; a session with no Agent tool re-decides inline with concurrent-orchestration.js decideImplementationPath), type ("branch"/"epic"/"standard"), tracker number, framework config, sub-issues, skipped, and processing order. On an epic or branch tracker (#3128): processingOrder is a topological sort of the **Depends on:** graph with declaredOrder (the **Processing Order:** section, else ascending) breaking ties, and dependencyGraph { edges, blockedBy, invalid } carries the graph; a cycle fails the preamble with DEPENDENCY_CYCLE before any status move, and so — under --nonstop only — does a dependency on a skipped qa-required member (DEPENDS_ON_QA_REQUIRED; a warning otherwise). in_review/done members satisfy their dependents. With --concurrent on an epic or branch tracker (#3126): concurrencyPlan { maxAgents, source ("default"|"flag"), groups (number[][] in Processing Order, each at most maxAgents), tail ([{ number, cause, reason }]), members, noGroupReason, worktreeBase { registered, layer, base } } — worktreeBase is present in both cases (#3568): layer names the first settings layer registering the hook (project, project-local, user) or null, and base is "tracker tip" when registered, "sequential fallback" when not; zero groups, every member in the tail and a noGroupReason naming the hook when no settings layer (.claude/settings.json, .claude/settings.local.json, ~/.claude/settings.json) registers the WorktreeCreate hook worktree-create-hook.js; an unreadable or malformed layer warns WORKTREE_HOOK_SETTINGS_UNREADABLE and counts as absent (#3224) — and concurrentRun { steps, total, templates, tasks, specialistNotice } (#3129; specialistNotice, #3501, is the one specialist notice of the run for the parent to report — a string when no specialist was loaded, else null — on both schedules) — the parent\'s step sequence from concurrent-orchestration.js, a worktree spawn request on each group member\'s spawn step whose prompt names the member brief written to .tmp-brief-<N>.md at the root (request.briefPath; the brief is inline only when a write failed, warned BRIEF_WRITE_FAILED — #3280), and one task per member naming its group. A step carries either instruction text or, for the per-member gate steps (gate-tier1, gate-tier2, gate-tier3, gate-outcome), a template id and params: its instruction is templates[template] with each {{key}} replaced by params[key] (instructionOf in concurrent-orchestration.js, #3280). concurrentRun.schedule is "groups" (default --concurrent: fixed groups run to the end in one invocation — each next group follows the previous group\'s merge-back — with one STOP after the run report, a final summary step whose text names every group, each member\'s status and the tail; a hard stop halts with a halt step, #3846) or "rolling" (--nonstop --concurrent, #3274): steps are only what runs first, start names the members started, and stateFile (.tmp-rolling-<tracker>.json) holds the run state — after each member\'s merge-back, and after each batch\'s reports, run `node .claude/scripts/shared/lib/concurrent-orchestration.js next-steps --state <stateFile> [--merged N ...] [--passed N ...]` and execute the steps it prints, until done is true; a member the Review-State Gate stops, or whose worktree cannot be created, is reported with next-steps --stopped N / --not-started N[=<path>] and halts the run. Under "groups" stateFile (.tmp-run-<tracker>.json) holds the run\'s inputs: the review-state-gate and spawn steps name `node .claude/scripts/shared/lib/concurrent-orchestration.js replan --state <stateFile> --stopped N` / `--not-started N[=<path>]` — either halts the run (#3846) — and `replan --state <stateFile> --excluded N` drops a member the selection review gate excluded and carries on (#3269). --no-review turns every Tier 3 reviewer spawn into a review-skip step under --concurrent, and skips the sequential /work review otherwise (#3457); it applies in every mode and sets context.noReview. A resumed run (#3264): concurrencyPlan.finishOnly names members whose Refs #N commits reached the tracker through a merge — each gets a resume-finish step and its remaining steps, never a spawn; concurrencyPlan.held names members with a worktree kept from an earlier run (matched through the run ledger, concurrentRun.ledgerFile = .tmp-concurrent-<tracker>.json, which the record-spawn command in each spawn step onSpawned writes; a tracker-rooted run also reads the selection run\'s .tmp-concurrent-<tracker>-selection.json, with or without its own, warned SELECTION_LEDGER_READ — #4100) and heldBehind what depends on them — warned KEPT_WORKTREE with the merge-back command; a wt/* worktree no ledger names is warned UNMATCHED_WORKTREE. A .tmp-wt-* worktree on a wt/* branch that holds nothing — its branch an ancestor of the tracker HEAD, its tree clean, untracked files included — is reclaimable whether the ledger records it or not (#3714): warned RECLAIMABLE_WORKTREE instead of UNMATCHED_WORKTREE or KEPT_WORKTREE, never held, listed in concurrencyPlan.reclaimable ([{ branch, worktreePath, issue, recorded }]), and offered by a reclaim-offer step ahead of every spawn whose accept command is merge-back-gate.js reclaim (decline runs nothing). With --concurrent on a selection (--issues, several #N, or --status — #3681) the batch envelope carries concurrencyPlan and concurrentRun at its top level, built the same way over the workable members (ok, not redirected) in selection order with **Depends on:** edges among them; concurrencyPlan adds tracker (the current branch\'s tracker, the merge-back target) and excluded ([{ number, reason, detail }]: reason "redirect" with the command, or the member\'s error code such as TREE_IN_BATCH). Its concurrentRun.steps open with one selection-review-gate step (step "2b-ii", members in plan order) before any spawn, naming the replan --excluded N command for a member the gate excludes (under the rolling schedule nothing starts before the gate: the only other step is rolling-start, which runs next-steps with --excluded N — #3846). Its state files are keyed <tracker>-selection (.tmp-concurrent-<tracker>-selection.json and the .tmp-run-/.tmp-rolling- files), never a tracker-rooted run\'s; the run state records selection (its members, #4100), so every halt report resumes it with /work --issues "<members>" and each gate step passes --selection. Fewer than two workable members warns CONCURRENT_IGNORED, no open tracker warns CONCURRENT_NO_TRACKER — no plan either way, the members run sequentially; a **Depends on:** cycle among members fails the batch with DEPENDENCY_CYCLE; --nonstop --concurrent runs the rolling schedule as on an epic or branch tracker (#3846); NONSTOP_IGNORED is warned only when --nonstop meets a selection with no concurrent plan.'
     },
     gates: {
       name: 'gates',
@@ -2838,6 +2919,7 @@ module.exports = {
   runBatch,
   runStatus,
   selectionRunKey,
+  readResumeWorktreesFromDisk,
   resolveWorktreeHookFromDisk,
   execSafe,
   main

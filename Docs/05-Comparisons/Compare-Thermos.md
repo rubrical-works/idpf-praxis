@@ -40,7 +40,7 @@ There is no code: deduplication, overlap weighting and the line count are all le
 
 | Item | Where it lands | Effort |
 |---|---|---|
-| A `--diff [base]` mode reviewing only lines the branch adds or changes | New `/code-review` mode; needs its own manifest semantics | M |
+| ~~A `--diff [base]` mode reviewing only what the branch adds or changes~~ **Taken** (#3075, shipped by #3114): `/code-review --diff [<base>]` reviews the files changed since the merge-base, whole files under the manifest, with findings outside the changed lines tagged `pre-existing` rather than ignored | `/code-review --diff` | — |
 | A mechanical 1,000-line crossing check (before and after line counts) | Standard check, medium severity | S |
 | Developer-experience breakage (secrets, env vars, ports, required scripts) | Standard check or `--with devex` | S |
 | Feature-gate leak check | Same, or a Security criteria question | S |
@@ -49,7 +49,7 @@ There is no code: deduplication, overlap weighting and the line count are all le
 | The code-quality rubric (standards, approval bar, blockers) | A `--with quality` domain extension | M |
 | Two reviewers in parallel with overlap weighting | A `--deep` mode, formalizing how the 2026-10-17 lean audit was run by hand | L |
 
-IDPF's own per-diff review now exists in one place: the Merge-Back Review Gate of `/work --concurrent` runs a single independent reviewer (the `diff-review` skill) over each member's branch before it merges, never handed the implementer's summary. It is one reviewer, not two, and it gates a merge rather than auditing a branch after the fact — which is why Thermos's two-reviewer overlap weighting is listed above as something still to take rather than something IDPF has.
+IDPF now has per-diff review in two places. `/code-review --diff` scopes a whole-file review to the branch's changed files, the idea taken from Thermos's deep reviewer and credited in `THIRD-PARTY-NOTICES.md`. And the Merge-Back Review Gate of `/work --concurrent` runs a single independent reviewer (the `diff-review` skill) over each member's branch before it merges, never handed the implementer's summary. It is one reviewer, not two, and it gates a merge rather than auditing a branch after the fact — which is why Thermos's two-reviewer overlap weighting is listed above as something still to take rather than something IDPF has.
 
 ## What Would Not Transfer
 

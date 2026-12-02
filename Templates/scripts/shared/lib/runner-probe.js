@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * @description Runner-presence probe for the verification gates and the startup dependency check (#3012). Resolves the first token of a suite command on PATH — `where` on win32, `command -v` through `sh` elsewhere — without ever spawning the runner itself, and names the suites each missing runner would have served.
  * @checksum sha256:placeholder
  *
@@ -124,6 +124,20 @@ function probeSuites(suites, options = {}) {
 const SELECTOR_TIMEOUT_MS = 120000;
 
 /**
+ * A suite's working directory contained to the project root, or null when it
+ * resolves outside it. A suite `cwd` is config-declared and reaches a spawn,
+ * so it is contained before anything runs (#3880 review).
+ */
+function containedCwd(root, suiteCwd) {
+  const base = path.resolve(root);
+  const cwd = suiteCwd ? path.resolve(base, suiteCwd) : base;
+  const rel = path.relative(base, cwd);
+  // A parent segment, not a '..' prefix (#3892): '..cache/x' is in the root.
+  if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return null;
+  return cwd;
+}
+
+/**
  * Run one suite selector for `test-runner.js scoped` (#3880).
  *
  * The spawn lives here, beside the probe, so test-runner.js stays spawn-free.
@@ -137,14 +151,9 @@ const SELECTOR_TIMEOUT_MS = 120000;
  * @returns {{exitCode: number|null, stdout: string, spawnError?: string}}
  */
 function runSelectorCommand(run, { root = process.cwd(), exec = execTimed } = {}) {
-  // A suite `cwd` is config-declared and reaches a spawn: contain it to the
-  // root before anything runs (#3880 review). Refused, not thrown, so the
-  // plan falls back and names why.
-  const base = path.resolve(root);
-  const cwd = run.cwd ? path.resolve(base, run.cwd) : base;
-  const rel = path.relative(base, cwd);
-  // A parent segment, not a '..' prefix (#3892): '..cache/x' is in the root.
-  if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+  // Refused, not thrown, so the plan falls back and names why.
+  const cwd = containedCwd(root, run.cwd);
+  if (cwd === null) {
     return { exitCode: null, stdout: '', spawnError: `suite cwd ${JSON.stringify(run.cwd)} resolves outside the project root` };
   }
   try {
@@ -162,4 +171,81 @@ function runSelectorCommand(run, { root = process.cwd(), exec = execTimed } = {}
   }
 }
 
-module.exports = { probeRunner, probeSuites, runSelectorCommand, PROBE_TIMEOUT_MS, SELECTOR_TIMEOUT_MS };
+/** How long one sweep phase may run before it counts as failed (#4130). */
+const PHASE_TIMEOUT_MS = 60 * 60 * 1000;
+
+/**
+ * Run one sweep phase for `test-runner.js sweep` (#4130) — a suite's
+ * `prepare` or `full` command, through the shell form like a selector, under
+ * a phase-length timeout. The declared command reaches the shell unchanged,
+ * exactly as a selector's does — never wrapped, so a trailing `# comment` or
+ * an unquoted `)` means what the project wrote.
+ *
+ * stdout and stderr are captured together as `output` (stdout, then stderr),
+ * on success and failure alike. lib/exec.js returns only stdout from a passing
+ * run, so stderr goes to its own temporary file, passed as the child's fd 2,
+ * and is read back after the run; the file is removed either way. A refusal
+ * the shell prints itself (cmd.exe's "The command line is too long.") arrives
+ * there too, so `classifyRunResult()` sees it. Nothing is thrown: a non-zero
+ * exit is `{exitCode, output}`, a timeout or failed spawn `spawnError`, and a
+ * `cwd` outside the root is refused unrun. A stderr file that cannot be
+ * opened (a missing or unwritable temp directory) is a `spawnError` too, and
+ * the phase does not run — never a throw that would abort the sweep.
+ *
+ * @param {{command: string, cwd: string|null}} run - one phase of a sweepInvocations run
+ * @param {{root?: string, exec?: Function, tmpdir?: string}} [options] - `exec` replaces
+ *   execTimed and `tmpdir` the stderr file's directory (default `os.tmpdir()`) in tests
+ * @returns {{exitCode: number|null, output: string, spawnError?: string}}
+ */
+function runPhaseCommand(run, { root = process.cwd(), exec = execTimed, tmpdir } = {}) {
+  const cwd = containedCwd(root, run.cwd);
+  if (cwd === null) {
+    return { exitCode: null, output: '', spawnError: `suite cwd ${JSON.stringify(run.cwd)} resolves outside the project root` };
+  }
+  const fs = require('fs');
+  const os = require('os');
+  const crypto = require('crypto');
+  let stderrPath;
+  let stderrFd;
+  try {
+    stderrPath = path.join(tmpdir || os.tmpdir(), `idpf-phase-stderr-${crypto.randomBytes(6).toString('hex')}.log`);
+    stderrFd = fs.openSync(stderrPath, 'w+');
+  } catch (err) {
+    return { exitCode: null, output: '', spawnError: err.code || err.message };
+  }
+  const stderr = () => {
+    try {
+      return fs.readFileSync(stderrPath, 'utf8');
+    } catch {
+      return '';
+    }
+  };
+  try {
+    const stdout = exec(run.command, {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', stderrFd],
+      maxBuffer: 256 * 1024 * 1024,
+      timeout: PHASE_TIMEOUT_MS,
+    });
+    return { exitCode: 0, output: `${stdout || ''}${stderr()}` };
+  } catch (err) {
+    const output = `${err.stdout || ''}${stderr()}`;
+    if (Number.isInteger(err.status)) return { exitCode: err.status, output };
+    return { exitCode: null, output, spawnError: err.code || err.message };
+  } finally {
+    // Reached only after the open succeeded; cleanup never throws.
+    try {
+      fs.closeSync(stderrFd);
+    } catch {
+      // Already closed: nothing to release.
+    }
+    try {
+      fs.unlinkSync(stderrPath);
+    } catch {
+      // Already gone: nothing to clean.
+    }
+  }
+}
+
+module.exports = { probeRunner, probeSuites, runSelectorCommand, runPhaseCommand, PROBE_TIMEOUT_MS, SELECTOR_TIMEOUT_MS, PHASE_TIMEOUT_MS };

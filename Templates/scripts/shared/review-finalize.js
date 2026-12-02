@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * @description Consolidate all review cleanup into a single script call. Updates issue body metadata (review count, reviewed-by), formats and posts the review comment with findings, and assigns labels (reviewed/pending) to the reviewed issue only — never to its sub-issues (#2869).
  * @checksum sha256:placeholder
  *
@@ -15,7 +15,14 @@ const { execTimedAsync } = require('./lib/exec.js');
 const fs = require('fs');
 const path = require('path');
 
-const execAsync = execTimedAsync;
+// #4090: every gh command here runs through this one executor, which refuses
+// a mutation inside an idpf-implementer run before it spawns (a rejection,
+// as a failed spawn would be).
+const { guardGhCommand } = require('./lib/gh.js');
+async function execAsync(cmd, opts) {
+  guardGhCommand(cmd, { spawnFns: [execTimedAsync], source: 'review-finalize.js' });
+  return execTimedAsync(cmd, opts);
+}
 const EXEC_OPTS = { encoding: 'utf-8' };
 
 // ─── Shared Constants ───
@@ -1070,6 +1077,7 @@ module.exports = {
   loadAdvisoryCriteria,
   criterionNameKey,
   applyReviewLabel,
+  execSafe,
   checkReviewRecorded,
   checkFilesToModify,
   checkAcCoverage,

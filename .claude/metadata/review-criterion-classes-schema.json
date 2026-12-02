@@ -32,7 +32,7 @@
         },
         "blockComments": {
           "type": "array",
-          "description": "Block-comment syntax per extension: a cited line inside an open block, or beginning with `open`, is comment text.",
+          "description": "Block-comment syntax per extension: a cited line inside an open block, or opening or closing one, is comment text only when it carries no code outside the comment (`/* c */ f();` is code).",
           "items": {
             "type": "object", "required": ["open", "close", "extensions"], "additionalProperties": false,
             "properties": { "open": { "type": "string", "minLength": 1 }, "close": { "type": "string", "minLength": 1 }, "extensions": { "$ref": "#/properties/impact/$defs/extensions" } }

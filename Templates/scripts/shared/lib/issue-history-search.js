@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * @description Issue-history retrieval for the prior-art sweep: every term over every repository in one gh api graphql request (plus at most one narrowing follow-up when a term is over the cap), matched locally against title and stripped body. Exports searchIssueHistory(), buildRequest(), matchIssue() and main().
  * @checksum sha256:placeholder
  *
@@ -57,6 +57,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
+// #4090: a mutating gh inside an idpf-implementer run is refused before it spawns.
+const { guardGhArgs } = require('./gh.js');
 const { stripExcludedSections } = require('./prior-art-marker.js');
 
 /** Results read per search: GitHub's `first` limit. */
@@ -88,6 +90,7 @@ const monotonicNow = () => Number(process.hrtime.bigint() / 1000000n);
 /** Run gh; `opts.timeout` bounds this call, never above GH_TIMEOUT_MS. An injected `run(args, opts)` may ignore opts. */
 function defaultRun(args, opts = {}) {
   const requested = Number.isFinite(opts.timeout) && opts.timeout > 0 ? opts.timeout : GH_TIMEOUT_MS;
+  guardGhArgs(args, { spawnFns: [execFileSync], source: 'issue-history-search.js' });
   return execFileSync('gh', args, {
     encoding: 'utf8', maxBuffer: 512 * 1024 * 1024, timeout: Math.min(requested, GH_TIMEOUT_MS), stdio: ['ignore', 'pipe', 'pipe'],
   });

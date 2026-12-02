@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * @description Consolidate /resolve-review setup into a single script call. Parses review comments from the issue, extracts individual findings with severity and status, classifies each as auto-fixable or requiring user input, reports the issue's type so an epic can be expanded, and returns structured envelope for LLM-driven resolution.
  * @checksum sha256:placeholder
  *
@@ -226,6 +226,10 @@ function resolveCriterionId(f) {
 
 const ISSUE_TYPES = new Set(['bug', 'enhancement', 'story', 'epic', 'generic']);
 
+// preFinalize repairs the review itself already attempted and refused: a finding
+// of these kinds that reaches /resolve-review is user input (#3588, #4131).
+const REVIEW_REFUSED_KINDS = new Set(['test-ac', 'deployment-impact']);
+
 /**
  * Sort findings into passed / autoFixable / needsUserInput. The bucket is
  * decided by the shared repair data (`review-repair.js` `repairEntry`, #3544)
@@ -238,6 +242,9 @@ const ISSUE_TYPES = new Set(['bug', 'enhancement', 'story', 'epic', 'generic']);
  * finding that reaches /resolve-review was refused by the review's test-only
  * guard (`review-repair.js` `checkTestAc`), and Pass 1 cannot apply an AC — so
  * it is user input carrying `repair: { kind, description }`, like #3548's.
+ * The same holds for `deployment-impact` (#4131): such a finding survived the
+ * review's 2a-vi `applyDeploymentImpactRepair()`, which refused it
+ * (`already-present` or `unclassified`), and Pass 1 cannot write the line.
  *
  * @param {object[]} findings
  * @param {{ type?: string }} [ctx] - the issue type, when known, filters entries
@@ -259,8 +266,8 @@ function classifyFindings(findings, ctx = {}) {
     const entry = (f.status === 'fail' || f.status === 'warn') ? repairEntry(f.id, { type }) : null;
     if (f.status === 'pass' || f.status === 'skip') {
       passed.push(f);
-    } else if (entry && entry.preFinalize && entry.kind !== 'test-ac') {
-      // A deterministic repair (priority, Depends on, Deployment Impact).
+    } else if (entry && entry.preFinalize && !REVIEW_REFUSED_KINDS.has(entry.kind)) {
+      // A deterministic repair (priority, Depends on).
       autoFixable.push(f);
     } else if (entry) {
       // #3548: a content repair (preFinalize: false) needs content only the

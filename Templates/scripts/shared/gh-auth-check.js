@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * @description Verify at session startup that the authenticated GitHub token holds the scopes this project's gh pmu workflow actually needs. Required scopes are derived from .gh-pmu.json presence and content, never hardcoded. Read-only and advisory: it runs `gh auth status`, never a mutating command, and emits the `gh auth refresh` remediation as text rather than executing it.
  * @checksum sha256:placeholder
  *
@@ -12,6 +12,14 @@
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
+// #4090: a mutating gh inside an idpf-implementer run is refused before it spawns.
+// gh.js ships only with enableGitHubWorkflow and this script ships without it, so
+// the guard is loaded at call time and skipped where gh.js is absent (#3669).
+function guardGhArgs(args, opts) {
+  let guard;
+  try { guard = require('./lib/gh.js').guardGhArgs; } catch (err) { if (err && err.code === 'MODULE_NOT_FOUND') return; throw err; }
+  guard(args, opts);
+}
 
 /**
  * Exactly three states. Coarse on purpose — this is what a status row renders;
@@ -153,6 +161,7 @@ function buildRemediation(missing, envToken) {
  */
 function defaultRunner() {
   try {
+    guardGhArgs(['auth', 'status'], { spawnFns: [execFileSync], source: 'gh-auth-check.js' });
     const stdout = execFileSync('gh', ['auth', 'status'], {
       encoding: 'utf8',
       timeout: TIMEOUT_MS,

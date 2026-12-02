@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  *
  * File an issue into a COMPANION repository and onto that repository's own
  * project board (#2775).
@@ -44,6 +44,14 @@
 'use strict';
 
 const { execFileSync } = require('child_process');
+// #4090: a mutating gh inside an idpf-implementer run is refused before it spawns.
+// gh.js ships only with enableGitHubWorkflow and this script ships without it, so
+// the guard is loaded at call time and skipped where gh.js is absent (#3669).
+function guardGhArgs(args, opts) {
+  let guard;
+  try { guard = require('./lib/gh.js').guardGhArgs; } catch (err) { if (err && err.code === 'MODULE_NOT_FOUND') return; throw err; }
+  guard(args, opts);
+}
 
 /** `owner/number`, matching companion-projects.js BOARD_PATTERN. */
 const BOARD_PATTERN = /^[A-Za-z0-9._-]+\/\d+$/;
@@ -62,6 +70,7 @@ const GH_TIMEOUT_MS = 30000;
 
 /** Default runner. Isolated so tests never touch the network. */
 function defaultRunGh(args) {
+  guardGhArgs(args, { spawnFns: [execFileSync], source: 'file-companion-issue.js' });
   return execFileSync('gh', args, {
     stdio: ['ignore', 'pipe', 'pipe'],
     encoding: 'utf8',

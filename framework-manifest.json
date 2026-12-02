@@ -1,7 +1,7 @@
 {
   "$schema": "./.claude/scripts/framework/manifest-schema.json",
   "name": "IDPF Framework",
-  "version": "0.124.0",
+  "version": "0.125.0",
   "description": "Interactive Development Process Frameworks for AI-assisted software development",
   "consumerCompatibility": {
     "praxisHubManager": {
@@ -609,6 +609,7 @@
           "review-preamble.js",
           "review-state.js",
           "scope-drift-check.js",
+          "select-related-tests.js",
           "showcase-apply-decisions.js",
           "showcase-bundle.js",
           "showcase-resume.js",
@@ -768,6 +769,7 @@
           "pre-push",
           "block-cd.js",
           "shell-safety-hook.js",
+          "implementer-gh-guard.js",
           "ask-question-shape-hook.js",
           "task-phase-hook.js",
           "startup-hook.js",
@@ -797,6 +799,12 @@
         "event": "PreToolUse",
         "matcher": "Bash",
         "file": "shell-safety-hook.js",
+        "timeout": 5
+      },
+      {
+        "event": "PreToolUse",
+        "matcher": "Bash",
+        "file": "implementer-gh-guard.js",
         "timeout": 5
       },
       {
@@ -1108,6 +1116,11 @@
           "name": "issue-reviewer-result-schema",
           "source": ".claude/metadata/issue-reviewer-result-schema.json",
           "description": "JSON Schema (Draft 2020-12) for the result an idpf-issue-reviewer instance returns; validated by subagent-result.js before the parent uses it (#3499)"
+        },
+        {
+          "name": "issue-review-steps",
+          "source": ".claude/metadata/issue-review-steps.json",
+          "description": "The /review-issue Steps 1–3 step definition idpf-issue-reviewer reads instead of rules 09, 01, 02 and 05; generated from Reference/review-execution.md by build-issue-review-steps.js (#4113)"
         },
         {
           "name": "overwatch-signals",

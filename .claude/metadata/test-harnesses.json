@@ -9,9 +9,9 @@
   "languages": {
     "typescript": {
       "unit": [
-        { "id": "ts-vitest", "role": "unit", "name": "Vitest", "kind": "framework", "full": "npx vitest run", "scoped": { "mode": "path" } },
-        { "id": "ts-jest", "role": "unit", "name": "Jest", "kind": "framework", "full": "npx jest", "scoped": { "mode": "path" } },
-        { "id": "ts-node-test", "role": "unit", "name": "node --test", "kind": "framework", "full": "node --test", "scoped": { "mode": "path" } }
+        { "id": "ts-vitest", "role": "unit", "name": "Vitest", "kind": "framework", "full": "npx vitest run", "scoped": { "mode": "path" }, "scopedSelect": "paired" },
+        { "id": "ts-jest", "role": "unit", "name": "Jest", "kind": "framework", "full": "npx jest", "scoped": { "mode": "path" }, "scopedSelect": "paired" },
+        { "id": "ts-node-test", "role": "unit", "name": "node --test", "kind": "framework", "full": "node --test", "scoped": { "mode": "path" }, "scopedSelect": "paired" }
       ],
       "e2e": [
         { "id": "ts-playwright", "role": "e2e", "name": "Playwright", "kind": "framework", "full": "npx playwright test", "requires": [{"id": "@playwright/test", "kind": "package", "check": "npx playwright --version", "install": "npm install -D @playwright/test"}, {"id": "chromium", "kind": "browser", "check": "npx playwright install --dry-run chromium", "install": "npx playwright install chromium"}], "sweep": false, "scoped": { "mode": "path" } },
@@ -27,9 +27,9 @@
     },
     "javascript": {
       "unit": [
-        { "id": "js-vitest", "role": "unit", "name": "Vitest", "kind": "framework", "full": "npx vitest run", "scoped": { "mode": "path" } },
-        { "id": "js-jest", "role": "unit", "name": "Jest", "kind": "framework", "full": "npx jest", "scoped": { "mode": "path" } },
-        { "id": "js-node-test", "role": "unit", "name": "node --test", "kind": "framework", "full": "node --test", "scoped": { "mode": "path" } }
+        { "id": "js-vitest", "role": "unit", "name": "Vitest", "kind": "framework", "full": "npx vitest run", "scoped": { "mode": "path" }, "scopedSelect": "paired" },
+        { "id": "js-jest", "role": "unit", "name": "Jest", "kind": "framework", "full": "npx jest", "scoped": { "mode": "path" }, "scopedSelect": "paired" },
+        { "id": "js-node-test", "role": "unit", "name": "node --test", "kind": "framework", "full": "node --test", "scoped": { "mode": "path" }, "scopedSelect": "paired" }
       ],
       "e2e": [
         { "id": "js-playwright", "role": "e2e", "name": "Playwright", "kind": "framework", "full": "npx playwright test", "requires": [{"id": "@playwright/test", "kind": "package", "check": "npx playwright --version", "install": "npm install -D @playwright/test"}, {"id": "chromium", "kind": "browser", "check": "npx playwright install --dry-run chromium", "install": "npx playwright install chromium"}], "sweep": false, "scoped": { "mode": "path" } },
@@ -41,7 +41,7 @@
     },
     "python": {
       "unit": [
-        { "id": "py-pytest", "role": "unit", "name": "pytest", "kind": "framework", "full": "pytest -q", "scoped": { "mode": "path" } },
+        { "id": "py-pytest", "role": "unit", "name": "pytest", "kind": "framework", "full": "pytest -q", "scoped": { "mode": "path" }, "scopedSelect": "paired" },
         { "id": "py-unittest", "role": "unit", "name": "unittest", "kind": "framework", "full": "python -m unittest discover", "scoped": { "mode": "none" } }
       ],
       "e2e": [

@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * worktree-links.js — Hub link recreation in worktrees, and the platform
  * link/unlink helpers teardown shares (#3123, PRD Concurrent-Work Story 1.6)
  *
@@ -26,6 +26,11 @@
  * is readable — reported, never silent. A relative `frameworkPath` that is
  * itself a link in the checkout joins them (#3195), or `{frameworkPath}`
  * resolves to nothing inside the worktree.
+ *
+ * THE HUB-LINKED SET (#4088) is wider: those candidates plus every
+ * `deploymentFiles` entry declaring `deploymentMode: "symlinked"`.
+ * `hubLinkedPaths` names the paths a write would carry through a link into
+ * the shared hub, so the review criterion and the merge-back gate refuse them.
  *
  * TWO THINGS ARE DELIBERATELY ABSENT. No `node_modules` link: worktrees sit
  * under the project root, so Node's upward lookup reaches the parent's, and
@@ -92,9 +97,52 @@ function linkCandidates(manifest) {
   if (d.scripts && typeof d.scripts === 'object') {
     for (const v of Object.values(d.scripts)) if (v && typeof v === 'object') push(v.target);
   }
-  const uniq = [...new Set(targets)];
-  const top = uniq.filter((t) => !uniq.some((o) => o !== t && t.startsWith(`${o}/`)));
+  const top = topLevel(targets);
   return top.length > 0 ? top : [...DEFAULT_CANDIDATES];
+}
+
+/** Keep only the top-level entries: one nested under another is covered by it. */
+function topLevel(paths) {
+  const uniq = [...new Set(paths)];
+  return uniq.filter((t) => !uniq.some((o) => o !== t && t.startsWith(`${o}/`)));
+}
+
+/**
+ * The targets `deploymentFiles` declares `deploymentMode: "symlinked"`, at the
+ * top level or one level down (as `scripts.shared` nests).
+ */
+function declaredSymlinkedTargets(manifest) {
+  const d = manifest && manifest.deploymentFiles;
+  if (!d || typeof d !== 'object') return [];
+  const out = [];
+  const visit = (entry) => {
+    if (entry && typeof entry === 'object' && !Array.isArray(entry)
+      && entry.deploymentMode === 'symlinked' && typeof entry.target === 'string' && entry.target.trim() !== '') {
+      out.push(norm(entry.target));
+    }
+  };
+  for (const entry of Object.values(d)) {
+    visit(entry);
+    if (entry && typeof entry === 'object' && !Array.isArray(entry)) for (const inner of Object.values(entry)) visit(inner);
+  }
+  return out;
+}
+
+/**
+ * The hub-linked set (#4088): every directory a Praxis Hub Manager project
+ * holds as a link into the shared hub, so a write under it is a write to the
+ * hub. The link candidates `linkCandidates` reads, plus every
+ * `deploymentFiles` entry declaring `deploymentMode: "symlinked"` (the agents
+ * folder today) — read from the declaration, so a directory newly declared
+ * there is covered with no code change. Wider than `linkCandidates` on
+ * purpose: that list is what a worktree recreates and teardown unlinks, and is
+ * left as it is.
+ *
+ * @param {object|null} manifest
+ * @returns {string[]} Normalized relative paths, nested entries folded.
+ */
+function hubLinkedCandidates(manifest) {
+  return topLevel([...linkCandidates(manifest), ...declaredSymlinkedTargets(manifest)]);
 }
 
 /**
@@ -207,6 +255,62 @@ function detectLayout({ root, platform = process.platform }) {
 }
 
 /**
+ * Which of `paths` would be written through a hub link (#4088). Only a
+ * Praxis Hub Manager layout has hub links; in a self-hosted layout (this
+ * repository, where these paths are authored) the set is empty and nothing
+ * is a hit. Comparison is case-insensitive on win32.
+ *
+ * @param {{root: string, paths?: string[], platform?: string}} input
+ * @returns {{layout: string, source: string, reason: string, hubLinked: string[],
+ *   hits: Array<{path: string, linkedDir: string}>}}
+ */
+function hubLinkedPaths({ root, paths = [], platform = process.platform }) {
+  const detected = detectLayout({ root, platform });
+  const out = { layout: detected.layout, source: detected.source, reason: detected.reason, hubLinked: [], hits: [] };
+  if (detected.layout !== 'phm') return out;
+  const config = readConfig(root);
+  out.hubLinked = foldFrameworkPathCandidate(
+    hubLinkedCandidates(readManifest(root, config)), frameworkPathCandidate({ root, config }), { platform },
+  );
+  const key = platform === 'win32' ? (p) => p.toLowerCase() : (p) => p;
+  for (const p of paths) {
+    const rel = norm(p);
+    const linkedDir = out.hubLinked.find((d) => key(rel) === key(d) || key(rel).startsWith(`${key(d)}/`));
+    if (linkedDir) out.hits.push({ path: rel, linkedDir });
+  }
+  return out;
+}
+
+/**
+ * Back the `hub-linked-scope` review criterion (#4088): does the issue's
+ * authored `Files to modify:` declaration name a path under a hub link? The
+ * declaration is parsed by `scope-drift-check.js` `parseDeclaredScope` (its
+ * `authoredPaths`), never re-parsed here; required lazily so the worktree
+ * hooks that load this module do not load the drift gate.
+ *
+ * @param {{root: string, body: string, platform?: string}} input
+ * @returns {{status: 'pass'|'fail', layout: string, hits: Array<{path: string, linkedDir: string}>, evidence: string}}
+ */
+function checkHubLinkedScope({ root, body, platform = process.platform }) {
+  const { parseDeclaredScope } = require('../scope-drift-check.js');
+  const declared = parseDeclaredScope(typeof body === 'string' ? body : '').authoredPaths || [];
+  const r = hubLinkedPaths({ root, paths: declared, platform });
+  const base = { layout: r.layout, hits: r.hits };
+  if (r.layout !== 'phm') {
+    return { ...base, status: 'pass', evidence: `${r.layout} layout (${r.reason}): no hub links, so no declared path writes into the hub` };
+  }
+  if (r.hits.length === 0) {
+    return { ...base, status: 'pass', evidence: `Praxis Hub Manager layout: none of ${declared.length} declared path(s) is under a hub link (${r.hubLinked.join(', ')})` };
+  }
+  const named = r.hits.map((h) => `\`${h.path}\` (under \`${h.linkedDir}\`)`).join(', ');
+  return {
+    ...base,
+    status: 'fail',
+    evidence: `Files to modify names hub-linked path(s): ${named}. Each is a link into the shared Praxis Hub Manager hub, so a local edit writes into every project's framework. File the change upstream instead (a companion filing: /bug --target or /enhancement --target) and drop the path from this issue's local work.`,
+  };
+}
+
+/**
  * Create a directory link: a junction on win32 (no elevation), a `dir`
  * symlink elsewhere. `fsImpl` and `platform` are injectable so both branches
  * are testable on one host.
@@ -302,9 +406,54 @@ function recreateLinks({ root, worktree, platform = process.platform, fsImpl = f
   return out;
 }
 
+/**
+ * CLI: `node worktree-links.js hub-linked-scope [--root DIR] [--body-file F]`
+ * — the issue body on stdin unless `--body-file` names it; prints the
+ * checkHubLinkedScope result as JSON. Exit 0 on a result; 2 with a JSON
+ * `{ok: false, error}` on bad usage, unreadable input or a failed check, so
+ * the review criterion always gets a status or a named error, never a stack.
+ */
+const CLI_USAGE = 'node worktree-links.js hub-linked-scope [--root DIR] [--body-file F] (body on stdin)';
+
+function main(argv = process.argv.slice(2)) {
+  const fail = (error) => {
+    process.stdout.write(JSON.stringify({ ok: false, error, usage: CLI_USAGE }, null, 2) + '\n');
+    return 2;
+  };
+  const [sub, ...rest] = argv;
+  if (sub !== 'hub-linked-scope') return fail(`unknown subcommand: ${sub === undefined ? '(none)' : sub}`);
+  const opts = {};
+  for (let i = 0; i < rest.length; i++) {
+    const name = rest[i];
+    if (name !== '--root' && name !== '--body-file') return fail(`unexpected argument: ${name}`);
+    const value = rest[i + 1];
+    if (value === undefined || value.startsWith('--')) return fail(`${name} requires a value`);
+    opts[name] = value;
+    i++;
+  }
+  let body;
+  try {
+    body = opts['--body-file'] ? fs.readFileSync(opts['--body-file'], 'utf8') : fs.readFileSync(0, 'utf8');
+  } catch (err) {
+    return fail(`cannot read the issue body from ${opts['--body-file'] || 'stdin'}: ${err.message}`);
+  }
+  try {
+    const root = path.resolve(opts['--root'] || process.cwd());
+    process.stdout.write(JSON.stringify(checkHubLinkedScope({ root, body }), null, 2) + '\n');
+  } catch (err) {
+    return fail(`hub-linked-scope check failed: ${err && err.message ? err.message : String(err)}`);
+  }
+  return 0;
+}
+
+if (require.main === module) process.exitCode = main();
+
 module.exports = {
   DEFAULT_CANDIDATES,
+  checkHubLinkedScope,
   linkCandidates,
+  hubLinkedCandidates,
+  hubLinkedPaths,
   frameworkPathCandidate,
   foldFrameworkPathCandidate,
   readParentLinks,

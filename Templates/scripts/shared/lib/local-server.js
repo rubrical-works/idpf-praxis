@@ -1,5 +1,5 @@
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  *
  * Shared 127.0.0.1 server infrastructure used by /mockups --serve (#2377) and
  * /design-system --showcase (#2429, Story 1.1). Provides:
@@ -20,6 +20,7 @@
 
 'use strict';
 
+const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const { spawn } = require('child_process');
@@ -273,6 +274,68 @@ function resolveSafe(root, urlPath) {
   return resolved;
 }
 
+// realpathSync.native expands Windows 8.3 short names the same way on both
+// sides of the comparison; the JS fallback is used where native is absent.
+const realpath = fs.realpathSync.native || fs.realpathSync;
+
+function isPresent(p) {
+  try {
+    fs.lstatSync(p);
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
+function isInside(rootReal, candidate) {
+  const rel = path.relative(rootReal, candidate);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+/**
+ * resolveSafe plus a real-path containment check (#4079).
+ *
+ * resolveSafe is lexical: a symlink or junction inside the served root whose
+ * target is outside it passes, because its URL path is inside the root, and
+ * every server here reads files with fs.stat / createReadStream, which follow
+ * links. This resolves the nearest existing ancestor of the lexical path
+ * (the path itself when it exists) with realpath and requires it to lie
+ * inside realpath(root). A path that does not exist yet is judged by the
+ * ancestor it would be created under, so a missing file under an escaping
+ * link is refused too, while an ordinary missing file stays a 404.
+ *
+ * @param {string} root Served root directory
+ * @param {string} urlPath Raw request path
+ * @returns {string|null} The lexical absolute path (as resolveSafe returns it),
+ *   or null when unsafe, undecodable, or really located outside the root
+ */
+function resolveSafeReal(root, urlPath) {
+  const resolved = resolveSafe(root, urlPath);
+  if (resolved === null) return null;
+
+  let rootReal;
+  try {
+    rootReal = realpath(path.resolve(root));
+  } catch (_e) {
+    return null; // the root itself cannot be resolved — refuse, never guess
+  }
+
+  let probe = resolved;
+  for (;;) {
+    try {
+      return isInside(rootReal, realpath(probe)) ? resolved : null;
+    } catch (e) {
+      if (e && e.code !== 'ENOENT' && e.code !== 'ENOTDIR') return null;
+      // An entry that exists but cannot be resolved is a dangling link:
+      // its target is unknown, so it is refused rather than judged by its parent.
+      if (isPresent(probe)) return null;
+      const parent = path.dirname(probe);
+      if (parent === probe) return null;
+      probe = parent;
+    }
+  }
+}
+
 /**
  * Whether a Host header points at loopback.
  *
@@ -319,6 +382,7 @@ module.exports = {
   openBrowserCrossPlatform,
   attachGracefulShutdown,
   resolveSafe,
+  resolveSafeReal,
   decodePathname,
   isLoopbackHost,
   // exposed for tests / introspection

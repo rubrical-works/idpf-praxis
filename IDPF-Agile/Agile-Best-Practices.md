@@ -1,5 +1,5 @@
 # Agile-Driven Development Framework - Best Practices
-**Version:** v0.124.0
+**Version:** v0.125.0
 **Module:** Best Practices (loaded on-demand)
 ## Story Writing
 ### DO

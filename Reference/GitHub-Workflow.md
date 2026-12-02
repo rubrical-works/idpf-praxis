@@ -1,5 +1,5 @@
 # GitHub Workflow Integration
-**Version:** v0.124.0
+**Version:** v0.125.0
 **Source:** Reference/GitHub-Workflow.md
 Configures Claude to manage GitHub issues during development sessions. Reasoning: `{frameworkPath}/Reference/GitHub-Workflow-Rationale.md` (not auto-loaded).
 ## Project Configuration
@@ -65,6 +65,9 @@ Report: "Reopened branch tracker for [branch-name]. You can now add issues with 
 3. Wait for review/approval
 4. Merge via PR (never direct push)
 Blocked: `git push origin main` ("Use PR to merge to main"), `git merge main` on main, any direct commit to main. Allowed: push to release/patch/hotfix branches, PRs to main, merging PRs after approval.
+## Worktree Teardown
+Remove a framework worktree only with `node .claude/scripts/shared/lib/worktree-teardown.js --root . --worktree <path>` (unlinks first, then `git worktree remove` without `--force`). **Never `git worktree remove` (with or without `--force`) or `rm -rf` on one:** both delete through its junctions/symlinks, emptying the hub or the parent checkout's `node_modules` — on every platform.
+**When the script refuses** (a worktree registered to another repository, or outside the project root): unlink every junction/symlink inside it without descending into one; verify none remain and every link target still exists; then `git worktree remove <path>` without `--force`. If git refuses, STOP — never force. Where `shell-safety-hook.js` blocks that last step (a `.tmp-wt-*` target), show the verification and hand the command to the user to run as `! <command>`; never work around the hook.
 ## Error Recovery
 **"terms not accepted" Error:**
 1. The error output contains the full terms text -- display it to the user

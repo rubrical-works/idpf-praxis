@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  *
  * Line-ending normalization for issue and comment bodies (#3064).
  *

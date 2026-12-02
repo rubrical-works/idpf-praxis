@@ -1,22 +1,28 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
- * @description Mechanics for `/nonstop-config` (#4042): show and set
+ * @framework-script 0.125.0
+ * @description Mechanics for `/nonstop-config` (#4042, #4117): show and set
  *   `framework-config.json` → `nonstopFixes.attempts`, the per-failure fix-attempt
- *   limit `/work --nonstop` uses before it halts (#4035).
+ *   limit `/work --nonstop` uses before it halts (#4035), and
+ *   `nonstopFixes.reviewCycles`, the review fix-cycle limit under `--nonstop`.
  * @checksum sha256:placeholder
  *
  * This script is provided by the framework and may be updated.
  * Do not modify directly — changes will be overwritten on hub update.
  *
- * Usage: node .claude/scripts/shared/nonstop-config.js [--attempts N | --reset] [--help]
+ * Usage: node .claude/scripts/shared/nonstop-config.js [--attempts N] [--review-cycles N] | [--reset] [--help]
  *
- * READ THROUGH THE RESOLVER, WRITE THROUGH THE HELPER. The value reported is
- * always `resolveNonstopFixes()`'s, so this command and `/work --nonstop` can
- * never disagree about what a stored value means; every write goes through
- * `framework-config.js` `write()`, which validates the whole config against the
- * schema and leaves every other key as it found it.
+ * READ THROUGH THE RESOLVER, WRITE THROUGH THE HELPER. The values reported are
+ * always `resolveNonstopFixes()`'s and `resolveNonstopReviewCycles()`'s, so
+ * this command and `/work --nonstop` can never disagree about what a stored
+ * value means; every write goes through `framework-config.js` `write()`, which
+ * validates the whole config against the schema and leaves every other key as
+ * it found it.
+ *
+ * TWO LIMITS, KEPT DISTINCT. `attempts` counts Step 4f sweep fix attempts;
+ * `reviewCycles` counts review fix cycles (Step 4g and the Merge-Back Review
+ * Gate). Each has its own flag, its own source and its own warning.
  *
  * THE LOAD-BEARING FIELD IS `changed`. The script cannot prompt, so the command
  * spec offers a commit of `framework-config.json` exactly when `changed` is
@@ -40,43 +46,55 @@ const { helpEnvelope } = require('./lib/command-args.js');
 const COMMAND = 'nonstop-config';
 const CONFIG_FILE = 'framework-config.json';
 
+/** The settable keys: flag, `nonstopFixes` key and bounds (#4117). */
+const KEYS = Object.freeze([
+  Object.freeze({ flag: '--attempts', key: 'attempts', bounds: () => cfgHelper.NONSTOP_FIX_ATTEMPT_BOUNDS }),
+  Object.freeze({ flag: '--review-cycles', key: 'reviewCycles', bounds: () => cfgHelper.NONSTOP_REVIEW_CYCLE_BOUNDS }),
+]);
+
 /**
  * Parse the command's arguments.
  *
  * `--help` wins over everything, including an invalid value: the likeliest
- * reason to type it is not knowing the valid range.
+ * reason to type it is not knowing the valid range. `value` is the
+ * `--attempts` value (null when not given), `reviewCycles` the
+ * `--review-cycles` value; either or both make the mode `set`.
  *
  * @param {string[]} argv
- * @returns {{ok: boolean, mode: 'show'|'set'|'reset'|'help', value: string|null, errors: string[]}}
+ * @returns {{ok: boolean, mode: 'show'|'set'|'reset'|'help', value: string|null, reviewCycles: string|null, errors: string[]}}
  */
 function parseArgs(argv) {
   const list = Array.isArray(argv) ? argv.map(String) : [];
-  if (list.some((a) => a === '--help' || a === '-h')) return { ok: true, mode: 'help', value: null, errors: [] };
-  const out = { ok: true, mode: 'show', value: null, errors: [] };
+  if (list.some((a) => a === '--help' || a === '-h')) return { ok: true, mode: 'help', value: null, reviewCycles: null, errors: [] };
+  const out = { ok: true, mode: 'show', value: null, reviewCycles: null, errors: [] };
   const fail = (msg) => { out.errors.push(msg); out.ok = false; };
   let reset = false;
+  const setFlags = [];
   for (let i = 0; i < list.length; i++) {
     const arg = list[i];
-    if (arg === '--attempts' || arg.startsWith('--attempts=')) {
+    const spec = KEYS.find((k) => arg === k.flag || arg.startsWith(`${k.flag}=`));
+    if (spec) {
       let value;
-      if (arg === '--attempts') {
+      if (arg === spec.flag) {
         const next = list[i + 1];
         // A following flag is not this flag's value.
-        if (next === undefined || next.startsWith('--')) { fail('--attempts was given without a value.'); continue; }
+        if (next === undefined || next.startsWith('--')) { fail(`${spec.flag} was given without a value.`); continue; }
         value = next;
         i++;
       } else {
-        value = arg.slice('--attempts='.length);
+        value = arg.slice(spec.flag.length + 1);
       }
       out.mode = 'set';
-      out.value = value;
+      if (spec.key === 'attempts') out.value = value;
+      else out.reviewCycles = value;
+      setFlags.push(spec.flag);
       continue;
     }
     if (arg === '--reset') { reset = true; continue; }
-    fail(`Unknown argument: ${arg}. Valid flags are --attempts N, --reset and --help.`);
+    fail(`Unknown argument: ${arg}. Valid flags are --attempts N, --review-cycles N, --reset and --help.`);
   }
   if (reset && out.mode === 'set') {
-    fail('--reset and --attempts were both given; they are opposite intents. Pass one.');
+    fail(`--reset and ${setFlags.join(' and ')} were both given; they are opposite intents. Pass one.`);
   } else if (reset) {
     out.mode = 'reset';
   }
@@ -84,24 +102,40 @@ function parseArgs(argv) {
 }
 
 /**
- * Validate an `--attempts` value against the schema bounds.
+ * Validate a value against a key's schema bounds.
  *
  * Strict on the string form: `3abc` and `2.5` are refused rather than read
  * as 3 and 2, because a typo that silently became a different limit would be
  * reported as a successful set.
- *
- * @param {string} raw
- * @returns {{ok: true, value: number} | {ok: false, error: string}}
  */
-function validateAttempts(raw) {
-  const { minimum, maximum } = cfgHelper.NONSTOP_FIX_ATTEMPT_BOUNDS;
+function validateBounded(raw, flag, { minimum, maximum }) {
   const text = String(raw).trim();
   const n = /^-?\d+$/.test(text) ? Number(text) : NaN;
   if (Number.isInteger(n) && n >= minimum && n <= maximum) return { ok: true, value: n };
   return {
     ok: false,
-    error: `--attempts must be an integer from ${minimum} to ${maximum}; got ${JSON.stringify(String(raw))}. Nothing was written.`,
+    error: `${flag} must be an integer from ${minimum} to ${maximum}; got ${JSON.stringify(String(raw))}. Nothing was written.`,
   };
+}
+
+/**
+ * Validate an `--attempts` value against the schema bounds.
+ *
+ * @param {string} raw
+ * @returns {{ok: true, value: number} | {ok: false, error: string}}
+ */
+function validateAttempts(raw) {
+  return validateBounded(raw, '--attempts', cfgHelper.NONSTOP_FIX_ATTEMPT_BOUNDS);
+}
+
+/**
+ * Validate a `--review-cycles` value against the schema bounds (#4117).
+ *
+ * @param {string} raw
+ * @returns {{ok: true, value: number} | {ok: false, error: string}}
+ */
+function validateReviewCycles(raw) {
+  return validateBounded(raw, '--review-cycles', cfgHelper.NONSTOP_REVIEW_CYCLE_BOUNDS);
 }
 
 /**
@@ -150,7 +184,7 @@ function commitOffer(message, tracking) {
 
 /**
  * Read the config for a write, or explain why not. The file is never created:
- * this command owns one key, not the file.
+ * this command owns one block, not the file.
  */
 function readForWrite(cwd) {
   if (!fs.existsSync(path.join(cwd, CONFIG_FILE))) {
@@ -183,44 +217,67 @@ function storedBlock(config) {
   return b && typeof b === 'object' && !Array.isArray(b) ? b : null;
 }
 
-function setAttempts(cwd, raw) {
-  const v = validateAttempts(raw);
-  if (!v.ok) return { errors: [v.error] };
+/**
+ * Set every given key in one validated write. Every value is validated
+ * before the file is read, so a refused value writes nothing at all.
+ *
+ * @param {string} cwd
+ * @param {{attempts?: string|null, reviewCycles?: string|null}} raw
+ */
+function setLimits(cwd, raw) {
+  const wanted = {};
+  const errors = [];
+  if (raw.attempts !== null && raw.attempts !== undefined) {
+    const v = validateAttempts(raw.attempts);
+    if (v.ok) wanted.attempts = v.value; else errors.push(v.error);
+  }
+  if (raw.reviewCycles !== null && raw.reviewCycles !== undefined) {
+    const v = validateReviewCycles(raw.reviewCycles);
+    if (v.ok) wanted.reviewCycles = v.value; else errors.push(v.error);
+  }
+  if (errors.length) return { errors };
   const { config, error } = readForWrite(cwd);
   if (error) return { errors: [error] };
   const block = storedBlock(config);
-  if (block && block.attempts === v.value) return { changed: false };
-  const next = { ...config, nonstopFixes: { ...(block || {}), attempts: v.value } };
+  const changedKeys = Object.keys(wanted).filter((k) => !block || block[k] !== wanted[k]);
+  if (!changedKeys.length) return { changed: false };
+  const next = { ...config, nonstopFixes: { ...(block || {}), ...wanted } };
   const refused = writeConfig(cwd, next);
   if (refused) return { errors: [refused] };
-  return { changed: true, message: `Set nonstopFixes.attempts to ${v.value}` };
+  return { changed: true, message: `Set ${changedKeys.map((k) => `nonstopFixes.${k} to ${wanted[k]}`).join(' and ')}` };
 }
 
 /**
- * Remove `nonstopFixes.attempts`. An emptied block is removed with it, so a
- * reset leaves the config as it was before the first set; a block still
- * carrying a later nonstop-fix setting keeps it.
+ * Remove `nonstopFixes.attempts` and `nonstopFixes.reviewCycles`. An emptied
+ * block is removed with them, so a reset leaves the config as it was before
+ * the first set; a block still carrying another nonstop-fix setting keeps it.
  */
-function resetAttempts(cwd) {
+function resetLimits(cwd) {
   const { config, error } = readForWrite(cwd);
   if (error) return { errors: [error] };
   const block = storedBlock(config);
-  if (!block || !Object.prototype.hasOwnProperty.call(block, 'attempts')) return { changed: false };
+  const present = block ? KEYS.map((k) => k.key).filter((k) => Object.prototype.hasOwnProperty.call(block, k)) : [];
+  if (!present.length) return { changed: false };
   const restBlock = { ...block };
-  delete restBlock.attempts;
+  for (const k of present) delete restBlock[k];
   const next = { ...config };
   if (Object.keys(restBlock).length) next.nonstopFixes = restBlock;
   else delete next.nonstopFixes;
   const refused = writeConfig(cwd, next);
   if (refused) return { errors: [refused] };
-  return { changed: true, message: 'Reset nonstopFixes.attempts to the default' };
+  const names = present.map((k) => `nonstopFixes.${k}`).join(' and ');
+  return { changed: true, message: `Reset ${names} to the default${present.length > 1 ? 's' : ''}` };
 }
 
-/** The resolved value, in the envelope's shape. */
+/** The resolved values, in the envelope's shape: each with its own source. */
 function resolved(cwd) {
   const r = cfgHelper.resolveNonstopFixes(cwd);
   const out = { attempts: r.attempts, source: r.source };
   if (r.warning) out.warning = r.warning;
+  const c = cfgHelper.resolveNonstopReviewCycles(cwd);
+  out.reviewCycles = c.reviewCycles;
+  out.reviewCyclesSource = c.source;
+  if (c.warning) out.reviewCyclesWarning = c.warning;
   return out;
 }
 
@@ -229,8 +286,9 @@ function resolved(cwd) {
  *
  * @param {{cwd?: string, argv?: string[]}} [opts]
  * @returns {object} Envelope: `ok`, `mode`, `attempts`, `source`, optional
- *   `warning`, `changed`, `path`, `commitOffer` (with `tracking`),
- *   `commitSkipped` (why a write carries no offer), `errors`.
+ *   `warning`, `reviewCycles`, `reviewCyclesSource`, optional
+ *   `reviewCyclesWarning`, `changed`, `path`, `commitOffer` (with
+ *   `tracking`), `commitSkipped` (why a write carries no offer), `errors`.
  */
 function run({ cwd = process.cwd(), argv = [] } = {}) {
   const parsed = parseArgs(argv);
@@ -238,7 +296,9 @@ function run({ cwd = process.cwd(), argv = [] } = {}) {
   if (!parsed.ok) return { ok: false, ...base, errors: parsed.errors };
   if (parsed.mode === 'help') return { ...base, errors: [], ...helpEnvelope(COMMAND) };
   if (parsed.mode === 'set' || parsed.mode === 'reset') {
-    const r = parsed.mode === 'set' ? setAttempts(cwd, parsed.value) : resetAttempts(cwd);
+    const r = parsed.mode === 'set'
+      ? setLimits(cwd, { attempts: parsed.value, reviewCycles: parsed.reviewCycles })
+      : resetLimits(cwd);
     if (r.errors) return { ok: false, ...base, errors: r.errors };
     if (r.changed) {
       const { offer, skipped } = commitOffer(r.message, configTracking(cwd));
@@ -248,7 +308,7 @@ function run({ cwd = process.cwd(), argv = [] } = {}) {
   return { ok: true, ...base, ...resolved(cwd), errors: [] };
 }
 
-module.exports = { parseArgs, validateAttempts, run };
+module.exports = { parseArgs, validateAttempts, validateReviewCycles, run };
 
 if (require.main === module) {
   const envelope = run({ cwd: process.cwd(), argv: process.argv.slice(2) });

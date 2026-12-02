@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * @description Post-review checklist updates for tracker-shaped reviews (prd/proposal/test-plan): checks the one lifecycle gate the review owns, by label, and applies an optional status transition. Any other review type is refused (#3059). Exports checkOffACs(), and checkLifecycleBoxIn()/checkLifecycleBox() (CLI --check-box) for the PRD tracker lifecycle boxes other commands own (#3636). Used by /review-prd, /review-test-plan, /done and /create-backlog.
  * @checksum sha256:placeholder
  *
@@ -25,6 +25,8 @@
 // Spawns bounded via lib/exec.js (#2469) — aliased to the original names
 // so call sites are unchanged.
 const { execFileTimed: execFileSync } = require('./lib/exec.js');
+// #4090: a mutating gh inside an idpf-implementer run is refused before it spawns.
+const { guardGhArgs } = require('./lib/gh.js');
 const fs = require('fs');
 const { validateIssueNumber, safePath } = require('./lib/input-validation.js');
 const { sanitizeShellArg } = require('./lib/shell-safe.js');
@@ -32,6 +34,12 @@ const { REVIEW_TYPES } = require('./lib/review-format.js');
 const { scanCheckboxes } = require('./lib/checkbox-scan.js');
 
 const EXEC_OPTS = { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] };
+
+/** Every gh call this script makes, behind the #4090 implementer guard. */
+function ghSync(args) {
+  guardGhArgs(args, { spawnFns: [execFileSync], source: 'review-ac-checkoff.js' });
+  return execFileSync('gh', args, EXEC_OPTS);
+}
 
 // Review types whose checkbox list is a fixed lifecycle gate rather than the
 // AC list being reviewed (#2594). Positional check-off is meaningless there:
@@ -197,7 +205,7 @@ function writeBody(issue, lines) {
   const tmpFile = `.tmp-ac-checkoff-${issue}.md`;
   try {
     fs.writeFileSync(tmpFile, lines.join('\n'));
-    execFileSync('gh', ['pmu', 'edit', String(issue), '-F', tmpFile], EXEC_OPTS);
+    ghSync(['pmu', 'edit', String(issue), '-F', tmpFile]);
   } catch (e) {
     try { fs.unlinkSync(tmpFile); } catch (_) { /* ignore */ }
     return { ok: false, error: `Failed to update issue body: ${e.message}` };
@@ -213,7 +221,7 @@ function writeBody(issue, lines) {
 function applyMoveStatus(issue, moveStatus) {
   if (!moveStatus) return { moved: false };
   try {
-    execFileSync('gh', ['pmu', 'move', String(issue), '--status', moveStatus, '--force', '--yes'], EXEC_OPTS);
+    ghSync(['pmu', 'move', String(issue), '--status', moveStatus, '--force', '--yes']);
     return { moved: true };
   } catch (e) {
     return { moved: false, error: `status move failed: ${e.message}` };
@@ -257,7 +265,7 @@ function checkOffACs(issue, findings, moveStatus, type, recommendation) {
 
   let body;
   try {
-    body = execFileSync('gh', ['pmu', 'view', String(issue), '--body-stdout'], EXEC_OPTS).trim();
+    body = ghSync(['pmu', 'view', String(issue), '--body-stdout']).trim();
   } catch (e) {
     return { ok: false, checkedOff: 0, total: 0, moved: false, skipped: false, error: `Failed to read issue body: ${e.message}` };
   }
@@ -430,7 +438,7 @@ function checkOffIn(body, gateMap, heading, checkable) {
 
 const defaultIo = {
   readIssueBody: (issue) =>
-    execFileSync('gh', ['pmu', 'view', String(issue), '--body-stdout'], EXEC_OPTS).trim(),
+    ghSync(['pmu', 'view', String(issue), '--body-stdout']).trim(),
   writeIssueBody: (issue, text) => writeBody(issue, text.split('\n')),
   readPlan: (planPath) => fs.readFileSync(planPath, 'utf8'),
   writePlan: (planPath, text) => {

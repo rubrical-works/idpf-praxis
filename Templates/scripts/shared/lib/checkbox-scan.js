@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  *
  * Fence-aware checkbox and section scanning for issue bodies (#2600).
  *

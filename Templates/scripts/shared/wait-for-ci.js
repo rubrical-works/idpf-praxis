@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * @description Poll GitHub Actions workflow status with adaptive timeout. Monitors workflow runs
  * by commit SHA with 15-second polling intervals and 5-minute default timeout. Detects running/queued
  * jobs and extends timeout by 30s increments up to a 15-minute hard cap. Returns structured JSON with
@@ -11,6 +11,9 @@
  * push- or tag-triggered run a few seconds after the push, so an empty first poll
  * is re-polled every 15s for up to 90s, and a run appearing inside the window is
  * gated on (#2952). The no_runs payload reports how long it waited.
+ *
+ * A `--branch` wait on the checked-out branch is keyed to the local HEAD, so a
+ * completed run on an older commit never supplies the verdict (#4081).
  * @checksum sha256:placeholder
  *
  * This script is provided by the framework and may be updated.
@@ -222,6 +225,30 @@ function resolveCommit(value, deps = {}) {
 }
 
 /**
+ * The commit a `--branch`-only wait is keyed to (#4081): the local HEAD, when
+ * the branch waited on is the one checked out.
+ *
+ * Without it the newest completed run on the branch answered, even one days
+ * old on another commit, before the pushed head's runs had registered. A tag
+ * or any branch not checked out returns null and keeps the branch-only scope.
+ *
+ * @param {string} branch
+ * @param {object} [deps] - `execSync` override for tests
+ * @returns {string|null} the full HEAD SHA, or null
+ */
+function resolveBranchHead(branch, deps = {}) {
+    const exec = deps.execSync || execSync;
+    const git = (cmd) => String(exec(cmd, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })).trim();
+    try {
+        if (git('git symbolic-ref --quiet --short HEAD') !== branch) return null;
+        const sha = git('git rev-parse HEAD');
+        return /^[0-9a-f]{40}$/i.test(sha) ? sha : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
  * Build the `gh run list` command for the requested scope. headBranch/headSha
  * are requested so selectRun() can re-check what gh returned rather than
  * trusting the filter blindly.
@@ -406,7 +433,7 @@ function decideVerdict(runs, filter, target = selectRun(runs, filter)) {
 function schema() {
     return {
         script: 'wait-for-ci.js',
-        arguments: ['--branch <name>', '--commit <sha> | --sha <sha>', '--workflow <file name>', '--timeout <seconds>', '--schema'],
+        arguments: ['--branch <name> (keyed to the local HEAD when <name> is checked out, #4081)','--commit <sha> | --sha <sha>', '--workflow <file name>', '--timeout <seconds>', '--schema'],
         modes: [
             { mode: '--pr-tested --pr <branch> --sha <merge commit>', meaning: 'Decide whether /prepare-release Step 4.4a may skip its post-merge wait (#3444). Prints {path: skip|wait, reason, runId, runs, workflows}; exits 0 on either path, 1 on bad arguments. Waits nothing.' }
         ],
@@ -466,6 +493,13 @@ async function run(argv = [], deps = {}) {
                 data: { status: 'bad_arguments' }
             }));
             return EXIT_CODES.FAILURE;
+        }
+    } else if (parsed.branch) {
+        // #4081: a completed run on any other commit must never decide.
+        const head = (deps.resolveBranchHead || resolveBranchHead)(parsed.branch, deps);
+        if (head) {
+            parsed.commit = head;
+            console.error(`Waiting on ${parsed.branch} at its checked-out head ${head}.`);
         }
     }
 
@@ -1130,6 +1164,7 @@ module.exports = {
     schema,
     parseArgs,
     resolveCommit,
+    resolveBranchHead,
     buildRunListCommand,
     buildRunViewCommand,
     needsTrackedRecheck,

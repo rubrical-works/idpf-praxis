@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * @description Step 4c state-drift gate (#2404). Compares the files touched by
  * the current sub-issue's commits against a declared scope parsed from the
  * issue body, and against an always-protected paths list from
@@ -28,6 +28,8 @@ const path = require('path');
 // Spawns bounded via lib/exec.js (#2469) — aliased to the original names
 // so call sites are unchanged.
 const { execFileTimed: execFileSync } = require('./lib/exec.js');
+// #4090: a mutating gh inside an idpf-implementer run is refused before it spawns.
+const { guardGhArgs } = require('./lib/gh.js');
 const { issueRefGrepPattern, collectTouchedPaths } = require('./lib/issue-ref-match.js');
 // #2600: extractSection and the fence loop that used to live in this file are
 // now the shared scanner. This file was the ONLY place fence awareness existed
@@ -730,9 +732,9 @@ function readLatestCommitMessage(issueNumber, base = null) {
 
 function readIssueBody(issueNumber) {
   try {
-    const out = execFileSync('gh', [
-      'pmu', 'view', String(issueNumber), '--json=body'
-    ], { encoding: 'utf-8' });
+    const viewArgs = ['pmu', 'view', String(issueNumber), '--json=body'];
+    guardGhArgs(viewArgs, { spawnFns: [execFileSync], source: 'scope-drift-check.js' });
+    const out = execFileSync('gh', viewArgs, { encoding: 'utf-8' });
     return JSON.parse(out).body || '';
   } catch (_e) {
     return '';
@@ -741,9 +743,9 @@ function readIssueBody(issueNumber) {
 
 function readIssueComments(issueNumber) {
   try {
-    const out = execFileSync('gh', [
-      'issue', 'view', String(issueNumber), '--json=comments'
-    ], { encoding: 'utf-8' });
+    const commentArgs = ['issue', 'view', String(issueNumber), '--json=comments'];
+    guardGhArgs(commentArgs, { spawnFns: [execFileSync], source: 'scope-drift-check.js' });
+    const out = execFileSync('gh', commentArgs, { encoding: 'utf-8' });
     return JSON.parse(out).comments || [];
   } catch (_e) {
     return [];

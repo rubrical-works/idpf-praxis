@@ -87,7 +87,7 @@ This line previously asserted the behavior with nothing having checked it. Measu
 
 **What would break:** If rules stopped auto-loading, the assistant would lose its quality guardrails mid-session. Anti-hallucination rules prevent version number invention during releases. GitHub workflow rules enforce STOP boundaries. Without these, the assistant becomes unreliable for framework development.
 
-### 3. Hooks (16 hook registrations, 8 event types)
+### 3. Hooks (17 hook registrations, 8 event types)
 
 **How it works:** Claude Code fires JavaScript hooks in response to events. Hooks are registered in `.claude/settings.local.json` under the `hooks` key. Each hook specifies an event type, a matcher pattern (for the events that support one), and a command to execute.
 
@@ -99,19 +99,20 @@ The exclusion is exactly one command string, taken from `measure-wiring.js` `TAP
 
 | Basis | Count | What it counts |
 |-------|-------|----------------|
-| **Registrations** (used above) | **16** | Entries in this repo's `settings.local.json`, across 8 event types |
-| Files in `.claude/hooks/` | 16 | A *different* set — `guard-commands-src.js` is registered but lives under `.claude/scripts/framework/`, while `pre-push` and the two dev-only hooks below are files without a `settings.local.json` registration of this shape |
-| Deployed to user projects | 14 | `framework-manifest.json` `deploymentFiles.scripts.hooks` — 13 `.js` plus the non-`.js` `pre-push` script |
+| **Registrations** (used above) | **17** | Entries in this repo's `settings.local.json`, across 8 event types |
+| Files in `.claude/hooks/` | 17 | A *different* set — `guard-commands-src.js` is registered but lives under `.claude/scripts/framework/`, while `pre-push` and the two dev-only hooks below are files without a `settings.local.json` registration of this shape |
+| Deployed to user projects | 15 | `framework-manifest.json` `deploymentFiles.scripts.hooks` — 14 `.js` plus the non-`.js` `pre-push` script |
 
-**This section describes this repository's wiring, not a deployed project's.** `precompact-hook.js` and `test-on-change.js` are in `excludedFromDeployment` and never reach user projects; `block-cd.js`, `shell-safety-hook.js`, `ask-question-shape-hook.js`, `task-phase-hook.js`, `worktree-create-hook.js`, `worktree-remove-hook.js` and `session-end-hook.js` are deployed but registered by the hub installer (from `deploymentFiles.hooksConfig`), not by this file.
+**This section describes this repository's wiring, not a deployed project's.** `precompact-hook.js` and `test-on-change.js` are in `excludedFromDeployment` and never reach user projects; `block-cd.js`, `shell-safety-hook.js`, `implementer-gh-guard.js`, `ask-question-shape-hook.js`, `task-phase-hook.js`, `worktree-create-hook.js`, `worktree-remove-hook.js` and `session-end-hook.js` are deployed but registered by the hub installer (from `deploymentFiles.hooksConfig`), not by this file. `implementer-gh-guard.js` (#4090) ships ungated and allows everything where the gated `gh.js` is absent.
 
 **Event types we use:**
 
 | Event | Matcher | Hook | Purpose |
 |-------|---------|------|---------|
 | `PreToolUse` | `Edit\|Write` | `guard-commands-src.js` | Guards direct edits to generated command specs |
-| `PreToolUse` | `Bash\|PowerShell` | `block-cd.js` | Denies working-directory changes (`cd`, `pushd`, `chdir`, and in PowerShell `Set-Location`, `sl`, `Push-Location`), whose persisted cwd silently breaks later relative paths (#3017) |
+| `PreToolUse` | `Bash\|PowerShell` | `block-cd.js` | Denies working-directory changes (`cd`, `pushd`, `chdir`, and in PowerShell `Set-Location`, `sl`, `Push-Location`), whose persisted cwd silently breaks later relative paths (#3017). It checks every command segment — after `;`, `&&`, `\|\|`, `\|`, `&`, a subshell or a newline, past leading `NAME=value` assignments, reserved words and the `command` / `builtin` prefixes — skipping quoted text and heredoc bodies. One exception: a leading plain `cd` to the session's current directory is stripped from the command (through `updatedInput`) instead of denied |
 | `PreToolUse` | `Bash` | `shell-safety-hook.js` | Emits the Git Bash correction for a matching command shape; blocks `date /t` and `taskkill /F` (#2997), and `git worktree remove` on a `.tmp-wt-*` target, naming `worktree-teardown.js` instead (#3186) |
+| `PreToolUse` | `Bash` | `implementer-gh-guard.js` | Inside an `idpf-implementer` run (`agent_type` on the hook input, absent on the main thread) denies a mutating `gh` / `gh pmu` command and marks the worktree so `.claude/scripts/shared/lib/gh.js` refuses one a script spawns; each refusal is logged for the Merge-Back Review Gate (#4090) |
 | `PreToolUse` | `AskUserQuestion` | `ask-question-shape-hook.js` | Acts only on the tool's own limits (#3233, #3463). A header over 12 characters is trimmed and the call goes through, returned as `permissionDecision: "ask"` with `updatedInput` (#3638). More than 4 options blocks, returning the remedy. Question length and block content are convention (`Reference/AskUserQuestion-Shape.md`) and are not checked |
 | `PreToolUse` | `Bash` | `task-phase-hook.js` | When a routed preamble script runs, names the Phase 1 task subject rule 07 requires; silent for every other command (#3610) |
 | `PostToolUse` | `Edit\|Write` | `test-on-change.js` | Runs tests automatically when files are edited/written |

@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * review-repair.js — Which review findings carry a deterministic fix, decided
  * by criterion id (#3544).
  *
@@ -507,8 +507,12 @@ const IMPACT_PRESENT = [
   // The leading pipe is optional in a GFM table row.
   /^\|? *[*_]{0,3}Deployment Impact:?[*_]{0,3}:? *\|/i,
 ];
+// Indexes into IMPACT_PRESENT that impactMarkerForm() names (#4131).
+const IMPACT_HEADING = 3;
+const IMPACT_TABLE_ROW = 5;
 
-function isImpactMarker(line) {
+/** The marker form of a line — 'line', 'heading' or 'table-row' — or null when it is no marker. */
+function impactMarkerForm(line) {
   const { matchCheckboxLine } = require('./checkbox-scan.js');
   let t = line.trimStart();
   while (/^>/.test(t)) t = t.slice(1).trimStart();
@@ -518,20 +522,76 @@ function isImpactMarker(line) {
     const box = matchCheckboxLine(`- ${unlisted}`);
     t = box ? box.text : unlisted;
   }
-  return IMPACT_PRESENT.some((re) => re.test(t));
+  const i = IMPACT_PRESENT.findIndex((re) => re.test(t));
+  if (i < 0) return null;
+  if (i === IMPACT_TABLE_ROW) return 'table-row';
+  return i === IMPACT_HEADING ? 'heading' : 'line';
+}
+
+/**
+ * The prefix a marker line carries — indent, blockquote markers, a list marker
+ * and a task-list box — kept when the line is replaced (#4131). Consumed one
+ * simple pattern at a time; possibly the empty string.
+ */
+function markerPrefix(line) {
+  let k = 0;
+  const take = (re) => {
+    const m = re.exec(line.slice(k));
+    if (m) k += m[0].length;
+    return Boolean(m);
+  };
+  take(/^[ \t]+/);
+  while (take(/^>[ \t]*/));
+  if (take(/^(?:[-*+]|\d+[.)])[ \t]+/)) {
+    // The task box: the shared checkbox matcher yields the text after it.
+    const { matchCheckboxLine } = require('./checkbox-scan.js');
+    const rest = line.slice(k);
+    const box = matchCheckboxLine(`- ${rest}`);
+    if (box && box.text) k += rest.indexOf(box.text);
+  }
+  return line.slice(0, k);
+}
+
+// Structural line starts a heading's span never absorbs as its paragraph (#4131):
+// a heading, a bold-label section (`**Label:**`, `__Label:__`, colon inside or
+// outside), a list item, a table row, a fence, a blockquote, a horizontal rule
+// or an HTML comment.
+const NOT_PROSE = [
+  /^#{1,6}(?:\s|$)/,
+  /^(?:\*\*|__)[^*_]+?(?::(?:\*\*|__)|(?:\*\*|__):)/,
+  /^(?:[-*+]|\d+[.)])(?:\s|$)/,
+  /\|/,
+  /^(?:```|~~~)/,
+  /^>/,
+  /^<!--/,
+];
+
+/** Whether a line is plain prose: non-blank, no structural start, not a horizontal rule. */
+function isPlainProse(line) {
+  const t = line.trim();
+  const isRule = /^(?:-{3,}|\*{3,}|_{3,})$/.test(t.replace(/[ \t]/g, ''));
+  return t !== '' && !isRule && !NOT_PROSE.some((re) => re.test(t));
 }
 
 /** Whether any unfenced line is a Deployment Impact section marker. */
 function hasImpactSection(lines) {
   const { computeFenceMask } = require('./checkbox-scan.js');
   const mask = computeFenceMask(lines);
-  return lines.some((l, i) => !mask[i] && isImpactMarker(l));
+  return lines.some((l, i) => !mask[i] && impactMarkerForm(l));
+}
+
+/** The refusal reason for a failed deriveDeploymentImpact(), shared by both writers. */
+function derivationRefusal(derived) {
+  return derived.unknown.length
+    ? `unclassified: ${derived.unknown.join(', ')} cannot be classified against deploymentFiles`
+    : 'underivable: no Files to modify declaration, or no framework-manifest.json deploymentFiles';
 }
 
 /**
- * Write the derived `**Deployment Impact:**` line into the body — the only
- * writer of that line in the review flow (#3986), so every reviewer reaches
- * the same verdict from the same body. Placed before the Acceptance Criteria
+ * Write the derived `**Deployment Impact:**` line into the body at 2a-vi.
+ * It and replaceDeploymentImpact() at /resolve-review Pass 2 (#4131) are the
+ * only writers of that line (#3986), so every reviewer reaches the same
+ * verdict from the same body. Placed before the Acceptance Criteria
  * section (the /bug and /enhancement template order), else appended.
  *
  * Writes nothing — `applied: false`, body unchanged — when the body already
@@ -551,11 +611,7 @@ function applyDeploymentImpactRepair(body, opts = {}) {
   }
 
   const derived = deriveDeploymentImpact(text, opts);
-  if (!derived.line) {
-    return derived.unknown.length
-      ? none(`unclassified: ${derived.unknown.join(', ')} cannot be classified against deploymentFiles`, derived.unknown)
-      : none('underivable: no Files to modify declaration, or no framework-manifest.json deploymentFiles');
-  }
+  if (!derived.line) return none(derivationRefusal(derived), derived.unknown);
 
   const eol = text.includes('\r\n') ? '\r\n' : '\n';
   const loc = locateAcInsert(lines);
@@ -577,7 +633,119 @@ function applyDeploymentImpactRepair(body, opts = {}) {
   };
 }
 
+/**
+ * Replace an existing Deployment Impact section with the derived line — the
+ * `/resolve-review` Pass 2 Accept for a `deployment-impact` finding (#4131),
+ * which reaches it only after 2a-vi's `applyDeploymentImpactRepair()` refused.
+ * It and applyDeploymentImpactRepair() at 2a-vi are the only writers of that
+ * line. The first unfenced marker is
+ * replaced (a heading with its first paragraph); any further marker is
+ * removed, so exactly one line remains. A body with no section is handed to
+ * `applyDeploymentImpactRepair()`.
+ *
+ * Writes nothing — `applied: false`, body unchanged — when a declared path
+ * cannot be classified (`unknown` names them), when the section is a table row
+ * (rewriting one row would break the table), or when the line already equals
+ * the derived one.
+ *
+ * @param {string} body
+ * @param {{ root?: string, criterion?: string }} [opts]
+ * @returns {{ applied: boolean, body: string, before: string, after: string|null, repair: {criterion: string|null, before: string, after: string}|null, reason: string|null, unknown: string[] }}
+ */
+function replaceDeploymentImpact(body, opts = {}) {
+  const text = typeof body === 'string' ? body : '';
+  const lines = text.split(/\r?\n/);
+  const { computeFenceMask } = require('./checkbox-scan.js');
+  const mask = computeFenceMask(lines);
+  const markers = [];
+  lines.forEach((l, i) => {
+    const form = mask[i] ? null : impactMarkerForm(l);
+    if (form) markers.push({ i, form });
+  });
+  if (markers.length === 0) {
+    const r = applyDeploymentImpactRepair(text, opts);
+    return { ...r, before: '', after: r.applied ? r.repair.after : null };
+  }
+
+  const none = (reason, before, unknown = []) => ({ applied: false, body: text, before, after: null, repair: null, reason, unknown });
+  // The span each marker occupies: a heading runs through its first paragraph
+  // only when that paragraph is plain prose (#4131 review cycle 2) — any
+  // structural line ends it, and a heading followed by one spans itself alone.
+  const prose = (j) => j < lines.length && !mask[j] && isPlainProse(lines[j]) && !impactMarkerForm(lines[j]);
+  const spanEnd = ({ i, form }) => {
+    if (form !== 'heading') return i;
+    let j = i + 1;
+    while (j < lines.length && lines[j].trim() === '') j++;
+    if (!prose(j)) return i;
+    while (prose(j + 1)) j++;
+    return j;
+  };
+  // Every span is measured against the original lines, and a marker inside an
+  // earlier span belongs to that span — never a separate removal (#4131 review).
+  const spans = [];
+  for (const m of markers) {
+    const last = spans[spans.length - 1];
+    if (last && m.i <= last.end) continue;
+    spans.push({ start: m.i, end: spanEnd(m) });
+  }
+  const first = spans[0];
+  const before = lines.slice(first.start, first.end + 1).join('\n');
+  if (markers.some((m) => m.form === 'table-row')) {
+    return none('table-row: a Deployment Impact table row is not rewritten — the table would break', before);
+  }
+
+  const derived = deriveDeploymentImpact(text, opts);
+  if (!derived.line) return none(derivationRefusal(derived), before, derived.unknown);
+  // A blockquote, list or task-list prefix is kept; only the text after it is replaced.
+  const after = markerPrefix(lines[first.start]) + derived.line;
+  if (spans.length === 1 && before === after) {
+    return none('unchanged: the line already equals the derived one', before);
+  }
+
+  // Rebuild in one pass: the first span becomes the (prefixed) derived line; each later
+  // span is dropped with one following blank line, so no double gap remains.
+  const drop = new Set();
+  const blankAt = new Set();
+  spans.slice(1).forEach(({ start, end }) => {
+    for (let j = start; j <= end; j++) drop.add(j);
+    // The blank after it goes only when the line before is blank (or there is
+    // none); after text or a list item it stays, so what follows never joins
+    // that paragraph or becomes a lazy continuation (#4131 review).
+    const leadBlank = start === 0 || lines[start - 1].trim() === '';
+    if (leadBlank && end + 1 < lines.length && lines[end + 1].trim() === '') drop.add(end + 1);
+    // Text on both sides: the span becomes one blank line instead, so they never join.
+    if (!leadBlank && end + 1 < lines.length && lines[end + 1].trim() !== '') blankAt.add(start);
+  });
+  const rebuild = (from, to) => {
+    const kept = [];
+    for (let j = from; j <= to; j++) {
+      if (j === first.start) kept.push(after);
+      else if (blankAt.has(j)) kept.push('');
+      else if ((j > first.start && j <= first.end) || drop.has(j)) continue;
+      else kept.push(lines[j]);
+    }
+    return kept;
+  };
+  const out = rebuild(0, lines.length - 1);
+  // The preview covers the whole changed region — first span through the last
+  // removed span — so a removal never happens out of the user's sight.
+  const regionEnd = spans[spans.length - 1].end;
+  const trimTail = (arr) => { while (arr.length && arr[arr.length - 1].trim() === '') arr.pop(); return arr.join('\n'); };
+  const previewBefore = trimTail(lines.slice(first.start, regionEnd + 1));
+  const previewAfter = trimTail(rebuild(first.start, regionEnd));
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  return {
+    applied: true,
+    body: out.join(eol),
+    before: previewBefore,
+    after: previewAfter,
+    repair: { criterion: opts.criterion || null, before: previewBefore, after: previewAfter },
+    reason: null,
+    unknown: [],
+  };
+}
+
 module.exports = {
-  loadRepairs, isDevRepo, repairEntry, classifyRepair, deriveDeploymentImpact, applyDeploymentImpactRepair, DATA_PATH,
+  loadRepairs, isDevRepo, repairEntry, classifyRepair, deriveDeploymentImpact, applyDeploymentImpactRepair, replaceDeploymentImpact, DATA_PATH,
   checkTestAc, pathsInText, applyTestAcRepair, addDeclaredFiles, CONVENTIONS_PATH,
 };

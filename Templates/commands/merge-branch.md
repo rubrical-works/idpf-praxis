@@ -1,5 +1,5 @@
 ---
-version: "v0.124.0"
+version: "v0.125.0"
 description: Merge a branch to main through the IDPF framework's gated checks.
 argument-hint: "[--skip-gates] [--dry-run] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -24,7 +24,7 @@ Merge current branch to main with gated validation. For merges without version t
 1. Parse phases+extensions → `TaskCreate`
 2. Task per active `USER-EXTENSION` block
 3. Mark `in_progress` → `completed`
-4. **Post-Compaction:** re-read, regenerate tasks
+4. **Post-Compaction:** re-read spec, call `TaskList`, resume from first incomplete task
 
 **Rules:** One task per numbered phase/step; one per active extension; skip commented-out; phase/step name as content.
 ---

@@ -1,5 +1,5 @@
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  *
  * Living Style Guide showcase server (#2430, Story 1.1).
  *
@@ -34,7 +34,7 @@ const path = require('path');
 const crypto = require('crypto');
 const lib = require('./lib/local-server.js');
 // Shared request-safety primitives (#2468) — one implementation, both servers.
-const { resolveSafe, isLoopbackHost } = lib;
+const { resolveSafe, resolveSafeReal, isLoopbackHost } = lib;
 
 const DEFAULT_BUNDLE_DIR = 'Design-System/showcase';
 const DEFAULT_DECISIONS = 'Design-System/showcase/decisions.json';
@@ -184,8 +184,11 @@ function contentTypeFor(filePath) {
 // produced two vulnerable call sites.
 
 function serveStatic(bundleDir, req, res) {
+  // Lexical containment, then the real path (#4079): fs.stat and
+  // createReadStream below follow links, so a link inside the bundle that
+  // leaves it gets the same 400 a traversal does.
   const filePath = resolveSafe(bundleDir, req.url || '/');
-  if (!filePath) {
+  if (!filePath || !resolveSafeReal(bundleDir, req.url || '/')) {
     res.statusCode = 400;
     res.end('400 Bad Request');
     return;

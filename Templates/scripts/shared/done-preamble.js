@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * @description Consolidate deterministic validation and status transitions for the /done command into a single script invocation. Replaces 6-8 sequential tool round-trips. Validates issue state, checks acceptance criteria, detects epic membership, and returns structured JSON envelope for LLM continuation.
  *
  * Epic guard (#2367): the conditional auto-move-to-done is skipped when the
@@ -17,13 +17,20 @@
 
 const fs = require('fs');
 const path = require('path');
-const { execTimedAsync } = require('./lib/exec.js');
+const { execTimedAsync, DEFAULT_TIMEOUT_MS } = require('./lib/exec.js');
 const { findRetired, wantsHelp, helpEnvelope } = require('./lib/command-args.js');
 
 // Every spawn here goes through the timed wrapper (#2469). classifyError has
 // always had a TIMEOUT branch; until these spawns were bounded there was no
 // input that could reach it.
-const execAsync = execTimedAsync;
+// #4090: every gh command here runs through this one executor, which refuses
+// a mutation inside an idpf-implementer run before it spawns (a rejection,
+// as a failed spawn would be).
+const { guardGhCommand } = require('./lib/gh.js');
+async function execAsync(cmd, opts) {
+  guardGhCommand(cmd, { spawnFns: [execTimedAsync], source: 'done-preamble.js' });
+  return execTimedAsync(cmd, opts);
+}
 const SCHEMA_VERSION = 1;
 const EXEC_OPTS = { encoding: 'utf-8' };
 
@@ -613,6 +620,60 @@ async function moveToDone(issueNum) {
 }
 
 /**
+ * Bound on the one batched `gh pmu move` spawn (#4050). It grows with the
+ * batch — one call does every member's mutation — but never past
+ * BATCH_MOVE_TIMEOUT_CAP_MS. The preamble runs as one Bash call from
+ * /done --all, whose default limit is 120000 ms; an uncapped bound reached
+ * that at 30 issues before a single fallback move was counted. The same
+ * ceiling as assign-branch.js's batched move; moveManyToDone further clips
+ * it to what is left of MOVE_BUDGET_MS, less MOVE_VERIFY_RESERVE_MS (#4092).
+ */
+const BATCH_MOVE_TIMEOUT_CAP_MS = 90000;
+
+/**
+ * Budget for a /done --issues run up to the end of its moves (#4050),
+ * measured from runBatch's start so the preparation time is deducted. The
+ * batched call's timeout is clipped to what is left; each fallback move is
+ * bounded by lib/exec.js DEFAULT_TIMEOUT_MS and only started when that bound
+ * still fits. A member that does not fit is reported MOVE_FAILED without
+ * another move spawn (a batch cut off at its timeout first reads unconfirmed
+ * members' board status, within MOVE_VERIFY_RESERVE_MS — #4092). That leaves 30 s of the 120000 ms Bash default for the
+ * per-member finish phase, whose own gh calls are bounded per call only, and
+ * whose post-move state check is bounded by CLOSE_CHECK_BUDGET_MS (#4070).
+ */
+const MOVE_BUDGET_MS = 90000;
+
+/**
+ * Part of MOVE_BUDGET_MS the batched spawn leaves unused (#4092), so a board
+ * status read still fits when that spawn is cut off at its timeout. It is also
+ * each status read's own bound; the reads run side by side, so together they
+ * take about one reserve, however many members went unconfirmed.
+ */
+const MOVE_VERIFY_RESERVE_MS = 10000;
+
+/**
+ * Read one issue's board status (`gh pmu view <n> --json=status`).
+ * @param {number} issueNum
+ * @param {number} timeout - bound on the spawn, in ms
+ * @param {Function} [exec] - injectable for tests; defaults to the guarded executor
+ * @returns {Promise<string|null>} the status name, or null when the output carries none
+ * @throws when the spawn fails or its output is not JSON (moveManyToDone reads that as unreadable)
+ */
+async function readBoardStatus(issueNum, timeout, exec = execAsync) {
+  const { stdout } = await exec(`gh pmu view ${issueNum} --json=status`, { ...EXEC_OPTS, timeout });
+  const data = JSON.parse(String(stdout || '').trim());
+  return data && typeof data.status === 'string' ? data.status : null;
+}
+
+/**
+ * @param {number} count - members in the batch
+ * @returns {number} timeout in ms for the batched move spawn
+ */
+function batchMoveTimeoutMs(count) {
+  return Math.min(DEFAULT_TIMEOUT_MS + 3000 * Math.max(0, count), BATCH_MOVE_TIMEOUT_CAP_MS);
+}
+
+/**
  * Move several issues to Done in one `gh pmu move <n> <n> … --status done --yes`
  * call (#4029). The project and field metadata every move fetches — most of
  * its time — is then paid once per batch instead of once per issue.
@@ -637,36 +698,244 @@ async function moveToDone(issueNum) {
  * The fixtures in tests/scripts/shared/done-preamble.test.js (#4029) follow
  * that output shape.
  *
+ * A member with no `done` line ends in one of three outcomes (#4092):
+ * - **Unknown, then resolved:** the batched call was cut off by its timeout,
+ *   so gh-pmu may have moved the member before its `done` line was written.
+ *   Its board status is read (`readStatus`, bounded by
+ *   MOVE_VERIFY_RESERVE_MS, which the batched spawn leaves unused). Done
+ *   reports it moved; otherwise it falls back to moveToDone when the budget
+ *   fits, and is MOVE_FAILED with an "outcome unknown" message when not.
+ * - **Attempted, not moved:** the batched call returned or failed on its own.
+ *   The member falls back to moveToDone when the budget fits; otherwise it is
+ *   MOVE_FAILED saying the batched call did not move it and no fallback fit.
+ * - **Not attempted:** no call ran for it — a single issue, or a batch whose
+ *   budget was spent before the batched call could start. MOVE_FAILED with
+ *   "not attempted — the … move budget was spent".
+ *
  * @param {number[]} issueNums
- * @param {{ moveOne?: Function }} [deps] - injectable per-issue move, for tests
+ * @param {{ moveOne?: Function, exec?: Function, readStatus?: Function, now?: Function, start?: number, budgetMs?: number }} [deps] -
+ *   `start` is when the budget began (runBatch passes its own start, so the
+ *   preparation time counts); `readStatus(n, timeoutMs)` resolves an issue's
+ *   board status name; the rest are injectable for tests
  * @returns {Promise<{ results: Map<number, object>, calls: number, fallback: number[] }>}
  *   `results` holds a moveToDone-shaped result per issue; `fallback` names the
- *   issues moved on their own after the batched call.
+ *   issues moved on their own after the batched call. A member the move
+ *   budget cannot fit (#4050) is MOVE_FAILED and not in `fallback`. `calls`
+ *   counts move spawns only, not status reads.
  */
 async function moveManyToDone(issueNums, deps = {}) {
   const moveOne = deps.moveOne || moveToDone;
+  const exec = deps.exec || execAsync;
+  const readStatus = deps.readStatus || readBoardStatus;
+  const now = deps.now || Date.now;
+  const budgetMs = deps.budgetMs ?? MOVE_BUDGET_MS;
+  // The budget runs from the caller's start when given (runBatch passes its
+  // own), so time already spent preparing the batch is deducted (#4050).
+  const start = deps.start ?? now();
+  const remaining = () => budgetMs - (now() - start);
+  const budgetSpent = (n) => ({
+    moved: false,
+    error: { code: 'MOVE_FAILED', message: `Failed to move #${n} to done: not attempted — the ${budgetMs} ms move budget was spent` },
+  });
+  const noFallback = (n) => ({
+    moved: false,
+    error: { code: 'MOVE_FAILED', message: `Failed to move #${n} to done: the batched move did not report it done, and no fallback move fit the ${budgetMs} ms move budget` },
+  });
+  // `cutAfterMs` is the batched spawn's own timeout — the limit that cut it
+  // off — never budgetMs, which the spawn is clipped below.
+  const outcomeUnknown = (n, status, cutAfterMs) => ({
+    moved: false,
+    error: {
+      code: 'MOVE_FAILED',
+      message: `Failed to move #${n} to done: the batched move attempted it and was cut off by its ${cutAfterMs} ms timeout; its outcome is unknown (board status ${status == null ? 'unreadable' : `"${status}"`}, and a gh process the kill did not reach may still move it), and no fallback move fit the ${budgetMs} ms move budget`,
+    },
+  });
   const nums = [...new Set(issueNums)];
   const results = new Map();
   if (nums.length === 0) return { results, calls: 0, fallback: [] };
   if (nums.length === 1) {
+    if (remaining() < DEFAULT_TIMEOUT_MS) {
+      results.set(nums[0], budgetSpent(nums[0]));
+      return { results, calls: 0, fallback: [] };
+    }
     results.set(nums[0], await moveOne(nums[0]));
     return { results, calls: 1, fallback: [] };
   }
   let stdout = '';
-  try {
-    // One call does every member's mutation, so its bound grows with the batch.
-    const timeout = 30000 + 3000 * nums.length;
-    ({ stdout } = await execAsync(`gh pmu move ${nums.join(' ')} --status done --yes`, { ...EXEC_OPTS, timeout }));
-  } catch (e) {
-    stdout = e && e.stdout ? e.stdout.toString() : '';
+  let calls = 0;
+  let cutOff = false;
+  // One call does every member's mutation, so its bound grows with the
+  // batch — capped below the caller's budget, and never past what is left
+  // of the move budget (#4050) less the status-read reserve (#4092).
+  const timeout = Math.min(batchMoveTimeoutMs(nums.length), remaining() - MOVE_VERIFY_RESERVE_MS);
+  if (timeout > 0) {
+    calls = 1;
+    try {
+      ({ stdout } = await exec(`gh pmu move ${nums.join(' ')} --status done --yes`, { ...EXEC_OPTS, timeout }));
+    } catch (e) {
+      stdout = e && e.stdout ? e.stdout.toString() : '';
+      // lib/exec.js normalizes a timeout kill to ETIMEDOUT (#2469): the call
+      // was stopped, not finished, so its output may lack members it moved.
+      cutOff = Boolean(e && e.code === 'ETIMEDOUT');
+    }
   }
   const moved = new Set([...String(stdout || '').matchAll(/Updating #(\d+)\.\.\. done\b/g)].map((m) => Number(m[1])));
-  const fallback = nums.filter((n) => !moved.has(n));
-  for (const n of nums) {
-    if (moved.has(n)) results.set(n, { moved: true });
-    else results.set(n, await moveOne(n));
+  // After a cut-off, every unconfirmed member's board status is read, side by
+  // side, within the reserve the batched spawn left unused (#4092).
+  const boardStatus = new Map();
+  if (cutOff) {
+    const unconfirmed = nums.filter((n) => !moved.has(n));
+    const read = await Promise.all(unconfirmed.map(async (n) => {
+      try { return await readStatus(n, MOVE_VERIFY_RESERVE_MS); } catch (_e) { return null; }
+    }));
+    unconfirmed.forEach((n, i) => boardStatus.set(n, read[i]));
   }
-  return { results, calls: 1 + fallback.length, fallback };
+  const isDone = (status) => typeof status === 'string' && status.trim().toLowerCase() === 'done';
+  const readDone = async (n) => {
+    try { return isDone(await readStatus(n, MOVE_VERIFY_RESERVE_MS)); } catch (_e) { return false; }
+  };
+  const fallback = [];
+  for (const n of nums) {
+    if (moved.has(n) || isDone(boardStatus.get(n))) {
+      results.set(n, { moved: true });
+    } else if (remaining() < DEFAULT_TIMEOUT_MS) {
+      // A fallback starts only when its own bound still fits the budget.
+      if (calls === 0) results.set(n, budgetSpent(n));
+      else if (cutOff) results.set(n, outcomeUnknown(n, boardStatus.get(n), timeout));
+      else results.set(n, noFallback(n));
+    } else {
+      fallback.push(n);
+      let result = await moveOne(n);
+      // The timeout kill stops the shell lib/exec.js spawns; a gh grandchild
+      // can outlive it (Windows) and move this member while the fallback
+      // runs, making the fallback fail. Both target Done, so after a cut-off
+      // a failed fallback is checked against the board once more: Done there
+      // is the true outcome, whichever call made it (#4092).
+      if (cutOff && !(result && result.moved) && await readDone(n)) result = { moved: true };
+      results.set(n, result);
+    }
+  }
+  return { results, calls: calls + fallback.length, fallback };
+}
+
+// ─── Post-move state check (#4070) ───
+
+/**
+ * Waits before each read round of confirmClosed, in ms. A Done move does not
+ * close the issue itself: the project's "Auto-close issue" workflow does, a
+ * few seconds later and not always, so the first round usually finds the
+ * issue still OPEN and later rounds re-read only the issues not yet CLOSED.
+ */
+const CLOSE_CHECK_DELAYS_MS = [1500, 2500, 4000];
+
+/**
+ * Bound on the whole post-move state check, in ms. It runs in the finish
+ * phase, inside the 30 s MOVE_BUDGET_MS leaves of the 120000 ms Bash default;
+ * no read round starts once this is spent, and each read is bounded by what
+ * is left of it.
+ */
+const CLOSE_CHECK_BUDGET_MS = 12000;
+
+/**
+ * @param {string|null|undefined} state - a GitHub issue state as read
+ * @returns {boolean} whether it is CLOSED; null, unreadable and OPEN are not
+ */
+function isClosedState(state) {
+  return typeof state === 'string' && state.trim().toUpperCase() === 'CLOSED';
+}
+
+/**
+ * The repository the board's issues live in: `.gh-pmu.json` `repositories[0]`
+ * as `owner/name`, the repository `gh pmu move` acts on. Null when the file is
+ * absent, unreadable or names no well-formed slug; gh then resolves the
+ * repository from the git remote, as before.
+ * @param {string} [root] - the project root holding `.gh-pmu.json`
+ * @returns {string|null}
+ */
+function boardRepo(root = process.cwd()) {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(root, '.gh-pmu.json'), 'utf8'));
+    const slug = Array.isArray(cfg.repositories) ? cfg.repositories[0] : null;
+    return typeof slug === 'string' && /^[\w.-]+\/[\w.-]+$/.test(slug) ? slug : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+/**
+ * Read one issue's GitHub open/closed state (`gh issue view <n> --json state
+ * [--repo <owner/name>]`). gh prints `{"state":"OPEN"}` or `{"state":"CLOSED"}`
+ * (checked against rubrical-worker/idpf-praxis-dev #3882 and #4070, 2026-12-01).
+ * @param {number} issueNum
+ * @param {number} timeout - bound on the spawn, in ms
+ * @param {Function} [exec] - injectable for tests; defaults to the guarded executor
+ * @param {string|null} [repo] - `owner/name`; defaults to boardRepo(), the repository the board move used
+ * @returns {Promise<string|null>} `OPEN`, `CLOSED`, or null when the output carries no state
+ * @throws when the spawn fails or its output is not JSON (confirmClosed reads that as unreadable)
+ */
+async function readIssueState(issueNum, timeout, exec = execAsync, repo = boardRepo()) {
+  const repoFlag = repo ? ` --repo ${repo}` : '';
+  const { stdout } = await exec(`gh issue view ${issueNum} --json state${repoFlag}`, { ...EXEC_OPTS, timeout });
+  const data = JSON.parse(String(stdout || '').trim());
+  return data && typeof data.state === 'string' ? data.state : null;
+}
+
+/**
+ * Confirm that issues moved to Done actually closed (#4070). The board move
+ * and the issue's open/closed state are separate: a Done move leaves closing
+ * to the project's auto-close workflow, which runs asynchronously and is not
+ * guaranteed. On 2026-11-29 one of 38 issues a batch moved stayed OPEN and
+ * nothing in the run noticed. Each round reads, side by side, every issue not
+ * yet CLOSED; the check ends when all are CLOSED, the rounds run out, or the
+ * budget is spent.
+ * @param {number[]} issueNums
+ * @param {{ readState?: Function, wait?: Function, delaysMs?: number[], now?: Function, budgetMs?: number }} [deps] -
+ *   injectable for tests; `readState(n, timeoutMs)` resolves an issue's state
+ * @returns {Promise<{ states: Map<number, string|null>, reads: number }>}
+ *   the last state read per issue — null when never readable — and the reads made
+ */
+async function confirmClosed(issueNums, deps = {}) {
+  const readState = deps.readState || readIssueState;
+  const wait = deps.wait || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const delays = deps.delaysMs || CLOSE_CHECK_DELAYS_MS;
+  const now = deps.now || Date.now;
+  const budgetMs = deps.budgetMs ?? CLOSE_CHECK_BUDGET_MS;
+  const start = now();
+  const states = new Map(issueNums.map((n) => [n, null]));
+  let reads = 0;
+  for (const delay of delays) {
+    const pending = [...states.keys()].filter((n) => !isClosedState(states.get(n)));
+    if (pending.length === 0) break;
+    // The wait is clipped to what is left, and each read is bounded by what is
+    // left after it, so the whole check stays within budgetMs.
+    const beforeWait = budgetMs - (now() - start);
+    if (beforeWait <= 0) break;
+    if (delay > 0) await wait(Math.min(delay, beforeWait));
+    const left = budgetMs - (now() - start);
+    if (left <= 0) break;
+    const read = await Promise.all(pending.map(async (n) => {
+      try { return await readState(n, Math.min(left, MOVE_VERIFY_RESERVE_MS)); } catch (_e) { return null; }
+    }));
+    reads += pending.length;
+    pending.forEach((n, i) => states.set(n, read[i]));
+  }
+  return { states, reads };
+}
+
+/**
+ * Attach each moved issue's checked GitHub state to its move result, so
+ * finishIssue can say whether it closed. Results for issues not moved are
+ * left as they are.
+ * @param {Map<number, object>} results - moveToDone-shaped results, by issue
+ * @param {object} [deps] - passed to confirmClosed
+ * @returns {Promise<number>} the state reads made
+ */
+async function checkMovedClosed(results, deps = {}) {
+  const moved = [...results.entries()].filter(([, r]) => r && r.moved).map(([n]) => n);
+  if (moved.length === 0) return 0;
+  const { states, reads } = await confirmClosed(moved, deps);
+  for (const n of moved) results.set(n, { ...results.get(n), issueState: states.get(n) });
+  return reads;
 }
 
 // ─── PRD tracker lifecycle box (#3636) ───
@@ -992,7 +1261,8 @@ async function runReleaseHandoff(issueNum, { issue, fileQaFn, writeBodyFn = defa
  *   forceMove, diff verification still runs, so its warnings stay in the envelope.
  * @param {object} [options.deps] - Injected collaborators for tests: `fileQaFn`
  *   `writeBodyFn` and `gateMarkersPath` (release hand-off), `resolvePrdTracker`, `checkLifecycleBox`
- *   and `load` (the PRD tracker lifecycle box, see applyTestPlanApprovedBox).
+ *   and `load` (the PRD tracker lifecycle box, see applyTestPlanApprovedBox),
+ *   `moveOne` (the move to Done) and `closeCheck` (confirmClosed's deps, #4070).
  * @param {object} [options.batch] - Set by runBatch (#4029): the batch-invariant
  *   lookups (branch tracker, parent views) one batch shares. Absent for one issue.
  * @returns {Promise<object>} JSON envelope
@@ -1001,10 +1271,15 @@ async function runSingleIssue(issueNum, options = {}) {
   const prepared = await prepareIssue(issueNum, options);
   if (prepared.envelope) return prepared.envelope;
   const { state } = prepared;
+  const deps = options.deps || {};
   let moveResult = null;
   if (state.wantsMove) {
     state.roundTrips++;
-    moveResult = await moveToDone(issueNum);
+    moveResult = await (deps.moveOne || moveToDone)(issueNum);
+    // #4070: a Done move does not close the issue; read whether it closed.
+    const results = new Map([[issueNum, moveResult]]);
+    state.roundTrips += await checkMovedClosed(results, deps.closeCheck);
+    moveResult = results.get(issueNum);
   }
   return finishIssue(state, moveResult);
 }
@@ -1195,6 +1470,16 @@ async function finishIssue(state, moveResult) {
     movedToDone = moveResult.moved;
   }
 
+  // #4070: the board says Done; the issue may still be OPEN. A moved issue
+  // whose checked state is not CLOSED — OPEN, unreadable, or never checked —
+  // is never reported Done without this warning.
+  const closed = movedToDone ? isClosedState(moveResult.issueState) : null;
+  if (closed === false) {
+    const seen = moveResult.issueState == null ? 'its GitHub state could not be read' : `its GitHub state is ${moveResult.issueState}`;
+    const notClosedWarning = { code: 'NOT_CLOSED', message: `Issue #${issueNum} moved to Done, but ${seen}: the project's auto-close did not close it. Close it by hand: gh issue close ${issueNum}` };
+    warnings.push(notClosedWarning);
+  }
+
   // The guard above is silent by construction: movedToDone is false both when
   // no move was due and when the epic guard suppressed one. Name the second
   // case so a caller can tell them apart (#2670).
@@ -1260,6 +1545,9 @@ async function finishIssue(state, moveResult) {
   const gates = {
     movedToDone
   };
+  if (closed !== null) {
+    gates.closed = closed;
+  }
   if (moveSkip.skippedReason) {
     gates.skippedReason = moveSkip.skippedReason;
   }
@@ -1292,15 +1580,20 @@ async function finishIssue(state, moveResult) {
  * still moved and reported, never abandoned.
  * @param {number[]} issues
  * @param {object} options - as runSingleIssue, applied to every issue
- * @param {{ moveOne?: Function, prepare?: Function, finish?: Function }} [batchDeps] -
- *   injectable for tests: `moveOne` is passed to moveManyToDone; `prepare` and
- *   `finish` replace prepareIssue and finishIssue
+ * @param {{ moveOne?: Function, prepare?: Function, finish?: Function, now?: Function, closeCheck?: object }} [batchDeps] -
+ *   injectable for tests: `moveOne` and `now` are passed to moveManyToDone,
+ *   with this run's start as the move budget's start; `prepare` and
+ *   `finish` replace prepareIssue and finishIssue; `closeCheck` is passed to
+ *   confirmClosed (#4070)
  * @returns {Promise<object>} the batch envelope, with `moveBatch` naming the
  *   issues moved, the move calls made, and any issue moved on its own
  */
 async function runBatch(issues, options = {}, batchDeps = {}) {
   const prepare = batchDeps.prepare || prepareIssue;
   const finish = batchDeps.finish || finishIssue;
+  // The move budget starts here, not at the moves, so preparing every
+  // member is deducted from it (#4050).
+  const start = batchDeps.start ?? (batchDeps.now || Date.now)();
   const thrown = (num, e) => ({ envelope: buildErrorEnvelope([{ code: 'UNEXPECTED', message: `#${num}: ${(e && e.message) || e}` }]) });
   // A repeated number is one issue (#4029): processed once, at its first
   // position. Processing it twice would finish both entries as moved and
@@ -1318,7 +1611,9 @@ async function runBatch(issues, options = {}, batchDeps = {}) {
     }
   }
   const movers = prepared.filter((p) => p.state && p.state.wantsMove).map((p) => p.state.issueNum);
-  const moves = await moveManyToDone(movers, batchDeps);
+  const moves = await moveManyToDone(movers, { ...batchDeps, start });
+  // #4070: every moved member's GitHub state, read before any is finished.
+  const stateReads = await checkMovedClosed(moves.results, batchDeps.closeCheck);
   const results = [];
   for (const p of prepared) {
     if (p.envelope) {
@@ -1331,12 +1626,21 @@ async function runBatch(issues, options = {}, batchDeps = {}) {
       }
     }
   }
-  const envelope = buildBatchEnvelope(unique, results, moves.calls);
+  const envelope = buildBatchEnvelope(unique, results, moves.calls + stateReads);
   if (repeated.length) {
     const duplicateWarning = { code: 'DUPLICATE_ISSUES', message: `Repeated in --issues and processed once: ${repeated.map((n) => `#${n}`).join(', ')}.` };
     envelope.warnings.push(duplicateWarning);
   }
   envelope.moveBatch = { issues: movers, calls: moves.calls, fallback: moves.fallback };
+  // #4070: every member the batch moved to Done that did not close, by number.
+  envelope.notClosed = movers.filter((n) => {
+    const r = moves.results.get(n);
+    return r && r.moved && !isClosedState(r.issueState);
+  });
+  if (envelope.notClosed.length) {
+    const notClosedBatchWarning = { code: 'NOT_CLOSED', message: `Moved to Done but not closed: ${envelope.notClosed.map((n) => `#${n}`).join(', ')}. The project's auto-close did not close ${envelope.notClosed.length === 1 ? 'it' : 'them'}; close each by hand with gh issue close <N>.` };
+    envelope.warnings.push(notClosedBatchWarning);
+  }
   return envelope;
 }
 
@@ -1547,6 +1851,16 @@ module.exports = {
   runDiffVerification,
   moveToDone,
   moveManyToDone,
+  batchMoveTimeoutMs,
+  BATCH_MOVE_TIMEOUT_CAP_MS,
+  MOVE_BUDGET_MS,
+  MOVE_VERIFY_RESERVE_MS,
+  readBoardStatus,
+  readIssueState,
+  boardRepo,
+  confirmClosed,
+  CLOSE_CHECK_DELAYS_MS,
+  CLOSE_CHECK_BUDGET_MS,
   prepareIssue,
   finishIssue,
   runBatch,

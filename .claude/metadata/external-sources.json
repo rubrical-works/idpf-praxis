@@ -44,10 +44,11 @@
       "pinned": "0317eb8b858c991c57721358daaee19dbe8c814d",
       "license": "MIT",
       "copyright": "Copyright (c) 2026 Cursor",
-      "relationship": "compared",
-      "taken": "nothing",
+      "relationship": "inspired-by",
+      "taken": "The branch-scoped review idea behind /code-review --diff (#3075, shipped by #3114); no text or code.",
       "landedIn": [
-        "Docs/05-Comparisons/Compare-Thermos.md"
+        "Docs/05-Comparisons/Compare-Thermos.md",
+        "CommandsSrc/code-review.md"
       ],
       "issue": 3074,
       "date": "2026-10-17"

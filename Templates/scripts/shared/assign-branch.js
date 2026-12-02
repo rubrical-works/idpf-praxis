@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * @description Interactive issue-to-branch assignment. Lists unassigned issues and open branches, supports direct assignment via arguments, and --add-ready flag for bulk-assigning all unassigned 'ready' status issues to the current branch. Used by /assign-branch command.
  * @checksum sha256:placeholder
  *
@@ -21,6 +21,19 @@ const { execFileTimed: execFileSync, DEFAULT_TIMEOUT_MS, normalizeTimeoutError }
 const { getAllOpenTrackers, findActiveTrackers } = require('./lib/active-label.js');
 const { validateIssueNumber } = require('./lib/input-validation.js');
 const { findRetired, wantsHelp, helpEnvelope } = require('./lib/command-args.js');
+// #4090: a mutating gh inside an idpf-implementer run is refused before it spawns.
+const { guardGhArgs } = require('./lib/gh.js');
+
+/** The guard for one spawn by `spawnFn`: null to proceed, the refusal Error otherwise. */
+function ghRefusal(cmd, args, spawnFn) {
+    if (cmd !== 'gh') return null;
+    try {
+        guardGhArgs(args, { spawnFns: [spawnFn], source: 'assign-branch.js' });
+        return null;
+    } catch (err) {
+        return err;
+    }
+}
 
 // Timing helper
 let showTiming = false;
@@ -41,21 +54,26 @@ const LARGE_SELECTION_THRESHOLD = 20;  // Warn when assigning more issues than t
 const PARALLEL_BATCH_SIZE = 5;         // Number of issues to assign in parallel
 const PARALLEL_THRESHOLD = 3;          // Use parallel assignment above this count
 const PER_ISSUE_MOVE_MS = 3000;        // Added to the batched move's budget per issue (#3525)
+const BATCH_MOVE_TIMEOUT_CAP_MS = 90000; // Ceiling on that budget, below the 120000 ms Bash call limit (#4050)
 const LABEL_BATCH_CAP = 50;            // Issues per batched GraphQL label query (#3724)
 
 /**
  * Budget for one batched `gh pmu move` over `count` issues (#3525). gh-pmu
  * writes each issue's field in turn, so a fixed single-issue budget kills a
  * large batch that would have succeeded. The default stays the floor; each
- * issue adds PER_ISSUE_MOVE_MS, above the ~1.5–2s per write observed.
+ * issue adds PER_ISSUE_MOVE_MS, above the ~1.5–2s per write observed. The
+ * growth stops at BATCH_MOVE_TIMEOUT_CAP_MS (#4050): the script runs as one
+ * Bash call whose default limit is 120000 ms, so an uncapped budget let one
+ * spawn outlive its caller. done-preamble.js caps its batched move the same.
  */
 function batchMoveTimeoutMs(count) {
-    return DEFAULT_TIMEOUT_MS + PER_ISSUE_MOVE_MS * Math.max(0, count);
+    return Math.min(DEFAULT_TIMEOUT_MS + PER_ISSUE_MOVE_MS * Math.max(0, count), BATCH_MOVE_TIMEOUT_CAP_MS);
 }
 
 function execSyncSafe(cmd) {
     try {
         const parts = cmd.split(/\s+/);
+        if (ghRefusal(parts[0], parts.slice(1), execFileSync)) return null;
         return execFileSync(parts[0], parts.slice(1), { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
     } catch {
         return null;
@@ -79,6 +97,8 @@ async function execAsyncSafe(cmd, args) {
  */
 async function execAsyncResult(cmd, args, timeoutMs = DEFAULT_TIMEOUT_MS) {
     return new Promise((resolve) => {
+        const refused = ghRefusal(cmd, args, execFile);
+        if (refused) return resolve({ ok: false, timedOut: false, code: refused.code, stdout: '', stderr: refused.message, timeoutMs });
         execFile(cmd, args, { encoding: 'utf-8', timeout: timeoutMs }, (err, stdout, stderr) => {
             const out = { stdout: (stdout || '').trim(), stderr: (stderr || '').trim(), timeoutMs };
             if (!err) return resolve({ ok: true, timedOut: false, code: 0, ...out });
@@ -735,7 +755,13 @@ function isSingleChildAlreadyLinked(output, issueNumber, tracker) {
  */
 function linkOneToTracker(issueNumber, tracker) {
     return new Promise((resolve) => {
-        execFile('gh', ['pmu', 'sub', 'add', String(tracker), String(issueNumber)],
+        const subAddArgs = ['pmu', 'sub', 'add', String(tracker), String(issueNumber)];
+        const refused = ghRefusal('gh', subAddArgs, execFile);
+        if (refused) {
+            console.log(`    ⚠ Failed to link #${issueNumber} to tracker #${tracker}: ${refused.message}`);
+            return resolve({ result: 'failed', reason: refused.message });
+        }
+        execFile('gh', subAddArgs,
             { encoding: 'utf-8', timeout: DEFAULT_TIMEOUT_MS }, (err, stdout, stderr) => {
                 const fail = (reason) => {
                     const limit = subIssueLimitIn(reason);
@@ -806,8 +832,8 @@ function parseSubAddBatchOutput(output) {
  */
 function linkBatchToTracker(issueNumbers, tracker) {
     return new Promise((resolve) => {
-        execFile('gh', ['pmu', 'sub', 'add', String(tracker), ...issueNumbers.map(String)],
-            { encoding: 'utf-8', timeout: DEFAULT_TIMEOUT_MS }, (err, stdout, stderr) => {
+        const subAddArgs = ['pmu', 'sub', 'add', String(tracker), ...issueNumbers.map(String)];
+        const settle = (err, stdout, stderr) => {
                 const parsed = parseSubAddBatchOutput(stdout);
                 const outcome = emptyLinkOutcome();
                 for (const num of issueNumbers) {
@@ -833,7 +859,11 @@ function linkBatchToTracker(issueNumbers, tracker) {
                     }
                 }
                 resolve(outcome);
-            });
+            };
+        // #4090: a refusal fails every child with its reason, as a failed run would.
+        const refused = ghRefusal('gh', subAddArgs, execFile);
+        if (refused) return settle(refused, '', refused.message);
+        execFile('gh', subAddArgs, { encoding: 'utf-8', timeout: DEFAULT_TIMEOUT_MS }, settle);
     });
 }
 
@@ -1464,6 +1494,7 @@ module.exports = {
     PARALLEL_BATCH_SIZE,
     PARALLEL_THRESHOLD,
     PER_ISSUE_MOVE_MS,
+    BATCH_MOVE_TIMEOUT_CAP_MS,
     LABEL_BATCH_CAP,
     batchMoveTimeoutMs,
     // Export for mocking

@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.124.0
+ * @framework-script 0.125.0
  * test-runner.js — suite resolution, scoped routing, sweep sets, run
  * classification (#2852).
  *
@@ -14,6 +14,16 @@
  * runs each suite's per-AC selector — never a test — and prints the plan
  * `scopedPlan` builds from the results. The selector spawn is runner-probe.js's
  * `runSelectorCommand`, injected, so this module still spawns nothing itself.
+ * `test-runner.js sweep --files <changed...>` (#4130) is the Step 4f sweep:
+ * it runs each `sweepSelect` selector and every phase of every run, through
+ * runner-probe.js's `runSelectorCommand` and `runPhaseCommand`, injected the
+ * same way, and prints one report of `classifyRunResult()` verdicts.
+ *
+ * ONE BUILT-IN SELECTOR, OPT-IN AND PER-AC ONLY (#4164). A suite may name
+ * `scopedSelect: "paired"` in place of a command: `pairedSelection()` maps
+ * each changed source to its stem-paired tests by the coverage audit's
+ * conventions, reading the tree and spawning nothing. It is never a default,
+ * and `sweepSelect`, the Step 4f sweep and Tier 1 never read it.
  *
  * ONE SHAPE, WHATEVER THE DECLARATION FORM. `resolveSuites` desugars the
  * `testCommand` string and the `verificationCommands` array into the same
@@ -515,8 +525,12 @@ function resolveSuites(cwd = process.cwd()) {
  *   one is left out of every placeholder expansion, and a suite whose every matched
  *   file was deleted is listed in `selectedNone` instead of run. Absent,
  *   every changed file is taken as present.
+ *   `excludeWorktrees` (#4089) states the run is launched from the project
+ *   root, where kept `.tmp-wt-*` worktrees sit: each unnarrowed run appends
+ *   its suite's declared `worktreeExclude`. A narrowed run names its files and
+ *   is untouched; absent or false — a member's in-worktree run — nothing is.
  */
-function scopedInvocations({ suites = [], changedFiles = [], inWorktree = false, sparse, selections, selectionTier = 'scoped', platform = process.platform, exists = () => true } = {}) {
+function scopedInvocations({ suites = [], changedFiles = [], inWorktree = false, sparse, selections, selectionTier = 'scoped', platform = process.platform, exists = () => true, excludeWorktrees = false } = {}) {
   assertTier(selectionTier);
   const runs = [];
   const warnings = [];
@@ -648,7 +662,10 @@ function scopedInvocations({ suites = [], changedFiles = [], inWorktree = false,
     }
 
     chunks.forEach((chunk, i) => {
-      const run = { suiteId: suite.id, mode, command: chunk.command, narrowed, files: chunk.files, cwd: suiteCwd(suite), kind: suite.kind };
+      // #4089: a whole-tree run launched from the root collects a kept
+      // .tmp-wt-* worktree's tests unless the suite's own exclusion reaches it.
+      const command = excludeWorktrees && !narrowed ? withWorktreeExclude(suite, chunk.command) : chunk.command;
+      const run = { suiteId: suite.id, mode, command, narrowed, files: chunk.files, cwd: suiteCwd(suite), kind: suite.kind };
       if (chunks.length > 1) run.chunk = { index: i + 1, of: chunks.length };
       if (fallback) run.selection = fallback;
       runs.push(run);
@@ -682,6 +699,20 @@ function scopedInvocations({ suites = [], changedFiles = [], inWorktree = false,
 }
 
 /**
+ * The command a selected run carries its tests in. The suite's own `scoped.command`
+ * when it declares one; otherwise, for the built-in paired selector (#4164) on
+ * a `path`-mode suite — the registry's paired harnesses declare no command —
+ * its `full` command with the selected tests appended. A command selector
+ * keeps today's rule: no `{files}` placeholder, no narrowing.
+ */
+function selectedTemplate(suite) {
+  const scoped = suite.scoped || {};
+  if (typeof scoped.command === 'string') return scoped.command;
+  if (suite.scopedSelect === PAIRED_SELECTOR && scoped.mode === 'path' && typeof suite.full === 'string') return `${suite.full} {files}`;
+  return undefined;
+}
+
+/**
  * One suite's per-AC run as its selector decides it (#3318).
  *
  * Mirrors the Step 4f sweep's use of `resolveSelection`, with one difference:
@@ -708,7 +739,7 @@ function selectedRun(suite, result, changedFiles, platform, tier = 'scoped') {
   }
   if (selection.mode !== 'selected') return touched(selection);
 
-  const template = (suite.scoped || {}).command;
+  const template = selectedTemplate(suite);
   if (typeof template !== 'string' || !template.includes('{files}')) {
     return touched({ fallback: 'no-files-placeholder', report: 'the scoped command has no {files} placeholder to carry every selected test' });
   }
@@ -783,8 +814,10 @@ function deferredInvocations({ suites = [], changedFiles = [], cannotNarrow = []
   }
   const narrowSuites = parallel.filter((s) => narrowIds.includes(s.id));
 
-  const scoped = scopedInvocations({ suites: exclusive, changedFiles, exists });
-  const late = scopedInvocations({ suites: narrowSuites, changedFiles, exists });
+  // #4089: these run at the tracker root, where a kept .tmp-wt-* worktree
+  // sits — an unnarrowed run carries its suite's declared worktreeExclude.
+  const scoped = scopedInvocations({ suites: exclusive, changedFiles, exists, excludeWorktrees: true });
+  const late = scopedInvocations({ suites: narrowSuites, changedFiles, exists, excludeWorktrees: true });
   const ran = new Set([...scoped.runs, ...late.runs].flatMap((r) => r.suiteIds));
   // #3300: a suite its own `onScoped: 'skip'` declaration skipped matched —
   // reported as skipped, never as unmatched (every shipped e2e harness).
@@ -813,6 +846,40 @@ function deferredInvocations({ suites = [], changedFiles = [], cannotNarrow = []
 /** The prefix framework-owned worktrees carry under the project root. */
 const WORKTREE_PREFIX = '.tmp-wt-';
 
+/** Whether a suite declares the argument that keeps its runner out of `.tmp-wt-*` worktrees (#4089). */
+function declaresWorktreeExclude(suite) {
+  return typeof suite.worktreeExclude === 'string' && suite.worktreeExclude.trim() !== '';
+}
+
+/**
+ * A root-launched, whole-tree command with the suite's declared
+ * `worktreeExclude` appended (#4089). The project names the argument — the
+ * framework ships no runner table (#3132) — so an undeclared suite's command
+ * is returned unchanged and nothing is injected.
+ */
+function withWorktreeExclude(suite, command) {
+  return declaresWorktreeExclude(suite) ? `${command} ${suite.worktreeExclude.trim()}` : command;
+}
+
+/**
+ * The preflight a `--concurrent` plan reports before its first spawn (#4094):
+ * one `WORKTREE_EXCLUDE_UNDECLARED` warning per suite a root run reaches (all
+ * but manual-only) that declares no `worktreeExclude`. The post-merge pass and
+ * Step 4f run at the root while member worktrees are live, so such a suite
+ * collects their tests too. The argument is the project's to name, as
+ * withWorktreeExclude() says; the warning names the suite and what to declare.
+ *
+ * @param {object[]} suites - the project's resolved suites
+ * @returns {Array<{code: string, suite: string, message: string}>}
+ */
+function worktreeExcludeWarnings(suites = []) {
+  return suites.filter((s) => s && !isManualOnly(s) && !declaresWorktreeExclude(s)).map((s) => ({
+    code: 'WORKTREE_EXCLUDE_UNDECLARED',
+    suite: s.id,
+    message: `Suite ${s.id} declares no worktreeExclude: under --concurrent its root-launched runs — the post-merge pass and Step 4f — collect the tests of every live ${WORKTREE_PREFIX}* member worktree too. Declare its runner's own exclusion of ${WORKTREE_PREFIX}* as testing.suites[].worktreeExclude for ${s.id} (e.g. Jest --testPathIgnorePatterns=<rootDir>/\\.tmp-wt-). Until then a failure located only under a live worktree is attributed to that member, and each live worktree adds its tests to the run.`,
+  }));
+}
+
 /**
  * Worktree directories still under the project root when the parent's own
  * suites are about to run (#3132). Worktrees sit under the root (#3123), so
@@ -822,25 +889,45 @@ const WORKTREE_PREFIX = '.tmp-wt-';
  * kept after a halt, or created by an unrelated caller — is reported by path
  * and the run continues.
  *
- * @param {{root: string, fs?: {readdirSync: Function}}} input
- * @returns {{paths: string[], report: string|null}}
+ * #4089: a suite declaring `worktreeExclude` keeps its root-launched,
+ * whole-tree runs out of these directories. Each path is reported `excluded`
+ * when every suite a root run reaches (all but manual-only) declares one;
+ * otherwise `possibly-collected`, naming each suite that declares none —
+ * `possibly collected — declare worktreeExclude for <suite>`. `suites`
+ * defaults to the project's own declaration, resolved from `root`; with no
+ * suite declared the report keeps the generic wording.
+ *
+ * @param {{root: string, fs?: {readdirSync: Function}, suites?: object[]}} input
+ * @returns {{paths: string[], entries?: Array<{path: string, status: 'excluded'|'possibly-collected', suites: string[]}>,
+ *            report: string|null}}
  */
-function leftoverWorktrees({ root, fs = require('fs') } = {}) {
-  let entries;
+function leftoverWorktrees({ root, fs = require('fs'), suites } = {}) {
+  let dirents;
   try {
-    entries = fs.readdirSync(root, { withFileTypes: true });
+    dirents = fs.readdirSync(root, { withFileTypes: true });
   } catch {
     return { paths: [], report: null };
   }
-  const paths = entries
+  const paths = dirents
     .filter((e) => e.isDirectory() && e.name.startsWith(WORKTREE_PREFIX))
     .map((e) => `${root}/${e.name}`)
     .sort();
   if (paths.length === 0) return { paths, report: null };
+
+  const reached = (Array.isArray(suites) ? suites : resolveSuites(root).suites).filter((s) => s && !isManualOnly(s));
+  const collecting = reached.filter((s) => !declaresWorktreeExclude(s)).map((s) => s.id);
+  const status = reached.length > 0 && collecting.length === 0 ? 'excluded' : 'possibly-collected';
+  const entries = paths.map((p) => ({ path: p, status, suites: [...collecting] }));
+  const describe = () => {
+    if (status === 'excluded') return 'excluded from the sweep — every suite declares worktreeExclude';
+    if (reached.length === 0) return "possibly collected by the project's suites";
+    return `possibly collected — declare worktreeExclude for ${collecting.join(', ')}`;
+  };
   return {
     paths,
-    report: `Worktree director${paths.length === 1 ? 'y' : 'ies'} still present under the project root — possibly collected by the project's suites:\n`
-      + paths.map((p) => `  - ${p}`).join('\n'),
+    entries,
+    report: `Worktree director${paths.length === 1 ? 'y' : 'ies'} still present under the project root:\n`
+      + paths.map((p) => `  - ${p} — ${describe()}`).join('\n'),
   };
 }
 
@@ -873,7 +960,158 @@ function assertTier(tier) {
 function selectorKey(suite, tier = 'sweep') {
   assertTier(tier);
   if (tier === 'scoped' && isCommand(suite.scopedSelect)) return 'scopedSelect';
-  return isCommand(suite.sweepSelect) ? 'sweepSelect' : null;
+  // #4164: `paired` names the built-in per-AC selector, never a command — as
+  // a `sweepSelect` it is not a selector at all, so the sweep and Tier 1
+  // never run it.
+  return isCommand(suite.sweepSelect) && suite.sweepSelect !== PAIRED_SELECTOR ? 'sweepSelect' : null;
+}
+
+// --- The built-in paired selector (#4164) ---
+
+/**
+ * The value of `scopedSelect` that names the built-in per-AC selector rather
+ * than a command (#4164). Opt-in: a suite carries it only when the project
+ * set it (`/charter --ac-scope paired`, or an accepted harness-selection
+ * offer). Read at the per-AC tier alone.
+ */
+const PAIRED_SELECTOR = 'paired';
+
+/**
+ * The pairing conventions the coverage audit uses, as the project holds them
+ * (`.claude/skills/` is copied into every project). Absent — the skill not
+ * installed — the paired selector falls back to the touched files and says so.
+ */
+const PAIRING_CONVENTIONS_REL = '.claude/skills/tdd-refactor-coverage-audit/resources/test-coverage-conventions.json';
+
+/** Directories the paired selector's walk never enters: dependencies, build output, framework worktrees. */
+const PAIRING_SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build']);
+const PAIRING_MAX_DEPTH = 12;
+
+/** Every file under `root`, repo-relative with `/`, skipping PAIRING_SKIP_DIRS and `.tmp-*`. */
+function listProjectFiles(root, fs, path) {
+  const out = [];
+  const walk = (rel, depth) => {
+    if (depth > PAIRING_MAX_DEPTH) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(rel ? path.join(root, rel) : root, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (PAIRING_SKIP_DIRS.has(e.name) || e.name.startsWith('.tmp-')) continue;
+      const child = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) walk(child, depth + 1);
+      else if (e.isFile()) out.push(child);
+    }
+  };
+  walk('', 0);
+  return out;
+}
+
+/** A file's directory (`''` at the root), stem and extension, as the coverage audit splits them. */
+function splitPath(file) {
+  const slash = file.lastIndexOf('/');
+  const base = file.slice(slash + 1);
+  const dot = base.lastIndexOf('.');
+  return { dir: slash === -1 ? '' : file.slice(0, slash), stem: dot <= 0 ? base : base.slice(0, dot) };
+}
+
+/** A test pattern with `{dir}` and `{stem}` bound, a leading `/` from an empty `{dir}` dropped. */
+const bindPattern = (pattern, dir, stem) => pattern.split('{dir}').join(dir).split('{stem}').join(stem).replace(/^\/+/, '');
+
+/** A conventions list as its strings: anything not an array — a malformed entry — pairs nothing. */
+const stringsOf = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string') : []);
+
+/** Whether `file` has a test's shape under one of a language's patterns: `{dir}` its own, `{stem}` open. */
+function looksLikeTest(file, testPatterns) {
+  const { dir } = splitPath(file);
+  return stringsOf(testPatterns).some((p) => globMatch(file, bindPattern(p, dir, '*')));
+}
+
+/** The language entry whose source extensions claim `file`, unless its exclude patterns reject it. */
+function sourceLanguage(file, languages) {
+  for (const def of Object.values(languages)) {
+    if (!def || typeof def !== 'object') continue;
+    if (!stringsOf(def.sourceExtensions).some((ext) => file.endsWith(ext))) continue;
+    return stringsOf(def.excludePatterns).some((p) => globMatch(file, p)) ? null : def;
+  }
+  return null;
+}
+
+/**
+ * The built-in per-AC selector a suite names as `scopedSelect: "paired"`
+ * (#4164). Each changed source maps to the test files the coverage audit's
+ * stem pairing gives it (`testPatterns` with `{dir}` and `{stem}` from the
+ * source, `pairingScope: directory` widening to any test in its directory); a
+ * changed test file this suite runs is selected itself. The candidates are the
+ * project's test-shaped files that the suite's `match[]`/`exclude[]` cover,
+ * and their count is the `M` of `selected N of M`.
+ *
+ * Answers in the selector contract — `{exitCode: 0, stdout}` with `mode`
+ * `selected` or `none` — or, when it cannot pair, `{builtinFallback: {fallback,
+ * report}}`: the conventions file absent or unreadable, or a changed source of
+ * a language this suite runs tests of with no pair. A changed file no language
+ * claims, or a source of a language the suite runs no tests of, is skipped —
+ * the Step 4f sweep covers it. A per-AC run
+ * then runs the touched files with the reason named; never `full`. An empty
+ * selection is `mode: none`, which the per-AC run lists in `selectedNone`.
+ *
+ * Reads the project tree, spawns nothing. Never throws.
+ *
+ * @param {{root?: string, suite: object, changedFiles?: string[], fs?: object}} input
+ * @returns {{exitCode: number, stdout: string}|{builtinFallback: {fallback: string, report: string}}}
+ */
+function pairedSelection({ root = process.cwd(), suite, changedFiles = [], fs = require('fs') } = {}) {
+  const path = require('path');
+  const fallback = (kind, report) => ({ builtinFallback: { fallback: kind, report } });
+  let languages;
+  try {
+    const conventions = JSON.parse(fs.readFileSync(path.join(root, PAIRING_CONVENTIONS_REL), 'utf8'));
+    languages = conventions && conventions.languages;
+  } catch (err) {
+    const state = err && err.code === 'ENOENT' ? 'absent' : 'unreadable';
+    return fallback('no-conventions', `the paired selector's conventions file ${PAIRING_CONVENTIONS_REL} is ${state}`);
+  }
+  if (!languages || typeof languages !== 'object' || Object.keys(languages).length === 0) {
+    return fallback('no-conventions', `the paired selector's conventions file ${PAIRING_CONVENTIONS_REL} declares no languages`);
+  }
+
+  const defs = Object.values(languages).filter((d) => d && typeof d === 'object');
+  const isTest = (f) => defs.some((d) => looksLikeTest(f, d.testPatterns));
+  const inSuite = (f) => (Array.isArray(suite.match) ? filesForSuite(suite, [f]).length > 0 : true);
+  const candidates = listProjectFiles(root, fs, path).filter((f) => isTest(f) && inSuite(f));
+
+  const tests = new Set();
+  const unpaired = [];
+  for (const file of changedFiles.map((f) => String(f).replace(/\\/g, '/'))) {
+    if (isTest(file)) {
+      // A test this suite runs, if it still exists; another suite's test is not this suite's concern.
+      if (inSuite(file) && fs.existsSync(path.join(root, file))) tests.add(file);
+      continue;
+    }
+    // Not this suite's concern, left to the Step 4f sweep: a file no language
+    // claims (a README, a manifest), or a source of a language this suite runs
+    // no tests of (another suite's, in a polyglot repo).
+    const def = sourceLanguage(file, languages);
+    if (!def || !candidates.some((t) => looksLikeTest(t, def.testPatterns))) continue;
+    const { dir, stem } = splitPath(file);
+    const patterns = stringsOf(def.testPatterns).map((p) => bindPattern(p, dir, stem));
+    if (def.pairingScope === 'directory') patterns.push(...stringsOf(def.testPatterns).filter((p) => p.startsWith('{dir}/')).map((p) => bindPattern(p, dir, '*')));
+    const paired = candidates.filter((t) => patterns.some((p) => globMatch(t, p)));
+    if (paired.length === 0) unpaired.push(file);
+    paired.forEach((t) => tests.add(t));
+  }
+
+  if (unpaired.length > 0) {
+    const named = unpaired.slice(0, 5).join(', ') + (unpaired.length > 5 ? ` and ${unpaired.length - 5} more` : '');
+    return fallback('no-pair', `no paired test for ${named}`);
+  }
+  const list = [...tests].sort();
+  const doc = list.length > 0
+    ? { mode: 'selected', tests: list, total: candidates.length, reason: `paired: ${list.length} test file(s) pair with or are the changed files` }
+    : { mode: 'none', tests: [], total: candidates.length, reason: 'paired: no changed file is a present test of this suite or a source paired with one' };
+  return { exitCode: 0, stdout: JSON.stringify(doc) };
 }
 
 function declaresSelector(suite, tier = 'sweep') {
@@ -896,8 +1134,11 @@ function declaresSelector(suite, tier = 'sweep') {
  * `tier` (#3880): `sweep` (default — Step 4f and merge-back Tier 1) runs
  * `sweepSelect`; `scoped` (the per-AC run) runs `scopedSelect`, else
  * `sweepSelect`, and names the key it ran as `selector`. Any other value throws.
+ * A `scopedSelect` of `paired` (#4164) is the built-in selector: its run
+ * carries `builtin: "paired"` and no command to spawn — scopedPlan answers it
+ * with pairedSelection().
  *
- * @returns {{runs: Array<{suiteId: string, command: string, cwd: string|null, selector?: string}>,
+ * @returns {{runs: Array<{suiteId: string, command: string, cwd: string|null, selector?: string, builtin?: string}>,
  *            notRun: {suiteId: string, reason: string}[]}}
  */
 function selectorInvocations({ suites = [], sweepScope = 'all', changedFiles = [], tier = 'sweep' } = {}) {
@@ -914,6 +1155,12 @@ function selectorInvocations({ suites = [], sweepScope = 'all', changedFiles = [
     const reached = tier === 'scoped' ? !isManualOnly(suite) : isSwept(suite, sweepScope, changedFiles);
     const key = reached ? selectorKey(suite, tier) : null;
     if (!key) continue;
+    if (key === 'scopedSelect' && suite.scopedSelect === PAIRED_SELECTOR) {
+      // #4164: the built-in selector — no command to expand or spawn; the
+      // caller answers it with pairedSelection().
+      runs.push({ suiteId: suite.id, command: `(built-in ${PAIRED_SELECTOR} selector)`, cwd: suiteCwd(suite), selector: key, builtin: PAIRED_SELECTOR });
+      continue;
+    }
     try {
       const run = { suiteId: suite.id, command: expandPlaceholders(suite[key], changedFiles), cwd: suiteCwd(suite) };
       // The per-AC tier names which selector it ran, since it has two.
@@ -942,6 +1189,8 @@ function resolveSelection(suite, result, changedFiles, tier = 'sweep') {
   if (!declaresSelector(suite, tier)) return full('no-selector', 'no sweepSelect declared');
   if (changedFiles.length === 0) return full('no-changed-files', 'no changed files to select from');
   if (!result) return full('selector-not-run', 'the selector was not run');
+  // #4164: the built-in paired selector could not pair, and says why.
+  if (result.builtinFallback) return full(result.builtinFallback.fallback, result.builtinFallback.report);
   if (result.spawnError) return full('selector-failed', `the selector could not be spawned (${result.spawnError})`);
   if (result.exitCode !== 0) return full('selector-failed', `the selector exited ${result.exitCode}`);
 
@@ -993,6 +1242,10 @@ function resolveSelection(suite, result, changedFiles, tier = 'sweep') {
  * `chunk: {index, of}`; together they run every selected test once. Each part
  * is reported on its own line, never collapsed into one verdict.
  *
+ * The sweep is launched from the project root (#4089): a run of the suite's
+ * `full` command appends its declared `worktreeExclude`, so a kept
+ * `.tmp-wt-*` worktree's tests are not collected. A selected run is untouched.
+ *
  * @returns {{runs: object[], collapsed: {suiteIds: string[]}[], manualOnly: string[],
  *            skipped: string[], selectedNone: object[], warnings: string[]}} A run
  *   carries `phases`, ordered `prepare` then `full`, so a caller cannot
@@ -1036,7 +1289,10 @@ function sweepInvocations({ suites = [], sweepScope = 'all', changedFiles = [], 
       selectedNone.push({ suiteId: suite.id, report: selection.report, reason: selection.reason, verdict: 'selected none — ran nothing, not a pass' });
       continue;
     }
-    let commands = [suite.full];
+    // #4089: the sweep is launched from the project root, so a full run
+    // carries the suite's declared worktreeExclude; a selected run names its
+    // tests and never collects a worktree's.
+    let commands = [withWorktreeExclude(suite, suite.full)];
     if (selection.mode === 'selected') {
       const template = (suite.scoped || {}).command;
       if (typeof template !== 'string' || !PLACEHOLDER_RE.test(template)) {
@@ -1172,10 +1428,14 @@ function scopedPlan({ root = process.cwd(), changedFiles = [], runSelector, plat
   const selections = {};
   const selectors = [];
   for (const run of selectorSet.runs) {
-    const result = runSelector(run) || {};
+    // #4164: the built-in paired selector is answered here, never spawned.
+    const result = run.builtin === PAIRED_SELECTOR
+      ? pairedSelection({ root, suite: resolved.suites.find((s) => s.id === run.suiteId), changedFiles: files })
+      : runSelector(run) || {};
     selections[run.suiteId] = result;
     selectors.push({
       suiteId: run.suiteId, selector: run.selector, command: run.command, exitCode: result.exitCode,
+      ...(run.builtin ? { builtin: run.builtin } : {}),
       ...(result.spawnError ? { spawnError: result.spawnError } : {}),
     });
   }
@@ -1211,6 +1471,307 @@ function scopedPlan({ root = process.cwd(), changedFiles = [], runSelector, plat
 }
 
 /**
+ * Run one sweep run's phases in order (#4130). Every phase is classified with
+ * `classifyRunResult()`; a failed `prepare` leaves `full` unrun and named.
+ * `prepareFailed` names suites whose prepare already failed on an earlier
+ * chunk — none of their later parts runs either.
+ *
+ * Only the verdict is kept: the phase's captured output goes to
+ * `classifyRunResult()` (which reads it for a shell refusal) and nowhere else,
+ * so no test count is ever parsed from runner output into the report.
+ */
+function runSweepPhases(run, runPhase, platform, prepareFailed) {
+  const results = [];
+  const blocked = run.suiteIds.some((id) => prepareFailed.has(id));
+  for (const { phase, command } of run.phases) {
+    if (blocked || results.some((r) => r.phase === 'prepare' && r.blocksReview)) {
+      results.push({ phase, command, verdict: 'not run — prerequisite failed', blocksReview: true });
+      continue;
+    }
+    const raw = runPhase({ phase, command, cwd: run.cwd, suiteIds: run.suiteIds }) || {};
+    const exitCode = raw.exitCode === undefined ? null : raw.exitCode;
+    const verdict = classifyRunResult({ phase, exitCode, spawnError: raw.spawnError, command, output: raw.output, platform });
+    results.push({ phase, command, exitCode, ...(raw.spawnError ? { spawnError: raw.spawnError } : {}), ...verdict });
+    if (phase === 'prepare' && verdict.blocksReview) run.suiteIds.forEach((id) => prepareFailed.add(id));
+  }
+  return results;
+}
+
+/**
+ * The Step 4f sweep as one call (#4130): resolve the suites, run each
+ * `sweepSelect` selector through `runSelector`, hand the results to
+ * `sweepInvocations()` as `selections`, then run every phase of every run
+ * through `runPhase` — continuing after a failure, so one passing run never
+ * masks another failing — and classify each with `classifyRunResult()`.
+ *
+ * The report carries verdicts only: no test count parsed from runner output.
+ * `manualOnly` (declared, not run), `skipped` (NOT SWEPT) and `selectedNone`
+ * (NOT A PASS) are named, never passes. An unreadable config runs nothing and
+ * blocks.
+ *
+ * @param {{root?: string, changedFiles?: string[], platform?: string,
+ *   runSelector: (run: {suiteId: string, command: string, cwd: string|null}) =>
+ *     {exitCode: number|null, stdout: string, spawnError?: string},
+ *   runPhase: (p: {phase: string, command: string, cwd: string|null, suiteIds: string[]}) =>
+ *     {exitCode: number|null, spawnError?: string, output?: string}}} input
+ * @returns {object} `blocksReview` true when any verdict carries it.
+ */
+function sweepReport({ root = process.cwd(), changedFiles = [], runSelector, runPhase, platform = process.platform } = {}) {
+  const resolved = resolveSuites(root);
+  const files = changedFiles.map((f) => String(f).replace(/\\/g, '/'));
+  if (resolved.source === 'unreadable') {
+    const blocked = sweepInvocations({ source: resolved.source, error: resolved.error });
+    return {
+      ok: false, tier: 'sweep', source: resolved.source, changedFiles: files,
+      runs: [], manualOnly: [], skipped: [], selectedNone: [], warnings: [],
+      blocksReview: true, verdict: blocked.verdict, message: blocked.message,
+    };
+  }
+
+  const selectorSet = selectorInvocations({ suites: resolved.suites, sweepScope: resolved.sweepScope, changedFiles: files, tier: 'sweep' });
+  const selections = {};
+  const selectors = [];
+  for (const run of selectorSet.runs) {
+    const result = runSelector(run) || {};
+    selections[run.suiteId] = result;
+    selectors.push({
+      suiteId: run.suiteId, command: run.command, exitCode: result.exitCode,
+      ...(result.spawnError ? { spawnError: result.spawnError } : {}),
+    });
+  }
+  const set = sweepInvocations({ suites: resolved.suites, sweepScope: resolved.sweepScope, changedFiles: files, selections, platform });
+
+  const prepareFailed = new Set();
+  const runs = set.runs.map((run) => {
+    const phases = runSweepPhases(run, runPhase, platform, prepareFailed);
+    return {
+      suiteIds: run.suiteIds,
+      cwd: run.cwd,
+      selection: run.selection.report,
+      ...(run.chunk ? { chunk: run.chunk } : {}),
+      phases,
+      blocksReview: phases.some((p) => p.blocksReview),
+    };
+  });
+
+  const warnings = [
+    ...set.warnings,
+    ...selectorSet.notRun.map((n) => `Selector for suite "${n.suiteId}" was not run: ${n.reason}`),
+  ];
+  return {
+    ok: true,
+    tier: 'sweep',
+    source: resolved.source,
+    changedFiles: files,
+    selectors,
+    runs,
+    collapsed: set.collapsed,
+    manualOnly: set.manualOnly.map((suiteId) => ({ suiteId, status: 'declared, not run' })),
+    skipped: set.skipped.map((suiteId) => ({ suiteId, status: 'NOT SWEPT' })),
+    selectedNone: set.selectedNone.map((s) => ({ ...s, status: 'NOT A PASS' })),
+    warnings,
+    blocksReview: runs.some((r) => r.blocksReview),
+    ...(resolved.source === 'none'
+      ? { message: 'No verificationCommands or testCommand is declared in framework-config.json, so the verification sweep was NOT run.' }
+      : {}),
+  };
+}
+
+/** A Tier 1 deferral's note, in words: the suite is not run before merge (#3730). */
+function tier1DeferralNote(suiteId, reason) {
+  const why = reason === 'exclusive' ? 'it is exclusive, so it never runs inside a worktree'
+    : reason === 'selected-none' ? 'its selector chose no test over files it matches'
+      : 'it cannot narrow to the changed files';
+  return `${suiteId} is not run before merge: ${why}. The parent runs it on the tracker after merge-back.`;
+}
+
+/**
+ * The Merge-Back Review Gate's Tier 1 test selection as one call (#4134), for
+ * an implementer to run before it returns: exactly what merge-back-gate.js
+ * runTier1 runs over a member's changed files, so a failure is fixed in the
+ * worktree rather than spending the gate's fix cycle. The selection is Tier
+ * 1's — each `sweepSelect` selector (the sweep tier, never the per-AC
+ * `scopedSelect`), then `scopedInvocations({ inWorktree: true, selectionTier:
+ * 'sweep' })` — and so are its deferrals: an exclusive suite, a run that cannot
+ * narrow, and a matched suite whose selector chose nothing are named and not
+ * run. Each narrowed run goes through `runPhase` and is classified with
+ * `classifyRunResult()`; every run runs, so one passing never masks another.
+ *
+ * Tier 1's pass/fail rule too, from merge-back-gate.js itself rather than a
+ * copy: a suite scopedInvocations could not run (`notRun` other than a
+ * selector fallback, or an invalid declaration) fails the run through
+ * `notRunFailure`, and a run that failed for an environmental reason
+ * (`classifyEnvironmentalFailure`) is retried once after a pause, as Tier 1
+ * retries it (#4117). Required lazily: merge-back-gate.js requires this module.
+ *
+ * Not Tier 1's: the minimize-staleness deferral, which needs the dev-only
+ * minimize chain and is applied by the gate alone. The parity is guarded by
+ * tests/scripts/shared/lib/test-runner.test.js against runTier1 itself.
+ *
+ * @param {{root?: string, changedFiles?: string[], platform?: string,
+ *   runSelector: Function, runPhase: Function, settle?: Function}} input - the seams `sweepReport` takes, plus
+ *   `settle`, the pause before an environmental retry
+ * @returns {object} `runs[]`, `deferred[]`, `notRun` and `blocksReview`; `ok: false` for an unreadable config.
+ */
+function tier1Report({ root = process.cwd(), changedFiles = [], runSelector, runPhase, platform = process.platform, settle = settleBeforeRetry } = {}) {
+  const { notRunFailure, classifyEnvironmentalFailure } = require('./merge-back-gate.js');
+  const resolved = resolveSuites(root);
+  const files = changedFiles.map((f) => String(f).replace(/\\/g, '/'));
+  if (resolved.source === 'unreadable') {
+    return { ok: false, tier: 'tier1', source: resolved.source, changedFiles: files, error: `framework-config.json could not be read: ${resolved.error}`, runs: [], deferred: [], blocksReview: true };
+  }
+  const suites = resolved.suites;
+  const selectorSet = selectorInvocations({ suites, changedFiles: files });
+  const selections = {};
+  for (const run of selectorSet.runs) selections[run.suiteId] = runSelector(run) || {};
+  const fs = require('fs');
+  const path = require('path');
+  // A changed file absent from the worktree was deleted by the change (#4034).
+  const exists = (f) => fs.existsSync(path.join(root, f));
+  const scoped = scopedInvocations({ suites, changedFiles: files, inWorktree: true, selections, selectionTier: 'sweep', platform, exists });
+
+  const deferred = (scoped.deferred || []).map((d) => ({ suiteId: d.suiteId, reason: 'exclusive' }));
+  for (const run of scoped.runs.filter((r) => !r.narrowed)) {
+    for (const suiteId of run.suiteIds || [run.suiteId]) deferred.push({ suiteId, reason: 'cannot-narrow' });
+  }
+  // A selector that chose nothing over files its suite matches is not a check (#3889).
+  const none = new Set((scoped.selectedNone || []).map((s) => s.suiteId));
+  const matched = scopedInvocations({ suites: suites.filter((s) => none.has(s.id)), changedFiles: files, inWorktree: true, exists });
+  for (const suiteId of new Set([...matched.runs.flatMap((r) => r.suiteIds || [r.suiteId]), ...(matched.notRun || []).map((n) => n.suiteId)])) {
+    deferred.push({ suiteId, reason: 'cannot-narrow', cause: 'selected-none' });
+  }
+
+  const runs = scoped.runs.filter((r) => r.narrowed).map((run) => {
+    const suiteIds = run.suiteIds || [run.suiteId];
+    const invoke = () => runPhase({ phase: 'full', command: run.command, cwd: run.cwd, suiteIds }) || {};
+    let raw = invoke();
+    // Tier 1's environmental retry (#4117): once, after the condition settles.
+    const reason = raw.exitCode !== 0 ? classifyEnvironmentalFailure(raw) : null;
+    let environmental = null;
+    if (reason) {
+      settle();
+      raw = invoke();
+      const again = raw.exitCode !== 0 ? classifyEnvironmentalFailure(raw) : null;
+      environmental = { reason, retried: true, ...(again ? { persisted: again } : {}) };
+    }
+    const exitCode = raw.exitCode === undefined ? null : raw.exitCode;
+    const verdict = classifyRunResult({ phase: 'full', exitCode, spawnError: raw.spawnError, command: run.command, output: raw.output, platform });
+    return {
+      suiteIds, command: run.command, cwd: run.cwd, files: run.files,
+      selection: run.selection ? run.selection.report : 'touched tree',
+      exitCode, ...(raw.spawnError ? { spawnError: raw.spawnError } : {}), ...verdict,
+      ...(environmental ? { environmental } : {}),
+    };
+  });
+  // A suite that could not run fails, as it fails Tier 1 (#3169).
+  const notRun = notRunFailure(scoped);
+  return {
+    ok: true,
+    tier: 'tier1',
+    source: resolved.source,
+    changedFiles: files,
+    runs,
+    deferred: deferred.map((d) => ({ ...d, note: tier1DeferralNote(d.suiteId, d.cause || d.reason) })),
+    ...(notRun ? { notRun: notRun.message } : {}),
+    warnings: [...(scoped.warnings || []), ...selectorSet.notRun.map((n) => `Selector for suite "${n.suiteId}" was not run: ${n.reason}`)],
+    blocksReview: runs.some((r) => r.blocksReview) || notRun !== null,
+  };
+}
+
+/** The run record's file name for a tree (#4158), at the parent's project root. */
+function tier1RecordFile(tree) {
+  return `.tmp-tier1-run-${tree}.json`;
+}
+
+/**
+ * A top-level run record's name (#4173): tier1RecordFile over a tree as
+ * worktreeState accepts one (40–64 hex). merge-back-gate.js checkReviewerTree
+ * matches it, so a sibling implementer's record is never charged to a reviewer.
+ */
+const TIER1_RECORD_FILE = /^\.tmp-tier1-run-[0-9a-f]{40,64}\.json$/;
+
+/** The stdout of an injected git call, trimmed. */
+const gitOut = (v) => String(v && v.stdout !== undefined ? v.stdout : v || '').trim();
+
+/**
+ * The worktree's state a run record binds to (#4158): HEAD's tree and whether
+ * the worktree is clean. Host-written paths (merge-back-gate.js
+ * HOST_WRITTEN_PATHS, .claude/settings.local.json) are not changes, exactly
+ * as the gate's own uncommitted check does not count them. Read before and
+ * after the run: a record is written only when the two agree.
+ *
+ * @param {Function} git - `git(args)`, run in the worktree root
+ * @returns {{tree: string|null, dirty: string[], error?: string}}
+ */
+function worktreeState(git) {
+  const { parsePorcelain, HOST_WRITTEN_PATHS } = require('./merge-back-gate.js');
+  try {
+    // Untrimmed: a porcelain line's leading space is part of its status code.
+    const raw = git(['status', '--porcelain']);
+    const dirty = parsePorcelain(String(raw && raw.stdout !== undefined ? raw.stdout : raw || '')).filter((p) => !HOST_WRITTEN_PATHS.includes(String(p).replace(/\\/g, '/')));
+    const tree = gitOut(git(['rev-parse', 'HEAD^{tree}']));
+    return { tree: /^[0-9a-f]{40,64}$/.test(tree) ? tree : null, dirty };
+  } catch (e) {
+    return { tree: null, dirty: [], error: String(e && e.message ? e.message : e).split('\n')[0] };
+  }
+}
+
+/**
+ * Record a tier1 run so merge-back-gate.js tier1 may reuse it (#4158): the
+ * tree it ran over and, per run, the suite ids, command, selection and exit
+ * code. Written at the PARENT's project root — the directory holding the
+ * worktree's common git dir (`git rev-parse --git-common-dir`, resolved
+ * against `root`; no --path-format, which older git lacks) — never in the
+ * worktree, keyed by the tree. Written only when the worktree was clean and on
+ * the same tree both before the run (`before`) and after it: an uncommitted
+ * change, or a commit landing mid-run, means the files tested are not the
+ * tree. A failing run is recorded as it is; the gate refuses to reuse it.
+ * Never throws: a git failure writes nothing and says why, and never fails
+ * the run.
+ *
+ * @param {{report: object, git: Function, root: string, before: {tree: string|null, dirty: string[], error?: string}}} input
+ * @returns {{written: true, path: string, tree: string}|{written: false, reason: string}}
+ */
+function writeTier1Record({ report, git, root, before }) {
+  const fs = require('fs');
+  const path = require('path');
+  const after = worktreeState(git);
+  for (const st of [before, after]) {
+    if (!st || st.error) return { written: false, reason: (st && st.error) || 'the worktree state before the run was not read' };
+    if (st.dirty.length) return { written: false, reason: `uncommitted changes in the worktree (${st.dirty.join(', ')}) — the files tested are not the tree` };
+    if (!st.tree) return { written: false, reason: 'git returned no tree for HEAD' };
+  }
+  if (before.tree !== after.tree) return { written: false, reason: `HEAD's tree changed during the run (${before.tree} → ${after.tree}) — the record cannot say which tree was tested` };
+  try {
+    const common = gitOut(git(['rev-parse', '--git-common-dir']));
+    if (!common || /[\r\n]/.test(common) || path.basename(common) !== '.git') return { written: false, reason: `the common git directory ${JSON.stringify(common)} is not a project root's .git` };
+    const file = path.join(path.dirname(path.resolve(root, common)), tier1RecordFile(after.tree));
+    const record = {
+      version: 1, tree: after.tree, changedFiles: report.changedFiles,
+      runs: (report.runs || []).map((r) => ({ suiteIds: r.suiteIds, command: r.command, selection: r.selection, exitCode: r.exitCode })),
+    };
+    fs.writeFileSync(file, JSON.stringify(record, null, 2) + '\n');
+    return { written: true, path: file, tree: after.tree };
+  } catch (e) {
+    return { written: false, reason: String(e && e.message ? e.message : e).split('\n')[0] };
+  }
+}
+
+/**
+ * The command line's git for the run record: merge-back-gate.js's bounded
+ * cliGit, so this module stays spawn-free. Required lazily, as tier1Report
+ * requires it: merge-back-gate.js requires this module.
+ */
+function defaultGit(root) {
+  return require('./merge-back-gate.js').cliGit(root);
+}
+
+/** The pause before an environmental retry: merge-back-gate.js's 5s, slept synchronously (#4117). */
+function settleBeforeRetry() {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);
+}
+
+/**
  * The command line's selector runner. The spawn is runner-probe.js's, through
  * lib/exec.js — this module stays spawn-free. Required here, not at the top:
  * runner-probe.js requires this module.
@@ -1220,19 +1781,44 @@ function defaultSelectorRunner(root) {
   return (run) => runSelectorCommand(run, { root });
 }
 
-const USAGE = 'node .claude/scripts/shared/lib/test-runner.js scoped --files <changed-file...> [--root <project-root>]';
+/**
+ * The command line's phase runner for `sweep` (#4130). The spawn is
+ * runner-probe.js's `runPhaseCommand`, as the selector's is, so this module
+ * stays spawn-free. Each phase's captured output is echoed to stderr, so a
+ * failure stays readable while stdout carries only the JSON report.
+ */
+function defaultPhaseRunner(root, write = (s) => process.stderr.write(s)) {
+  const { runPhaseCommand } = require('./runner-probe.js');
+  return (run) => {
+    const result = runPhaseCommand(run, { root });
+    if (result.output) write(result.output);
+    return result;
+  };
+}
+
+const USAGE = [
+  'node .claude/scripts/shared/lib/test-runner.js scoped --files <changed-file...> [--root <project-root>]',
+  'node .claude/scripts/shared/lib/test-runner.js sweep --files <changed-file...> [--root <project-root>]',
+  'node .claude/scripts/shared/lib/test-runner.js tier1 --files <changed-file...> [--root <project-root>]',
+].join('\n');
+
+const SUBCOMMANDS = Object.freeze(['scoped', 'sweep', 'tier1']);
 
 /**
  * Command line (#3880). `scoped --files <changed...>` prints the per-AC plan
  * as JSON. Exit 0 with a plan, 1 when the config cannot be read, 2 on a usage
- * error. `seams.runSelector` and `seams.log` replace the spawn and stdout in
- * tests.
+ * error. `sweep --files <changed...>` (#4130) runs the Step 4f sweep and
+ * prints its report; exit 1 when any verdict blocks review, the unreadable
+ * config included. `tier1 --files <changed...>` (#4134) runs the Merge-Back
+ * Review Gate's Tier 1 selection and prints its report; exit 1 when any run
+ * fails. `seams.runSelector`, `seams.runPhase`, `seams.platform` and
+ * `seams.log` replace the spawns, the platform and stdout in tests.
  */
 function cli(argv = process.argv.slice(2), seams = {}) {
   const log = seams.log || ((s) => console.log(s));
   const print = (doc) => log(JSON.stringify(doc, null, 2));
   const [sub, ...rest] = argv;
-  if (sub !== 'scoped') {
+  if (!SUBCOMMANDS.includes(sub)) {
     print({ ok: false, error: sub ? `unknown subcommand: ${sub}` : 'missing subcommand', usage: USAGE });
     return 2;
   }
@@ -1253,15 +1839,41 @@ function cli(argv = process.argv.slice(2), seams = {}) {
     print({ ok: false, error: '--files takes at least one changed file', usage: USAGE });
     return 2;
   }
-  const plan = scopedPlan({ root, changedFiles: files, runSelector: seams.runSelector || defaultSelectorRunner(root) });
+  const runSelector = seams.runSelector || defaultSelectorRunner(root);
+  const platform = seams.platform || process.platform;
+  if (sub === 'sweep') {
+    const report = sweepReport({ root, changedFiles: files, runSelector, runPhase: seams.runPhase || defaultPhaseRunner(root), platform });
+    print(report);
+    return report.blocksReview ? 1 : 0;
+  }
+  if (sub === 'tier1') {
+    // #4158: the record merge-back-gate.js tier1 may reuse for this tree —
+    // its state read before the run and again after, so a mid-run commit never binds.
+    const git = seams.git || defaultGit(root);
+    const before = worktreeState(git);
+    const report = tier1Report({ root, changedFiles: files, runSelector, runPhase: seams.runPhase || defaultPhaseRunner(root), platform, ...(seams.settle ? { settle: seams.settle } : {}) });
+    if (report.ok) report.runRecord = writeTier1Record({ report, git, root, before });
+    print(report);
+    return report.blocksReview ? 1 : 0;
+  }
+  const plan = scopedPlan({ root, changedFiles: files, runSelector, platform });
   print(plan);
   return plan.ok ? 0 : 1;
 }
 
 module.exports = {
   scopedPlan,
+  sweepReport,
+  tier1Report,
+  tier1RecordFile,
+  TIER1_RECORD_FILE,
+  writeTier1Record,
+  USAGE,
   cli,
   resolveSelection,
+  pairedSelection,
+  PAIRED_SELECTOR,
+  PAIRING_CONVENTIONS_REL,
   resolveSuites,
   scopedInvocations,
   sweepInvocations,
@@ -1270,6 +1882,7 @@ module.exports = {
   isWholeRepo,
   deferredInvocations,
   leftoverWorktrees,
+  worktreeExcludeWarnings,
   CONCURRENCY_VALUES,
   EXCLUSIVE_BY_ROLE,
   WORKTREE_PREFIX,

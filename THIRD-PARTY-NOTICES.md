@@ -51,8 +51,9 @@ SOFTWARE.
 
 - **Source:** https://github.com/cursor/plugins/tree/0317eb8b858c991c57721358daaee19dbe8c814d/thermos
 - **Pinned:** `0317eb8b858c991c57721358daaee19dbe8c814d`
-- **Relationship:** compared
-- **Taken:** nothing
+- **Relationship:** inspired-by
+- **Taken:** The branch-scoped review idea behind `/code-review --diff` (#3075, shipped by #3114); no text or code.
+- **Landed in:** `CommandsSrc/code-review.md`
 - **Comparison:** [`Docs/05-Comparisons/Compare-Thermos.md`](Docs/05-Comparisons/Compare-Thermos.md)
 - **License:** MIT, Copyright (c) 2026 Cursor. Nothing was copied or adapted, so no license text is reproduced.
 

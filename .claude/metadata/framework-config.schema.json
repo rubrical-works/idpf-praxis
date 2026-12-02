@@ -267,12 +267,18 @@
               "sweepSelect": {
                 "type": "string",
                 "minLength": 1,
-                "description": "Optional selector command for the Step 4f sweep (#3201). `{files}` expands to every changed file, shell-checked by test-runner.js. The command prints ONE JSON document: `mode` `selected` | `none` | `full`, `tests[]` (the test files to run), and optionally `total` (how many it chose from) and `reason`. On `selected` the sweep runs `scoped.command` with `{files}` = those tests and reports `selected N of M`; on `none` it runs nothing for this suite and reports `selected none` — never a pass. Absent, a non-zero exit, unparseable output, `mode: full`, or no `scoped.command` carrying `{files}` (the one placeholder that holds every selected test) all run `full` and name the fallback. The framework supplies no selector and no default: the project declares the command, as with every other suite command."
+                "not": { "const": "paired" },
+                "description": "Optional selector command for the Step 4f sweep (#3201). `{files}` expands to every changed file, shell-checked by test-runner.js. The command prints ONE JSON document: `mode` `selected` | `none` | `full`, `tests[]` (the test files to run), and optionally `total` (how many it chose from) and `reason`. On `selected` the sweep runs `scoped.command` with `{files}` = those tests and reports `selected N of M`; on `none` it runs nothing for this suite and reports `selected none` — never a pass. Absent, a non-zero exit, unparseable output, `mode: full`, or no `scoped.command` carrying `{files}` (the one placeholder that holds every selected test) all run `full` and name the fallback. The framework supplies no sweep selector and no default: the project declares the command, as with every other suite command. `paired` is refused here: it names the per-AC built-in (see `scopedSelect`), which the sweep never runs."
               },
               "scopedSelect": {
                 "type": "string",
                 "minLength": 1,
-                "description": "Optional selector command for /work's per-AC run (#3880), the narrower tier beside `sweepSelect`. Same contract as `sweepSelect`: `{files}` expands to every changed file, and the command prints one JSON document with `mode`, `tests[]` and optionally `total` and `reason`. A per-AC run (`test-runner.js scoped`) runs this selector when it is declared and `sweepSelect` when it is not; the Step 4f sweep and the Merge-Back Review Gate's Tier 1 always run `sweepSelect` and never read this key. A per-AC selection falls back to the suite's touched files, never to `full`, and Step 4f still sweeps the full tier."
+                "description": "Optional selector command for /work's per-AC run (#3880), the narrower tier beside `sweepSelect`. Same contract as `sweepSelect`: `{files}` expands to every changed file, and the command prints one JSON document with `mode`, `tests[]` and optionally `total` and `reason`. A per-AC run (`test-runner.js scoped`) runs this selector when it is declared and `sweepSelect` when it is not; the Step 4f sweep and the Merge-Back Review Gate's Tier 1 always run `sweepSelect` and never read this key. A per-AC selection falls back to the suite's touched files, never to `full`, and Step 4f still sweeps the full tier. ONE RESERVED VALUE, `paired` (#4164): instead of a command, the suite names test-runner.js's built-in per-AC selector, which maps each changed source to the test files the coverage audit's stem pairing gives it (`.claude/skills/tdd-refactor-coverage-audit/resources/test-coverage-conventions.json`) and runs a changed test file directly. OPT-IN, never a default: absent, nothing changes; it is written only by `/charter --ac-scope paired` or by an accepted harness-selection offer (the harness registry's `scopedSelect: paired` is a recommendation, never a silent write). A changed source with no pair (in a language the suite runs tests of), or an absent conventions file, falls back to the touched files with the reason named, never to `full`; a file no language claims, or another language's source, is skipped and left to the Step 4f sweep; an empty selection is listed in `selectedNone`, never a pass. The pairing is one hop by file name: a test reaching the source through another module is left to the Step 4f sweep, which with `sweepSelect` and Tier 1 never reads this value."
+              },
+              "worktreeExclude": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Optional argument text that keeps this suite's runner out of `.tmp-wt-*` worktrees under the project root (#4089), e.g. for Jest `--testPathIgnorePatterns=<rootDir>/\\.tmp-wt- --modulePathIgnorePatterns=<rootDir>/\\.tmp-wt-`. Appended to root-launched, whole-tree runs only: the Step 4f sweep's `full` command, the merge-back gate's post-merge pass, the deferred-suites run on the tracker (exclusive and cannot-narrow suites) and the pre-push full run. A `{files}`-narrowed run and a member's in-worktree run are untouched. The framework ships no runner table: absent, nothing is injected, worktree teardown stays sequenced before root runs (#3132) and `leftoverWorktrees()` names this suite as possibly collecting a kept worktree."
               },
               "concurrency": {
                 "type": "string",
@@ -365,6 +371,13 @@
           "maximum": 5,
           "default": 2,
           "description": "Fix attempts per failure before the run halts, the halt report listing every attempt made. Absent → 2."
+        },
+        "reviewCycles": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5,
+          "default": 2,
+          "description": "Review fix cycles a review `fail` buys under --nonstop before the run halts (#4117): the Step 4g review (merge-back-gate.js review-outcome --nonstop) and the Merge-Back Review Gate (outcome --nonstop) alike. Distinct from attempts, which counts Step 4f sweep fix attempts. A default-mode run keeps exactly one fix cycle whatever is set, because a human is present at its STOP. Read through framework-config.js resolveNonstopReviewCycles(). Absent → 2."
         }
       },
       "additionalProperties": false

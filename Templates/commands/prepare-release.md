@@ -1,5 +1,5 @@
 ---
-version: "v0.124.0"
+version: "v0.125.0"
 description: Prepare a release by opening a PR, merging to main, and tagging, using the IDPF framework.
 argument-hint: "[version] [--skip-coverage] [--skip-review] [--dry-run] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -24,7 +24,7 @@ Validate, create PR to main, merge, and tag for deployment.
 1. **Create Task List:** Parse phases and extension points, use `TaskCreate`
 2. **Include Extensions:** Add task for each non-empty `USER-EXTENSION` block
 3. **Track Progress:** Mark tasks `in_progress` → `completed`
-4. **Post-Compaction:** Re-read spec and regenerate tasks
+4. **Post-Compaction:** Re-read spec and call `TaskList` to resume from first incomplete task
 **Task Rules:** One task per numbered phase/step; one per active extension; skip commented-out extensions.
 **Prompt shape (#3233).** Every **ASK USER** below follows `{frameworkPath}/Reference/AskUserQuestion-Shape.md`: context printed first as markdown (a results table where there are results), then an options table whose first column is `{n}.{label}`, a one-line question, unprefixed option labels (the `{n}.` is the printed table's only: Claude Code numbers options itself, so a prefixed label renders doubled, `1. 1.Proceed`), and for a single-select prompt a `preview` per option stating what that choice does. Each prompt names its context, question, options and previews; `.claude/hooks/ask-question-shape-hook.js` acts only on the tool's hard limits (blocks more than 4 options, trims a header over 12 characters); the rest of the shape is convention.
 
