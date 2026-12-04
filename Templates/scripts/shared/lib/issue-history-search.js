@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description Issue-history retrieval for the prior-art sweep: every term over every repository in one gh api graphql request (plus at most one narrowing follow-up when a term is over the cap), matched locally against title and stripped body. Exports searchIssueHistory(), buildRequest(), matchIssue() and main().
  * @checksum sha256:placeholder
  *

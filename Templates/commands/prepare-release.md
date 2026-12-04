@@ -1,5 +1,5 @@
 ---
-version: "v0.125.0"
+version: "v0.126.0"
 description: Prepare a release by opening a PR, merging to main, and tagging, using the IDPF framework.
 argument-hint: "[version] [--skip-coverage] [--skip-review] [--dry-run] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -164,6 +164,12 @@ Structured parts unchanged: `**Upgrade notes:**` bullets and the `### Added` / `
 <!-- USER-EXTENSION-START: pre-commit -->
 <!-- USER-EXTENSION-END: pre-commit -->
 
+### Step 3.1b: GitHub Status Pre-flight (#4206)
+Before Step 3.2 (first push) and every CI wait; advisory, never blocking:
+```bash
+node .claude/scripts/shared/lib/github-status.js --profile base-actions
+```
+Print `report` verbatim (non-operational components, active incidents). `prompt: true` → options table `1.Proceed`, `2.Stop` (option labels unprefixed: *Proceed*, *Stop*), **ASK USER** via `AskUserQuestion`, header `GitHub status`; question `GitHub is not fully operational: proceed anyway?`; previews: *Proceed* continues; *Stop* → **STOP**, nothing pushed or tagged; edits and any commit made by earlier steps stay local. `prompt: false` → continue with no prompt, `reachable: false` included (its report says no information is not the same as all clear).
 ### Step 3.2: Commit Preparation
 **CHANGELOG heading check (#3877).** Before the commit, confirm Step 4.8 will find the section Step 3.1 wrote — the same `extractChangelogSection` lookup, run now instead of after the tag push:
 ```bash

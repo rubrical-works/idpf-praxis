@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * harness-registry.js — merge the shipped harness registry with a project's
  * local one (#2848).
  *
@@ -34,8 +34,14 @@ const path = require('path');
 /** Roles the shipped registry closes over. Anything else is local-only. */
 const KNOWN_ROLES = Object.freeze(['unit', 'e2e', 'integration', 'compile-check']);
 
-/** Harness keys the shipped schema defines, plus the local-only `hidden`. */
-const KNOWN_HARNESS_KEYS = Object.freeze(['id', 'role', 'name', 'kind', 'full', 'scoped', 'hidden']);
+/**
+ * Harness keys the shipped schema defines, plus the local-only `hidden`.
+ * Kept in step with `test-harnesses-schema.json` `$defs.harness.properties` by
+ * a drift test in harness-registry.test.js (#4167).
+ */
+const KNOWN_HARNESS_KEYS = Object.freeze([
+  'id', 'role', 'name', 'kind', 'requires', 'full', 'sweep', 'scoped', 'scopedSelect', 'hidden',
+]);
 
 const SHIPPED_REL = '.claude/metadata/test-harnesses.json';
 const LOCAL_REL = '.claude/local-metadata/test-harnesses.json';

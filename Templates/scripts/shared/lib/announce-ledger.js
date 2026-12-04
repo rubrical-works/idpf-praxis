@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  *
  * Sender-side record of peer announcements, and the opener/closer
  * reconciliation over it (#2790).
@@ -768,7 +768,9 @@ function recordGateDecision({ issue, gate, decision, root }, options = {}) {
  * This invocation's recorded decision for `gate` on `issue`, or null (#3271).
  * "This invocation" is everything this session recorded for `root` after its
  * latest `work-invocation` — so a decision survives compaction (the run does
- * not record a new start), and a fresh /work run asks again.
+ * not record a new start), and a fresh /work run asks again. A session with no
+ * invocation of its own for `root` reads the root's latest one (#4188), so a
+ * run resumed after a restart reuses the decisions it already recorded.
  */
 function findGateDecision({ entries, issue, gate, root, sessionPid }) {
   // A null pid is every session's pid: matching on it would let concurrent
@@ -836,13 +838,23 @@ function recordFixAttempt({ issue, failure, commit, detail, root }, options = {}
  * /work run's window (#3271). A known `sessionPid` narrows it to that
  * session; null leaves every session's entries in (#3294 F7). No invocation
  * recorded → an empty window.
+ *
+ * A known pid with no `work-invocation` of its own for `root` is a run
+ * resumed in a restarted Claude Code session (#4188): its invocation and
+ * earlier decisions carry the previous session's pid. That session falls back
+ * to the root's latest invocation window across every pid. A session with an
+ * invocation of its own keeps its own window, so concurrent sessions stay apart.
  */
 function invocationWindow({ entries, root, sessionPid = null }) {
-  const mine = (Array.isArray(entries) ? entries : [])
-    .filter((e) => e && e.root === root && (sessionPid == null || e.sessionPid === sessionPid));
-  let start = -1;
-  mine.forEach((e, i) => { if (e.event === 'work-invocation') start = i; });
-  return start === -1 ? [] : mine.slice(start + 1);
+  const forRoot = (Array.isArray(entries) ? entries : []).filter((e) => e && e.root === root);
+  const window = (list) => {
+    let start = -1;
+    list.forEach((e, i) => { if (e.event === 'work-invocation') start = i; });
+    return start === -1 ? [] : list.slice(start + 1);
+  };
+  if (sessionPid == null) return window(forRoot);
+  const mine = forRoot.filter((e) => e.sessionPid === sessionPid);
+  return mine.some((e) => e.event === 'work-invocation') ? window(mine) : window(forRoot);
 }
 
 /**
@@ -1188,10 +1200,12 @@ function fixAttemptCli(opt, root, options, cwd, seams = {}) {
   // #4035 review: attempts are counted inside this session's invocation
   // window; with no work-invocation for the root every count would be zero
   // and the limit would never bind, so nothing is looked up or recorded.
+  // Any session's invocation counts (#4188): a session with none of its own
+  // reads the root's latest one, as a run resumed after a restart does.
   const hasInvocation = (readLedger({ cwd, includeRecordOnly: true }).entries || [])
-    .some((e) => e && e.event === 'work-invocation' && e.root === root && (options.sessionPid == null || e.sessionPid === options.sessionPid));
+    .some((e) => e && e.event === 'work-invocation' && e.root === root);
   if (!hasInvocation) {
-    return { ok: false, error: `no work-invocation is recorded for root #${root} in this session; run \`announce-ledger.js invocation --root ${root}\` (rule 08 Step 1) first — without it the attempt limit cannot be counted` };
+    return { ok: false, error: `no work-invocation is recorded for root #${root}; run \`announce-ledger.js invocation --root ${root}\` (rule 08 Step 1) first — without it the attempt limit cannot be counted` };
   }
   // #4035 review: the commit of an attempt --begin already counted.
   if (opt.attach !== undefined) {

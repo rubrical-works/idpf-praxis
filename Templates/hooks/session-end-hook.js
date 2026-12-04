@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * session-end-hook.js — SessionEnd hook (#3912)
  *
  * When a session exits it tells its peers it is leaving: to the live

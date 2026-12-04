@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description Consolidate deterministic setup for the /work command into a single script invocation. Replaces 7-9 sequential tool round-trips. Fetches issue metadata, validates state and labels, detects epic vs story vs branch tracker, checks branch assignment, and returns structured JSON envelope for LLM workflow routing.
  * @checksum sha256:placeholder
  *
@@ -1182,8 +1182,8 @@ function trackerTreeDirtyWarning(raw) {
  * tracker (`.tmp-concurrent-<tracker>-selection.json`, #4100), whether or not
  * it has its own, so a worktree a halted selection run kept is matched and
  * held, never planned as a fresh spawn. `ledgers` lists each ledger read with
- * its key, its own first — a prune writes each back to the file it came from;
- * `ledger` is their union and `ledgerKey` the first one's key.
+ * its key, its own first — a prune writes back only the run's own ledger,
+ * never the selection run's (#4175); `ledger` is their union and `ledgerKey` the first one's key.
  *
  * @param {number|string} tracker - the run key
  * @returns {Promise<{worktrees: object[], ledger: object|null, ledgerKey: number|string, ledgers: Array<{key: number|string, ledger: object}>}>}
@@ -1276,6 +1276,45 @@ function readRunStateFromDisk(file) {
     throw err;
   }
   return JSON.parse(text);
+}
+
+/**
+ * The members an earlier rolling state on the same key finished before this
+ * rebuild (#4272). A resumed run plans only the members still workable — one
+ * already In review is skipped — so the state the preamble writes would
+ * start with a smaller `selection` and an empty `passed`, and the end-of-run
+ * report, Step 4f sweep and audit (6) would never see the members finished
+ * earlier. Returns the fields to merge into the new run's input:
+ *   selection — the earlier selection, less any member its review gate
+ *               excluded that this run does not plan again;
+ *   passed, carried — the earlier `passed` members this run does not plan
+ *               again (one workable again is worked, so never counted passed);
+ *   merged, batched — those of them the earlier state merged, so no batch is
+ *               issued for them again.
+ * A selection run carries only from a resume of the same selection: every
+ * member it plans now was a member of the earlier one. A different
+ * selection on the key carries nothing.
+ * @param {{prior: object|null, input: object}} args
+ * @returns {object}
+ */
+function carryFinishedMembers({ prior, input }) {
+  if (!prior || typeof prior !== 'object') return {};
+  const nums = (v) => (Array.isArray(v) ? v.filter(Number.isInteger) : []);
+  const current = Array.isArray(input.selection) ? input.selection : null;
+  const priorSelection = nums(prior.selection);
+  if (current && !current.every((n) => priorSelection.includes(n))) return {};
+  const inRun = new Set([...(input.layers || []).flat(), ...(input.finishOnly || []), ...(input.tail || [])]);
+  const out = {};
+  if (current) {
+    const excluded = new Set(nums(prior.excluded));
+    out.selection = priorSelection.filter((n) => inRun.has(n) || !excluded.has(n));
+  }
+  const carried = nums(prior.passed).filter((n) => !inRun.has(n));
+  if (carried.length) {
+    const merged = nums(prior.merged).filter((n) => carried.includes(n));
+    Object.assign(out, { passed: carried, carried, merged, batched: [...merged] });
+  }
+  return out;
 }
 
 /**
@@ -1386,6 +1425,11 @@ function buildConcurrentRun(plan, active, nonstop, { writeBrief = (p, text) => f
     // be dropped by the run's clear-run step — it is cleared now instead.
     const owed = carryOwedTier1({ prior, runMembers: [...input.layers.flat(), ...input.finishOnly], ledgerFile });
     if (Object.keys(owed.carried).length) input.pendingTier1 = owed.carried;
+    // #4272: a resumed run's preamble plans only the members still workable,
+    // so the members finished before the rebuild are carried from the earlier
+    // state — kept in `selection`, and in `passed` (merged and batched, so no
+    // batch is issued for them again) — for the end-of-run report, sweep and audit.
+    Object.assign(input, carryFinishedMembers({ prior, input }));
     // #3846: a selection's review gate decides before anything starts, so the
     // first next-steps call is the parent's, with --excluded for its drops.
     let first = deferStart ? { start: [], state: input, steps: [] } : nextSteps(input);
@@ -1418,7 +1462,7 @@ function buildConcurrentRun(plan, active, nonstop, { writeBrief = (p, text) => f
           : 'The rolling run state could not be written, so the schedule cannot start: once the selection review gate has decided, re-run the preamble without the members it excluded. Nothing has started yet.',
       });
     }
-    const total = (plan.layers || []).flat().length + (plan.tail || []).length;
+    const total = (plan.layers || []).flat().length + (plan.tail || []).length + (input.carried || []).length;
     return { schedule: 'rolling', start: first.start, steps: first.steps, total, ...(written ? { stateFile } : {}), ledgerFile, templates: { ...MEMBER_TEMPLATES }, tasks: memberTasks({ plan, members, rolling: true }), specialistNotice: briefContext.notice };
   }
   // The run's inputs, for the replan CLI (#3269): the Review-State Gate and
@@ -1473,7 +1517,10 @@ async function planConcurrentRun({ active, processingOrder, dependencyGraph, run
   // #4100: a tracker-rooted run reads the selection run's ledger on this
   // tracker too — with or without its own — so a worktree a halted
   // selection run kept is matched. Each ledger is pruned on its own and
-  // written back to the file it was read from; matching uses their union.
+  // matching uses their union; only this run's own ledger is written back
+  // (#4175) — the selection ledger belongs to another run, whose live
+  // record-spawn could append an entry between this read and a write-back
+  // that would drop it, so its prune applies in memory only.
   const sources = Array.isArray(found.ledgers)
     ? found.ledgers.filter((l) => l && l.ledger)
     : (found.ledger ? [{ key: found.ledgerKey !== undefined && found.ledgerKey !== null ? found.ledgerKey : runKey, ledger: found.ledger }] : []);
@@ -1484,7 +1531,7 @@ async function planConcurrentRun({ active, processingOrder, dependencyGraph, run
   // not active, before matching; a kept worktree's entry always stays.
   const prunedSources = sources.map((s) => ({ key: s.key, ...pruneRunLedger(s.ledger, { worktrees: found.worktrees, active: numbers }) }));
   const dropped = [];
-  for (const p of prunedSources.filter((x) => x.dropped.length)) {
+  for (const p of prunedSources.filter((x) => x.dropped.length && String(x.key) === String(runKey))) {
     try {
       (options.writeResumeLedger || writeResumeLedgerToDisk)(p.key, p.ledger);
     } catch (_e) { /* the in-memory prune still applies to this run */ }

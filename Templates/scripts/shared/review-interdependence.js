@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description Analyze interdependence between multiple issues.
  * Detects overlap, ordering dependencies, conflicts, and shared criteria
  * using config-driven evaluation dimensions.
@@ -209,11 +209,27 @@ function wholeWord(term) {
   return new RegExp('\\b' + escaped + '(?:s|es|d|ed|ing)?\\b', 'i');
 }
 
+/** An issue's authored Files to modify, lowercased, forward slashes (#4199). */
+function declaredPathsOf(body) {
+  return (parseDeclaredScope(body || '').authoredPaths || []).map((p) => String(p).replace(/\\/g, '/').toLowerCase());
+}
+
 /**
- * Detect ordering dependencies between issue pairs.
+ * Declared paths two issues share. A declared directory (trailing `/`) covers
+ * the paths under it, and a declared glob covers the paths it matches, read as
+ * scope-drift-check.js reads `**Files to modify:**`.
+ */
+function sharedDeclaredPaths(a, b) {
+  const covers = (x, y) => (x.endsWith('/') && y.startsWith(x)) || matchesAny(y, [x]);
+  return [...new Set([...a.filter((p) => b.some((q) => covers(p, q) || covers(q, p)))])];
+}
+
+/**
+ * Detect ordering dependencies between issue pairs that share a declared file.
  */
 function detectOrdering(issues, tokens, config) {
   const findings = [];
+  const declared = issues.map((iss) => declaredPathsOf(iss.body));
   const severity = (config.dimensions.ordering && config.dimensions.ordering.severity) || 'info';
   const patterns = (config.dimensions.ordering && config.dimensions.ordering.orderingPatterns) || {};
 
@@ -226,10 +242,14 @@ function detectOrdering(issues, tokens, config) {
       const textA = titleA + ' ' + bodyA;
       const textB = titleB + ' ' + bodyB;
 
-      // Check if they share files/scope (ordering only matters if related)
-      const sharedFiles = tokens[i].files.filter(f => tokens[j].files.includes(f));
-      const sharedWords = tokens[i].words.filter(w => tokens[j].words.includes(w));
-      if (sharedFiles.length === 0 && sharedWords.length < 3) continue;
+      // Ordering only matters between related issues, and related means a
+      // DECLARED file in common (#4199). Shared prose words and files merely
+      // named in the text once qualified a pair: on /review-issue 4147 4104
+      // 4091 4085 three common words plus refactor vocabulary ordered four
+      // bugs that declare no file in common. A dependency from commits is
+      // derived separately (depends-on.js commit-edges, rule 09 Step 2a-vii).
+      const sharedDeclared = sharedDeclaredPaths(declared[i], declared[j]);
+      if (sharedDeclared.length === 0) continue;
 
       // Refactor-first pattern: if one refactors and the other adds features
       const refactorTerms = patterns.refactorFirst || [];
@@ -257,14 +277,14 @@ function detectOrdering(issues, tokens, config) {
       const aFixes = isFixIssue(issues[i], textA, fixTerms);
       const bFixes = isFixIssue(issues[j], textB, fixTerms);
 
-      if (aFixes && !bFixes && (sharedFiles.length > 0 || sharedWords.length >= 3)) {
+      if (aFixes && !bFixes) {
         findings.push({
           dimension: 'ordering',
           issues: [issues[i].number, issues[j].number],
           severity,
           evidence: `#${issues[i].number} fixes shared component — should precede #${issues[j].number}`
         });
-      } else if (bFixes && !aFixes && (sharedFiles.length > 0 || sharedWords.length >= 3)) {
+      } else if (bFixes && !aFixes) {
         findings.push({
           dimension: 'ordering',
           issues: [issues[j].number, issues[i].number],

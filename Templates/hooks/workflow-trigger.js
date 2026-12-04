@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * workflow-trigger.js
  *
  * UserPromptSubmit hook that:
@@ -770,7 +770,7 @@ function handlePrompt() {
                 systemMessage: `Success`,
                 hookSpecificOutput: {
                     hookEventName: "UserPromptSubmit",
-                    additionalContext: "[ANALYSIS MODE: Report findings and STOP. Do NOT implement, fix, or run commands with side effects until explicit 'work' instruction.]"
+                    additionalContext: "[ANALYSIS MODE: applies to this prompt only. Report findings and STOP. Do NOT implement, fix, or run commands with side effects in reply to this prompt. A slash command the user types is an explicit instruction to run that command.]"
                 }
             };
             console.log(JSON.stringify(output));

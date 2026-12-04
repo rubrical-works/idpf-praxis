@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * worktree-links.js — Hub link recreation in worktrees, and the platform
  * link/unlink helpers teardown shares (#3123, PRD Concurrent-Work Story 1.6)
  *
@@ -275,15 +275,154 @@ function hubLinkedPaths({ root, paths = [], platform = process.platform }) {
   const key = platform === 'win32' ? (p) => p.toLowerCase() : (p) => p;
   for (const p of paths) {
     const rel = norm(p);
-    const linkedDir = out.hubLinked.find((d) => key(rel) === key(d) || key(rel).startsWith(`${key(d)}/`));
+    // One rule (#4118 and its review): hub-linked-scope asks what a declared
+    // entry points the work at, not what scope-drift-check.js globMatch
+    // licenses. A wrongly flagged declaration is cheap (narrow it); a missed
+    // one writes into every project on the hub.
+    // - A concrete path (the merge-back caller's case) is a hit at or under a link.
+    // - A directory entry names no file of its own, so it means the files
+    //   under it: a hit when a link lies at or under it. Downstream
+    //   `.claude/scripts/` is a plain directory whose only deployed content is
+    //   the `shared` junction, so it can only mean hub files.
+    // - A glob means its match set: a hit only when it can match a path under
+    //   a link (globReaches). `.claude/*` matches the real files directly in
+    //   `.claude/` and stops at a link's own name, so it is no hit.
+    const linkedDir = out.hubLinked.find((d) => key(rel) === key(d) || key(rel).startsWith(`${key(d)}/`)
+      || key(d).startsWith(`${key(rel)}/`)
+      || (GLOB_CHARS.test(rel) && globReaches(key(rel), key(d))));
     if (linkedDir) out.hits.push({ path: rel, linkedDir });
   }
   return out;
 }
 
+const GLOB_CHARS = /[*?[{]/;
+
+/**
+ * Expand the brace groups of a glob (`a/{b,c/d}` -> `a/b`, `a/c/d`) so each
+ * alternative can be split into segments. A `{` with no top-level comma or
+ * no closer stays literal, as scope-drift-check.js reads it.
+ */
+function expandBraces(pattern) {
+  // The first `{` outside a `[...]` class: a class is read before a brace.
+  let start = -1;
+  for (let j = 0; j < pattern.length && start === -1; j++) {
+    if (pattern[j] === '[') {
+      const end = findClassEnd(pattern, j);
+      if (end !== -1 && classRegex(pattern.slice(j + 1, end)) !== null) j = end;
+    } else if (pattern[j] === '{') start = j;
+  }
+  if (start === -1) return [pattern];
+  let depth = 0;
+  let from = start + 1;
+  const alternatives = [];
+  for (let j = start; j < pattern.length; j++) {
+    const c = pattern[j];
+    if (c === '[') {
+      // A comma or brace inside a class is a member, not a separator.
+      const end = findClassEnd(pattern, j);
+      if (end !== -1) j = end;
+    } else if (c === '{') depth++;
+    else if (c === ',' && depth === 1) { alternatives.push(pattern.slice(from, j)); from = j + 1; }
+    else if (c === '}' && --depth === 0) {
+      if (alternatives.length === 0) break;
+      alternatives.push(pattern.slice(from, j));
+      const head = pattern.slice(0, start);
+      const tail = pattern.slice(j + 1);
+      return alternatives.flatMap((alt) => expandBraces(head + alt + tail));
+    }
+  }
+  // Literal `{`: keep it and expand any later group.
+  return expandBraces(pattern.slice(start + 1)).map((rest) => pattern.slice(0, start + 1) + rest);
+}
+
+/**
+ * Index of the `]` closing a class opened at `start`, or -1 — read as
+ * scope-drift-check.js `findClassEnd` reads it (mirrored: that module does not
+ * export it). A `]` right after the opener, or after its `!`/`^`, is a member.
+ */
+function findClassEnd(pattern, start) {
+  let j = start + 1;
+  if (pattern[j] === '!' || pattern[j] === '^') j++;
+  if (pattern[j] === ']') j++;
+  while (j < pattern.length && pattern[j] !== ']') {
+    if (pattern[j] === '/') return -1;
+    j++;
+  }
+  return j < pattern.length ? j : -1;
+}
+
+/**
+ * A `[...]` body as a regex class, or null when the regex engine rejects it
+ * (then the `[` is literal) — scope-drift-check.js `classToRegex`, mirrored.
+ */
+function classRegex(body) {
+  let negate = false;
+  if (body[0] === '!' || body[0] === '^') { negate = true; body = body.slice(1); }
+  body = body.replace(/[\\\]^]/g, (m) => '\\' + m);
+  const cls = negate ? `[^${body}]` : `[${body}]`;
+  try {
+    new RegExp(cls);
+  } catch {
+    return null;
+  }
+  return cls;
+}
+
+/** One glob segment (no `/`) as a regex body: `*`, `?` and `[...]` within the segment. */
+function segmentRegexBody(seg) {
+  let re = '';
+  for (let i = 0; i < seg.length; i++) {
+    const c = seg[i];
+    const end = c === '[' ? findClassEnd(seg, i) : -1;
+    const cls = end !== -1 ? classRegex(seg.slice(i + 1, end)) : null;
+    if (c === '*') re += '[^/]*';
+    else if (c === '?') re += '[^/]';
+    else if (cls) {
+      re += cls;
+      i = end;
+    } else re += c.replace(/[.+^$()|{}[\]\\]/g, '\\$&');
+  }
+  return re;
+}
+
+/**
+ * Can the glob `pattern` match a path under `dir` (#4118 and its review)? The
+ * glob half of the hubLinkedPaths rule — an entry is judged by what it points
+ * the work at, and a glob points it at its match set (a directory entry, by
+ * contrast, points it at the files under it). Matched segment by segment:
+ * `**` spans any number of segments, `*`/`?`/`[...]` stay within one. When the
+ * directory's segments run out first, the rest of the pattern can only name
+ * paths under it — a hit. A pattern that runs out at or above the directory
+ * (`.claude/*` over `.claude/hooks`) points at the entries it names there, the
+ * link's own name at most, and at no file under it — no hit.
+ * A segment carrying `**` among other characters (`x**.js`) spans `/` too, so
+ * it is a hit when its text before the `**` can start the next segment.
+ */
+function globReaches(pattern, dir) {
+  const D = dir.split('/');
+  return expandBraces(pattern).some((alt) => {
+    const P = alt.split('/').filter((s) => s !== '');
+    const reach = (pi, di) => {
+      // A pattern still holding segments once the link's run out can match a
+      // file under it; one exhausted at or above the link matches only names
+      // there, so its match set holds no file under the link (#4118 review).
+      if (di === D.length) return pi < P.length;
+      if (pi === P.length) return false;
+      const seg = P[pi];
+      if (seg === '**') return reach(pi + 1, di) || reach(pi, di + 1);
+      if (seg.includes('**')) {
+        return new RegExp(`^${segmentRegexBody(seg.slice(0, seg.indexOf('**')))}`).test(D[di]);
+      }
+      return new RegExp(`^${segmentRegexBody(seg)}$`).test(D[di]) && reach(pi + 1, di + 1);
+    };
+    return reach(0, 0);
+  });
+}
+
 /**
  * Back the `hub-linked-scope` review criterion (#4088): does the issue's
- * authored `Files to modify:` declaration name a path under a hub link? The
+ * authored `Files to modify:` declaration name a path under a hub link, or a
+ * glob or parent directory reaching one (#4118)? The
  * declaration is parsed by `scope-drift-check.js` `parseDeclaredScope` (its
  * `authoredPaths`), never re-parsed here; required lazily so the worktree
  * hooks that load this module do not load the drift gate.
@@ -300,13 +439,13 @@ function checkHubLinkedScope({ root, body, platform = process.platform }) {
     return { ...base, status: 'pass', evidence: `${r.layout} layout (${r.reason}): no hub links, so no declared path writes into the hub` };
   }
   if (r.hits.length === 0) {
-    return { ...base, status: 'pass', evidence: `Praxis Hub Manager layout: none of ${declared.length} declared path(s) is under a hub link (${r.hubLinked.join(', ')})` };
+    return { ...base, status: 'pass', evidence: `Praxis Hub Manager layout: none of ${declared.length} declared path(s) reaches a hub link (${r.hubLinked.join(', ')})` };
   }
-  const named = r.hits.map((h) => `\`${h.path}\` (under \`${h.linkedDir}\`)`).join(', ');
+  const named = r.hits.map((h) => `\`${h.path}\` (reaches \`${h.linkedDir}\`)`).join(', ');
   return {
     ...base,
     status: 'fail',
-    evidence: `Files to modify names hub-linked path(s): ${named}. Each is a link into the shared Praxis Hub Manager hub, so a local edit writes into every project's framework. File the change upstream instead (a companion filing: /bug --target or /enhancement --target) and drop the path from this issue's local work.`,
+    evidence: `Files to modify names hub-linked path(s): ${named}. Each is or reaches a link into the shared Praxis Hub Manager hub, so a local edit writes into every project's framework. File the change upstream instead (a companion filing: /bug --target or /enhancement --target) and drop the path from this issue's local work.`,
   };
 }
 

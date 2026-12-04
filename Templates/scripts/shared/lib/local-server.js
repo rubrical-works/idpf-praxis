@@ -1,5 +1,5 @@
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  *
  * Shared 127.0.0.1 server infrastructure used by /mockups --serve (#2377) and
  * /design-system --showcase (#2429, Story 1.1). Provides:
@@ -320,20 +320,85 @@ function resolveSafeReal(root, urlPath) {
     return null; // the root itself cannot be resolved — refuse, never guess
   }
 
-  let probe = resolved;
+  return realContained(rootReal, resolved) ? resolved : null;
+}
+
+// Whether the nearest existing ancestor of `p` (p itself when it exists)
+// really lies inside rootReal.
+function realContained(rootReal, p) {
+  let probe = p;
   for (;;) {
     try {
-      return isInside(rootReal, realpath(probe)) ? resolved : null;
+      return isInside(rootReal, realpath(probe));
     } catch (e) {
-      if (e && e.code !== 'ENOENT' && e.code !== 'ENOTDIR') return null;
+      if (e && e.code !== 'ENOENT' && e.code !== 'ENOTDIR') return false;
       // An entry that exists but cannot be resolved is a dangling link:
       // its target is unknown, so it is refused rather than judged by its parent.
-      if (isPresent(probe)) return null;
+      if (isPresent(probe)) return false;
       const parent = path.dirname(probe);
-      if (parent === probe) return null;
+      if (parent === probe) return false;
       probe = parent;
     }
   }
+}
+
+function closeQuietly(fd) {
+  try { fs.closeSync(fd); } catch (_e) { /* already closed */ }
+}
+
+/**
+ * Open a path and prove the opened object really lives inside `root` (#4098).
+ *
+ * resolveSafeReal alone is check-then-act: a process able to write inside the
+ * root can swap an entry for an escaping link between the check and a later
+ * open by path. This opens FIRST and then verifies the descriptor: realpath of
+ * the path must lie inside realpath(root), and the object at that real path
+ * must be the one the descriptor holds (same dev + ino, compared as BigInt so
+ * Windows file indexes are exact). The caller reads from the descriptor only,
+ * so no later open by path can be redirected; a swap after the open makes the
+ * realpath or the identity disagree, and the path is refused.
+ *
+ * @param {string} root Served root directory
+ * @param {string} filePath Absolute lexical path (from resolveSafe)
+ * @param {object} [opts]
+ * @param {Function} [opts._afterOpen] Test hook run between the open and the verify
+ * @returns {{fd:number, stat:fs.BigIntStats}|{error:'not-found'|'outside'}}
+ *   On success the caller owns `fd` and must close it. A path that cannot be
+ *   opened is 'not-found' when its nearest existing ancestor is inside the
+ *   root, 'outside' otherwise.
+ */
+function openVerified(root, filePath, opts = {}) {
+  let rootReal;
+  try {
+    rootReal = realpath(path.resolve(root));
+  } catch (_e) {
+    return { error: 'outside' }; // the root itself cannot be resolved — refuse
+  }
+
+  let fd;
+  try {
+    // O_NONBLOCK (POSIX only; 0 where undefined): opening a FIFO for reading
+    // would otherwise block the event loop until a writer appears. It has no
+    // effect on regular files, and a FIFO's fstat is not a file, so the caller
+    // answers 404 as it did when it only stat'ed the path.
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0));
+  } catch (_e) {
+    return { error: realContained(rootReal, filePath) ? 'not-found' : 'outside' };
+  }
+
+  try {
+    if (typeof opts._afterOpen === 'function') opts._afterOpen();
+    const held = fs.fstatSync(fd, { bigint: true });
+    const real = realpath(filePath);
+    if (isInside(rootReal, real)) {
+      const atReal = fs.statSync(real, { bigint: true });
+      if (atReal.dev === held.dev && atReal.ino === held.ino) return { fd, stat: held };
+    }
+  } catch (_e) {
+    // Vanished or unresolvable between the open and the verify — refuse.
+  }
+  closeQuietly(fd);
+  return { error: 'outside' };
 }
 
 /**
@@ -383,6 +448,7 @@ module.exports = {
   attachGracefulShutdown,
   resolveSafe,
   resolveSafeReal,
+  openVerified,
   decodePathname,
   isLoopbackHost,
   // exposed for tests / introspection

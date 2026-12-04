@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description Interactive issue-to-branch assignment. Lists unassigned issues and open branches, supports direct assignment via arguments, and --add-ready flag for bulk-assigning all unassigned 'ready' status issues to the current branch. Used by /assign-branch command.
  * @checksum sha256:placeholder
  *
@@ -55,6 +55,9 @@ const PARALLEL_BATCH_SIZE = 5;         // Number of issues to assign in parallel
 const PARALLEL_THRESHOLD = 3;          // Use parallel assignment above this count
 const PER_ISSUE_MOVE_MS = 3000;        // Added to the batched move's budget per issue (#3525)
 const BATCH_MOVE_TIMEOUT_CAP_MS = 90000; // Ceiling on that budget, below the 120000 ms Bash call limit (#4050)
+const MOVE_BUDGET_MS = 90000;          // Shared by the batched move and its per-issue fallbacks (#4091), as done-preamble.js MOVE_BUDGET_MS
+const MOVE_VERIFY_RESERVE_MS = 10000;  // Part of MOVE_BUDGET_MS the batched spawn leaves for the Branch reads after a cut-off, as done-preamble.js (#4091)
+const RUN_BUDGET_MS = 110000;         // Ends the link phase too, 10 s below the 120000 ms Bash call limit (#4091)
 const LABEL_BATCH_CAP = 50;            // Issues per batched GraphQL label query (#3724)
 
 /**
@@ -65,6 +68,8 @@ const LABEL_BATCH_CAP = 50;            // Issues per batched GraphQL label query
  * growth stops at BATCH_MOVE_TIMEOUT_CAP_MS (#4050): the script runs as one
  * Bash call whose default limit is 120000 ms, so an uncapped budget let one
  * spawn outlive its caller. done-preamble.js caps its batched move the same.
+ * assignIssuesToBranch further clips it to what is left of MOVE_BUDGET_MS,
+ * which the batched move and its per-issue fallbacks share (#4091).
  */
 function batchMoveTimeoutMs(count) {
     return Math.min(DEFAULT_TIMEOUT_MS + PER_ISSUE_MOVE_MS * Math.max(0, count), BATCH_MOVE_TIMEOUT_CAP_MS);
@@ -80,8 +85,8 @@ function execSyncSafe(cmd) {
     }
 }
 
-async function execAsyncSafe(cmd, args) {
-    const result = await execAsyncResult(cmd, args);
+async function execAsyncSafe(cmd, args, timeoutMs = DEFAULT_TIMEOUT_MS) {
+    const result = await execAsyncResult(cmd, args, timeoutMs);
     return result.ok ? result.stdout : null;
 }
 
@@ -657,19 +662,53 @@ async function assignToBranch(issueNumber, branch, useCurrent = false) {
  * (#3359). A non-zero exit does not say which issue failed, so it falls back
  * to per-issue moves — in parallel batches above PARALLEL_THRESHOLD — and each
  * failing issue is named by assignToBranch.
+ *
+ * The batched move and its fallbacks share one MOVE_BUDGET_MS (#4091), as
+ * done-preamble.js moveManyToDone's do (#4050): the batched spawn's timeout is
+ * clipped to what is left of it less MOVE_VERIFY_RESERVE_MS, and a fallback —
+ * bounded by DEFAULT_TIMEOUT_MS — starts only while that bound still fits. A
+ * parallel group's members start together, so the group is checked once,
+ * before it starts. After a batched move cut off by its timeout, each
+ * member's Branch field is read within the reserve: a member already on the
+ * branch is assigned (and so linked), the rest fall back while the budget
+ * fits. A member left without a fallback is reported as attempted by the
+ * batched move; "not attempted — move budget spent" is only for a batch whose
+ * budget was spent before the batched move could start. Neither is assigned.
+ * The budget runs from `start`: main passes the script's own start through
+ * assignAndLink, so its preparation time is deducted, as done-preamble.js
+ * runBatch's is; the link phase after it is bounded by RUN_BUDGET_MS.
+ * @param {number[]} issueNumbers
+ * @param {string} branch
+ * @param {boolean} [useCurrent=false]
+ * @param {{ now?: Function, start?: number, budgetMs?: number, readBranch?: Function }} [deps] -
+ *   `start` is when the budget began (defaults to now); `readBranch(n, timeoutMs)`
+ *   resolves an issue's Branch field (defaults to readIssueBranch); injectable for tests
  * @returns {Promise<number[]>} the issues actually assigned, in input order
  */
-async function assignIssuesToBranch(issueNumbers, branch, useCurrent = false) {
+async function assignIssuesToBranch(issueNumbers, branch, useCurrent = false, deps = {}) {
     if (issueNumbers.length === 0) return [];
     const branchArg = useCurrent ? 'current' : branch;
     const displayBranch = useCurrent ? `${branch} (current)` : branch;
+    const now = deps.now || Date.now;
+    const budgetMs = deps.budgetMs ?? MOVE_BUDGET_MS;
+    const start = deps.start ?? now();
+    const remaining = () => budgetMs - (now() - start);
+    const notAttempted = (num) => console.log(`    ⚠ #${num} not attempted — move budget spent (${budgetMs} ms)`);
 
     // gh-pmu refuses a multi-issue move without --yes ("use --yes to confirm
     // bulk update of N issues") before updating anything.
     const confirm = issueNumbers.length > 1 ? ['--yes'] : [];
+    // The batched spawn leaves MOVE_VERIFY_RESERVE_MS of the budget unused, so
+    // a board read still fits after a cut-off. execFile reads a timeout of 0
+    // as "none", so a budget that leaves nothing skips the spawn.
+    const timeout = Math.min(batchMoveTimeoutMs(issueNumbers.length), remaining() - MOVE_VERIFY_RESERVE_MS);
+    if (timeout <= 0) {
+        for (const num of issueNumbers) notAttempted(num);
+        return [];
+    }
     startTimer('batchAssign');
     const batched = await execAsyncResult('gh', ['pmu', 'move', ...issueNumbers.map(String), '--branch', branchArg, ...confirm],
-        batchMoveTimeoutMs(issueNumbers.length));
+        timeout);
     endTimer('batchAssign');
     if (batched.ok) {
         for (const num of issueNumbers) console.log(`  → Assigned #${num} to ${displayBranch}`);
@@ -677,23 +716,76 @@ async function assignIssuesToBranch(issueNumbers, branch, useCurrent = false) {
     }
 
     console.log(`  ⚠ Batched move failed (${describeExecFailure(batched)}) — assigning one issue at a time to find the failures`);
-    const assigned = [];
+    const done = new Set();
+    // A batched move cut off by its timeout may have set some members' Branch
+    // before it died. Each member's Branch field is read, side by side, within
+    // the reserve the spawn left unused; a member already on the branch is
+    // assigned, so it is linked to the tracker like any other (as
+    // done-preamble.js moveManyToDone reads board status after a cut-off, #4092).
+    const boardBranch = new Map();
+    if (batched.timedOut) {
+        const readBranch = deps.readBranch || readIssueBranch;
+        const read = await Promise.all(issueNumbers.map(async (num) => {
+            try { return await readBranch(num, MOVE_VERIFY_RESERVE_MS); } catch (_e) { return null; }
+        }));
+        issueNumbers.forEach((num, i) => {
+            boardBranch.set(num, read[i]);
+            if (read[i] === branch) {
+                done.add(num);
+                console.log(`  → Assigned #${num} to ${displayBranch} (confirmed on the board after the batched move was cut off)`);
+            }
+        });
+    }
+    // A member the batched call attempted but did not confirm, with no fallback
+    // left in the budget: said so, never "not attempted".
+    const noFallback = (num) => {
+        if (batched.timedOut) {
+            const seen = boardBranch.get(num);
+            console.log(`    ⚠ #${num} not assigned: the batched move attempted it and was cut off by its ${timeout} ms timeout ` +
+                `(Branch field ${seen == null ? 'unreadable' : `"${seen}"`}), and no fallback fit the ${budgetMs} ms move budget`);
+        } else {
+            console.log(`    ⚠ #${num} not assigned: the batched move did not assign it, and no fallback fit the ${budgetMs} ms move budget`);
+        }
+    };
+    const pending = issueNumbers.filter(num => !done.has(num));
+    const fits = () => remaining() >= DEFAULT_TIMEOUT_MS;
     startTimer('perIssueAssign');
-    if (issueNumbers.length > PARALLEL_THRESHOLD) {
-        for (let i = 0; i < issueNumbers.length; i += PARALLEL_BATCH_SIZE) {
-            const batch = issueNumbers.slice(i, i + PARALLEL_BATCH_SIZE);
+    if (pending.length > PARALLEL_THRESHOLD) {
+        for (let i = 0; i < pending.length; i += PARALLEL_BATCH_SIZE) {
+            const batch = pending.slice(i, i + PARALLEL_BATCH_SIZE);
+            if (!fits()) {
+                batch.forEach(noFallback);
+                continue;
+            }
             const results = await Promise.all(
                 batch.map(num => assignToBranch(num, branch, useCurrent).then(ok => ({ num, ok })))
             );
-            for (const r of results) if (r.ok) assigned.push(r.num);
+            for (const r of results) if (r.ok) done.add(r.num);
         }
     } else {
-        for (const num of issueNumbers) {
-            if (await assignToBranch(num, branch, useCurrent)) assigned.push(num);
+        for (const num of pending) {
+            if (!fits()) {
+                noFallback(num);
+                continue;
+            }
+            if (await assignToBranch(num, branch, useCurrent)) done.add(num);
         }
     }
     endTimer('perIssueAssign');
-    return assigned;
+    return issueNumbers.filter(num => done.has(num));
+}
+
+/**
+ * Read one issue's Branch field (`gh pmu view <n> --json=branch`, #4091).
+ * @param {number} issueNumber
+ * @param {number} timeoutMs - bound on the spawn
+ * @returns {Promise<string|null>} the branch name, or null when the read
+ *   failed or its output carries none
+ */
+async function readIssueBranch(issueNumber, timeoutMs) {
+    const out = await execAsyncSafe('gh', ['pmu', 'view', String(issueNumber), '--json=branch'], timeoutMs);
+    const data = safeJsonParse(out);
+    return data && typeof data.branch === 'string' && data.branch.trim() ? data.branch.trim() : null;
 }
 
 /**
@@ -751,9 +843,18 @@ function isSingleChildAlreadyLinked(output, issueNumber, tracker) {
  * multi-child `✓ #N:` form; both are read, and a `✓ #N:` / `✗ #N:` line, when
  * printed, decides before the substring test can misread a title. Only output
  * carrying none of these falls back to the exit status and the substring test.
+ *
+ * A failed call whose stderr carries only gh retry warnings, or that timed
+ * out, leaves the outcome unknown (#4229): the tracker's sub-issue list then
+ * decides, as in linkBatchToTracker. Any other stderr is the reason, minus
+ * the retry-warning lines.
+ * @param {number} [timeoutMs=DEFAULT_TIMEOUT_MS] - bound on the spawn (#4091)
+ * @param {{readTimeoutMs?: function(): number}} [options] - bound on the list
+ *   read, taken when it starts; defaults to DEFAULT_TIMEOUT_MS
  * @returns {Promise<{result: 'linked'|'already'|'failed'|'limit', limit?: number, reason?: string}>}
  */
-function linkOneToTracker(issueNumber, tracker) {
+function linkOneToTracker(issueNumber, tracker, timeoutMs = DEFAULT_TIMEOUT_MS, options = {}) {
+    const readTimeoutMs = options.readTimeoutMs || (() => DEFAULT_TIMEOUT_MS);
     return new Promise((resolve) => {
         const subAddArgs = ['pmu', 'sub', 'add', String(tracker), String(issueNumber)];
         const refused = ghRefusal('gh', subAddArgs, execFile);
@@ -762,7 +863,7 @@ function linkOneToTracker(issueNumber, tracker) {
             return resolve({ result: 'failed', reason: refused.message });
         }
         execFile('gh', subAddArgs,
-            { encoding: 'utf-8', timeout: DEFAULT_TIMEOUT_MS }, (err, stdout, stderr) => {
+            { encoding: 'utf-8', timeout: timeoutMs }, (err, stdout, stderr) => {
                 const fail = (reason) => {
                     const limit = subIssueLimitIn(reason);
                     if (limit) return resolve({ result: 'limit', limit });
@@ -781,7 +882,16 @@ function linkOneToTracker(issueNumber, tracker) {
                 }
                 if (line && line.result === 'failed') return fail(line.detail);
                 if (line && line.result === 'linked') return linked();
-                if (err) return fail((stderr || err.message || 'unknown error').trim());
+                if (err) {
+                    const cleaned = stripRetryWarnings(stderr);
+                    if (cleaned) return fail(cleaned);
+                    if (!subAddTimedOut(err, timeoutMs) && !String(stderr || '').trim()) {
+                        return fail(stripRetryWarnings(err.message) || 'unknown error');
+                    }
+                    const reason = unreportedReason(err, stderr, timeoutMs);
+                    return classifyFromTracker([issueNumber], tracker, reason, readTimeoutMs())
+                        .then(found => (found.linked.length > 0 ? linked() : fail(found.failed[issueNumber])));
+                }
                 const output = (stdout || '').trim();
                 if (output.includes('already') && (output.includes('parent') || output.includes('sub-issue'))) {
                     console.log(`    ⚠ #${issueNumber} already has a parent — skipped`);
@@ -797,10 +907,11 @@ function linkOneToTracker(issueNumber, tracker) {
  * gh-pmu#945), read from the `<child-issue>...` usage line of its help. The
  * framework enforces no minimum gh-pmu version, so an older one — or a help
  * call that fails — means the per-child loop.
+ * @param {number} [timeoutMs=DEFAULT_TIMEOUT_MS] - bound on the help call (#4091)
  * @returns {Promise<boolean>}
  */
-async function detectMultiChildSubAdd() {
-    const help = await execAsyncSafe('gh', ['pmu', 'sub', 'add', '--help']);
+async function detectMultiChildSubAdd(timeoutMs = DEFAULT_TIMEOUT_MS) {
+    const help = await execAsyncSafe('gh', ['pmu', 'sub', 'add', '--help'], timeoutMs);
     return !!help && /<child-issue>\.\.\./.test(help);
 }
 
@@ -825,45 +936,153 @@ function parseSubAddBatchOutput(output) {
 }
 
 /**
+ * gh's own retry notice (#4229): `Warning: transient error, retrying in 1.1s...`.
+ * gh prints it to stderr while it retries a call that then succeeds, so it is
+ * never a failure reason.
+ */
+const GH_RETRY_WARNING_LINE = /^\s*Warning:.*\bretrying\b.*$/i;
+
+/**
+ * stderr with gh's retry-warning lines removed (#4229).
+ * @param {string} text
+ * @returns {string} what is left, trimmed; '' when only warnings were printed
+ */
+function stripRetryWarnings(text) {
+    return String(text || '').split(/\r?\n/).filter(l => !GH_RETRY_WARNING_LINE.test(l)).join('\n').trim();
+}
+
+/** Whether a `sub add` spawn was killed at its bound; lib/exec.js decides. */
+function subAddTimedOut(err, timeoutMs) {
+    return normalizeTimeoutError(err, 'gh pmu sub add', timeoutMs).code === 'ETIMEDOUT';
+}
+
+/**
+ * Why a `sub add` left a child unreported (#4229): its stderr minus gh's retry
+ * warnings, else the timeout or the exit code. Never the warning text.
+ * @param {Error|null} err - the execFile error, if any
+ * @param {string} stderr
+ * @param {number} timeoutMs - the spawn's bound, named on a timeout
+ * @returns {string}
+ */
+function unreportedReason(err, stderr, timeoutMs) {
+    const cleaned = stripRetryWarnings(stderr);
+    if (cleaned) return cleaned;
+    if (err && subAddTimedOut(err, timeoutMs)) {
+        return `timed out after ${timeoutMs}ms`;
+    }
+    if (err) return `exit ${err.code === null || err.code === undefined ? 'unknown' : err.code}`;
+    return 'no result reported';
+}
+
+/**
+ * The tracker's sub-issue numbers, from one `gh pmu sub list <tracker> --json`
+ * (#4229) — the record of which links landed when `sub add` printed no
+ * per-child line or timed out.
+ * @param {number} tracker
+ * @param {number} timeoutMs - bound on the read; none is made at 0 or below
+ * @returns {Promise<Set<number>|null>} null when the read failed or was not made
+ */
+async function readTrackerChildren(tracker, timeoutMs) {
+    if (!(timeoutMs > 0)) return null;
+    const data = safeJsonParse(await execAsyncSafe('gh', ['pmu', 'sub', 'list', String(tracker), '--json'], timeoutMs));
+    if (!data || !Array.isArray(data.children)) return null;
+    return new Set(data.children.map(c => Number(c && c.number)));
+}
+
+/**
+ * Classify children `sub add` left unreported from the tracker's sub-issue list
+ * (#4229): present is linked, absent is failed with `reason`. An unreadable
+ * list leaves each failed with `reason`, saying the list could not be read.
+ * @param {number[]} unknown - children with no per-child result
+ * @param {number} tracker
+ * @param {string} reason - unreportedReason's text
+ * @param {number} timeoutMs - bound on the list read
+ * @returns {Promise<{linked: number[], failed: Object<string, string>}>}
+ */
+async function classifyFromTracker(unknown, tracker, reason, timeoutMs) {
+    const children = await readTrackerChildren(tracker, timeoutMs);
+    const result = { linked: [], failed: {} };
+    for (const num of unknown) {
+        if (children && children.has(Number(num))) result.linked.push(num);
+        else if (children) result.failed[num] = `${reason}; not a sub-issue of #${tracker}`;
+        else result.failed[num] = `${reason}; sub-issues of #${tracker} could not be read`;
+    }
+    return result;
+}
+
+/**
  * Link several issues in one `gh pmu sub add <tracker> <children…>` call.
  * gh-pmu links every child it can and exits non-zero if any failed, so the
  * per-child lines are read either way and nothing is retried: a retry would
  * only meet the same different-parent refusal.
+ *
+ * A child with no per-child line — gh printed only retry warnings, or the call
+ * timed out — is unknown, not failed (#4229): one `gh pmu sub list` read then
+ * decides each such child, bounded by `options.readTimeoutMs()`.
+ * @param {number} [timeoutMs=DEFAULT_TIMEOUT_MS] - bound on the spawn (#4091)
+ * @param {{readTimeoutMs?: function(): number}} [options] - bound on the list
+ *   read, taken when it starts; defaults to DEFAULT_TIMEOUT_MS
  */
-function linkBatchToTracker(issueNumbers, tracker) {
+function linkBatchToTracker(issueNumbers, tracker, timeoutMs = DEFAULT_TIMEOUT_MS, options = {}) {
+    const readTimeoutMs = options.readTimeoutMs || (() => DEFAULT_TIMEOUT_MS);
     return new Promise((resolve) => {
         const subAddArgs = ['pmu', 'sub', 'add', String(tracker), ...issueNumbers.map(String)];
-        const settle = (err, stdout, stderr) => {
-                const parsed = parseSubAddBatchOutput(stdout);
-                const outcome = emptyLinkOutcome();
-                for (const num of issueNumbers) {
-                    const r = parsed.get(num);
-                    if (r && r.result === 'linked') {
-                        outcome.linked++;
-                        console.log(`    ↳ Linked #${num} to tracker #${tracker}`);
-                    } else if (r && r.result === 'already') {
-                        outcome.already++;
-                        console.log(`    ↳ #${num} already linked to tracker #${tracker}`);
-                    } else {
-                        const reason = r ? r.detail
-                            : ((stderr || '').trim() || (err && err.message) || 'no result reported');
-                        const limit = subIssueLimitIn(reason);
-                        if (limit) {
-                            outcome.limit.push(num);
-                            outcome.limitSize = limit;
-                            continue;
+        const outcome = emptyLinkOutcome();
+        const fail = (num, reason) => {
+            const limit = subIssueLimitIn(reason);
+            if (limit) {
+                outcome.limit.push(num);
+                outcome.limitSize = limit;
+                return;
+            }
+            outcome.failed.push(num);
+            outcome.reasons[num] = reason;
+            console.log(`    ⚠ Failed to link #${num} to tracker #${tracker}: ${reason}`);
+        };
+        const settle = async (err, stdout, stderr) => {
+            const parsed = parseSubAddBatchOutput(stdout);
+            const unknown = [];
+            for (const num of issueNumbers) {
+                const r = parsed.get(num);
+                if (r && r.result === 'linked') {
+                    outcome.linked++;
+                    console.log(`    ↳ Linked #${num} to tracker #${tracker}`);
+                } else if (r && r.result === 'already') {
+                    outcome.already++;
+                    console.log(`    ↳ #${num} already linked to tracker #${tracker}`);
+                } else if (r) {
+                    fail(num, r.detail);
+                } else {
+                    unknown.push(num);
+                }
+            }
+            if (unknown.length > 0) {
+                const reason = unreportedReason(err, stderr, timeoutMs);
+                if (subIssueLimitIn(reason)) {
+                    unknown.forEach(num => fail(num, reason));
+                } else {
+                    const found = await classifyFromTracker(unknown, tracker, reason, readTimeoutMs());
+                    for (const num of unknown) {
+                        if (found.linked.includes(num)) {
+                            outcome.linked++;
+                            console.log(`    ↳ Linked #${num} to tracker #${tracker} (read from its sub-issues)`);
+                        } else {
+                            fail(num, found.failed[num]);
                         }
-                        outcome.failed.push(num);
-                        outcome.reasons[num] = reason;
-                        console.log(`    ⚠ Failed to link #${num} to tracker #${tracker}: ${reason}`);
                     }
                 }
-                resolve(outcome);
-            };
-        // #4090: a refusal fails every child with its reason, as a failed run would.
+            }
+            outcome.failed.sort((a, b) => issueNumbers.indexOf(a) - issueNumbers.indexOf(b));
+            resolve(outcome);
+        };
+        // #4090: a refusal fails every child with its reason; nothing ran, so
+        // the tracker is not read.
         const refused = ghRefusal('gh', subAddArgs, execFile);
-        if (refused) return settle(refused, '', refused.message);
-        execFile('gh', subAddArgs, { encoding: 'utf-8', timeout: DEFAULT_TIMEOUT_MS }, settle);
+        if (refused) {
+            issueNumbers.forEach(num => fail(num, refused.message));
+            return resolve(outcome);
+        }
+        execFile('gh', subAddArgs, { encoding: 'utf-8', timeout: timeoutMs }, settle);
     });
 }
 
@@ -877,7 +1096,13 @@ function linkBatchToTracker(issueNumbers, tracker) {
  * A child GitHub refuses because the tracker is at its sub-issue limit lands
  * in `limit`, not `failed` (#3404): its Branch field is already set, so the
  * run continues and the exit code is unchanged — one warning names it.
- * @param {{multiChild?: boolean}} [options] - skip detection when already known
+ * With a `deadline` (#4091), each gh call is bounded by what is left before
+ * it, never past DEFAULT_TIMEOUT_MS, and none starts once it has passed: a
+ * child not attempted lands in `failed` with a "not attempted — run budget
+ * spent" reason, so the script still ends inside its Bash call.
+ * @param {{multiChild?: boolean, deadline?: number, now?: Function}} [options] -
+ *   `multiChild` skips detection when already known; `deadline` is a `now()`
+ *   time; `now` is injectable for tests
  * @returns {Promise<ReturnType<typeof emptyLinkOutcome>>}
  */
 async function linkAllToTracker(issueNumbers, tracker, options = {}) {
@@ -885,15 +1110,36 @@ async function linkAllToTracker(issueNumbers, tracker, options = {}) {
     if (!tracker || issueNumbers.length === 0) return outcome;
     console.log(`\nLinking to tracker #${tracker}...`);
 
-    const multiChild = issueNumbers.length > 1 &&
-        (options.multiChild !== undefined ? options.multiChild : await detectMultiChildSubAdd());
-    if (multiChild) {
+    const now = options.now || Date.now;
+    const timeLeft = () => (options.deadline == null
+        ? DEFAULT_TIMEOUT_MS
+        : Math.min(DEFAULT_TIMEOUT_MS, options.deadline - now()));
+    const notAttempted = (num) => {
+        const reason = 'not attempted — run budget spent';
+        outcome.failed.push(num);
+        outcome.reasons[num] = reason;
+        console.log(`    ⚠ Failed to link #${num} to tracker #${tracker}: ${reason}`);
+    };
+
+    let multiChild = false;
+    if (issueNumbers.length > 1) {
+        if (options.multiChild !== undefined) multiChild = options.multiChild;
+        else if (timeLeft() > 0) multiChild = await detectMultiChildSubAdd(timeLeft());
+    }
+    if (multiChild && timeLeft() > 0) {
         startTimer('batchLink');
-        outcome = await linkBatchToTracker(issueNumbers, tracker);
+        outcome = await linkBatchToTracker(issueNumbers, tracker, timeLeft(), { readTimeoutMs: timeLeft });
         endTimer('batchLink');
+    } else if (multiChild) {
+        issueNumbers.forEach(notAttempted);
     } else {
         for (const num of issueNumbers) {
-            const one = await linkOneToTracker(num, tracker);
+            const left = timeLeft();
+            if (left <= 0) {
+                notAttempted(num);
+                continue;
+            }
+            const one = await linkOneToTracker(num, tracker, left, { readTimeoutMs: timeLeft });
             if (one.result === 'linked') {
                 outcome.linked++;
             } else if (one.result === 'already') {
@@ -928,15 +1174,25 @@ async function linkAllToTracker(issueNumbers, tracker, options = {}) {
  * The mutating phases of an assignment (#3359): one batched move, then one
  * link pass over the issues actually assigned — a failed move is neither
  * counted nor linked. Epic sub-issues are not linked: the epic is their parent.
+ *
+ * Both phases run against the script's start (#4091), so the preparation time
+ * is deducted: /assign-branch runs in the foreground. (done-preamble.js no
+ * longer does this: /done runs its --issues call in the background, and its
+ * move budget starts at the batched move — #4238.) The moves get MOVE_BUDGET_MS from `start`, and the link phase what
+ * is left of RUN_BUDGET_MS, which ends below the 120000 ms Bash call limit.
+ * @param {{issueNumbers: number[], branch: string, useCurrent: boolean, tracker: (number|null),
+ *   epicSubIssues: Set<number>, start?: number, now?: Function}} input -
+ *   `start` is when the run began (main passes its own; defaults to now)
  * @returns {Promise<{assigned: number[], link: ReturnType<typeof emptyLinkOutcome>}>}
  */
-async function assignAndLink({ issueNumbers, branch, useCurrent, tracker, epicSubIssues }) {
-    const assigned = await assignIssuesToBranch(issueNumbers, branch, useCurrent);
+async function assignAndLink({ issueNumbers, branch, useCurrent, tracker, epicSubIssues, start, now = Date.now }) {
+    const runStart = start ?? now();
+    const assigned = await assignIssuesToBranch(issueNumbers, branch, useCurrent, { now, start: runStart });
     console.log(`\n✓ ${assigned.length} issues assigned to ${branch}${useCurrent ? ' (current)' : ''}`);
 
     const linkable = assigned.filter(num => !epicSubIssues.has(num));
     const link = tracker && linkable.length > 0
-        ? await linkAllToTracker(linkable, tracker)
+        ? await linkAllToTracker(linkable, tracker, { deadline: runStart + RUN_BUDGET_MS, now })
         : emptyLinkOutcome();
     return { assigned, link };
 }
@@ -1007,6 +1263,8 @@ function splitQuotedArgs(args) {
 }
 
 async function main() {
+    // The move and link budgets run from here, so preparation counts (#4091).
+    const runStart = Date.now();
     const args = splitQuotedArgs(process.argv.slice(2));
 
     const parsed = parseAssignArgs(args);
@@ -1294,7 +1552,7 @@ async function main() {
 
     // One gh call per phase (#3359): a batched move, then a batched link of
     // the issues that were actually assigned.
-    const { assigned, link } = await assignAndLink({ issueNumbers, branch, useCurrent, tracker, epicSubIssues });
+    const { assigned, link } = await assignAndLink({ issueNumbers, branch, useCurrent, tracker, epicSubIssues, start: runStart });
     // Machine-readable link outcome on request (#3405): work-preamble reads it,
     // since a limit-only outcome exits 0 (#3404) and the exit code cannot say so.
     if (parsed.linkJson) console.log(`LINK_OUTCOME ${JSON.stringify({ tracker: tracker || null, ...link })}`);
@@ -1472,6 +1730,7 @@ module.exports = {
     removeIssues,
     linkOneToTracker,
     linkAllToTracker,
+    linkBatchToTracker,
     expandEpicSubIssues,
     groupBacklogByLabel,
     backlogAssignHint,
@@ -1495,6 +1754,10 @@ module.exports = {
     PARALLEL_THRESHOLD,
     PER_ISSUE_MOVE_MS,
     BATCH_MOVE_TIMEOUT_CAP_MS,
+    MOVE_BUDGET_MS,
+    RUN_BUDGET_MS,
+    MOVE_VERIFY_RESERVE_MS,
+    readIssueBranch,
     LABEL_BATCH_CAP,
     batchMoveTimeoutMs,
     // Export for mocking

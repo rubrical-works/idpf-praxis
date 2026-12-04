@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description Check .gh-pmu.json config integrity via gh pmu config verify.
  * Gates on gh-pmu >= 1.3.1 (config verify was introduced in that version).
  * Non-blocking; used during session startup.
@@ -12,6 +12,15 @@
  */
 
 const { execSync } = require('child_process');
+
+// gh.js ships only with enableGitHubWorkflow and this script may ship without it,
+// so the implementer guard (#4090, #4109) is loaded at call time and skipped
+// where gh.js is absent.
+function guardGhArgs(args, opts) {
+  let guard;
+  try { guard = require('./lib/gh.js').guardGhArgs; } catch (err) { if (err && err.code === 'MODULE_NOT_FOUND') return; throw err; }
+  guard(args, opts);
+}
 
 const MIN_VERSION = '1.3.1';
 
@@ -34,6 +43,7 @@ function compareSemver(a, b) {
  */
 function getPmuVersion() {
   try {
+    guardGhArgs(['pmu', '--version'], { spawnFns: [execSync], source: 'config-integrity-check.js' });
     const out = execSync('gh pmu --version', {
       encoding: 'utf8',
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -75,6 +85,7 @@ function resolvePmuVersion(argv, probe = getPmuVersion) {
  */
 function runConfigVerify(exec = execSync) {
   try {
+    guardGhArgs(['pmu', 'config', 'verify'], { spawnFns: [exec], source: 'config-integrity-check.js' });
     exec('gh pmu config verify', {
       encoding: 'utf8',
       stdio: ['pipe', 'pipe', 'pipe'],

@@ -65,7 +65,15 @@
           "type": "boolean",
           "description": "Recommended answer to the Step 4f sweep question selection asks for this harness, as in the shipped schema (#3026). Typed so a non-boolean is reported rather than treated as an answer."
         },
-        "scoped": { "type": "object", "additionalProperties": true }
+        "scoped": { "type": "object", "additionalProperties": true },
+        "requires": {
+          "type": "array",
+          "description": "The tooling this harness needs before it can run, as in the shipped schema (#2858, #4226). Typed only: items are left open here, so a local entry is never rejected over a requirement's shape."
+        },
+        "scopedSelect": {
+          "type": "string",
+          "description": "The recommended per-AC selector, as in the shipped schema (#4164, #4226). OPEN string, unlike the shipped schema's const \"paired\": a local value beyond it is preserved and surfaced."
+        }
       }
     }
   }

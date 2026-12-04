@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * charter-testing-audit.js — audit a `testing` declaration without writing it (#2854).
  *
  * #2850 made harness selection MANDATORY: an empty answer is rejected and the
@@ -106,7 +106,14 @@ function globToRegex(pattern) {
   return new RegExp(re + '$');
 }
 
-/** Project files, relative and forward-slashed, skipping noise directories. */
+/**
+ * Project files, relative and forward-slashed, skipping noise directories.
+ *
+ * `.tmp-wt-*` framework worktrees are skipped (#4059): each is a full
+ * checkout, and a leftover one sorts ahead of `tests/`, so it spent the
+ * 5000-file cap before `tests/` was reached and every suite matching there
+ * read as orphaned.
+ */
 function walk(root, dir = root, out = [], depth = 0) {
   if (depth > 8 || out.length > 5000) return out;
   let entries;
@@ -117,6 +124,7 @@ function walk(root, dir = root, out = [], depth = 0) {
   }
   for (const e of entries) {
     if (e.name === 'node_modules' || e.name === '.git') continue;
+    if (e.isDirectory() && e.name.startsWith('.tmp-wt-')) continue;
     const full = path.join(dir, e.name);
     if (e.isDirectory()) walk(root, full, out, depth + 1);
     else out.push(path.relative(root, full).split(path.sep).join('/'));

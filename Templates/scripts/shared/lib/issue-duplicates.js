@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description Duplicate check for `/code-review` Step 8 (#3516): classify each
  * approved finding against open `bug` and `enhancement` issues before it is
  * filed, as `new`, `duplicate` or `related`.
@@ -31,6 +31,15 @@
 'use strict';
 
 const { execFileTimed } = require('./exec.js');
+
+// gh.js ships only with enableGitHubWorkflow and this script may ship without it,
+// so the implementer guard (#4090, #4109) is loaded at call time and skipped
+// where gh.js is absent.
+function guardGhArgs(args, opts) {
+  let guard;
+  try { guard = require('./gh.js').guardGhArgs; } catch (err) { if (err && err.code === 'MODULE_NOT_FOUND') return; throw err; }
+  guard(args, opts);
+}
 
 /** File link plus at least this title similarity is a duplicate. */
 const DUPLICATE_THRESHOLD = 0.5;
@@ -203,6 +212,7 @@ function classifyEntry(entry, issues, { issueRefs = [] } = {}) {
 }
 
 function defaultRunGh(args) {
+  guardGhArgs(args, { spawnFns: [execFileTimed], source: 'issue-duplicates.js' });
   return execFileTimed('gh', args, { stdio: ['ignore', 'pipe', 'pipe'] });
 }
 

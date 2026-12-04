@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description Extract CHANGELOG section and update GitHub Release page with formatted notes. Transforms raw CHANGELOG entries into standardized release page format with title, date, summary, and category sections. Used by /prepare-release post-tag phase.
  * @checksum sha256:placeholder
  *
@@ -280,9 +280,13 @@ function normalizeRepoUrl(remote) {
     }
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'ssh:') return null;
     if (parsed.hostname.toLowerCase() !== 'github.com') return null;
-    const segments = parsed.pathname.replace(/\.git$/, '').split('/').filter(Boolean);
+    // Split before stripping `.git`: a trailing slash (`/o/r.git/`) would
+    // otherwise hide the suffix from an end-anchored match (#4085)
+    const segments = parsed.pathname.split('/').filter(Boolean);
     if (segments.length !== 2) return null;
-    return `https://github.com/${segments[0]}/${segments[1]}`;
+    const repo = segments[1].replace(/\.git$/, '');
+    if (!repo) return null;
+    return `https://github.com/${segments[0]}/${repo}`;
 }
 
 /**

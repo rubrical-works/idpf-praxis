@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description Consolidate /resolve-review setup into a single script call. Parses review comments from the issue, extracts individual findings with severity and status, classifies each as auto-fixable or requiring user input, reports the issue's type so an epic can be expanded, and returns structured envelope for LLM-driven resolution.
  * @checksum sha256:placeholder
  *
@@ -23,6 +23,7 @@ const { resolveIssueType } = require('./lib/issue-type.js');
 const { normalizeEol } = require('./lib/normalize-eol.js');
 const { reportUnrecognizedFlags } = require('./lib/command-args.js');
 const { findLatestReview, extractRecommendation, classifyReviewState, STATES } = require('./review-state.js');
+const { parseIssueArgument, companionIssueError } = require('./lib/issue-ref-match.js');
 
 // ─── Argument Parsing ───
 
@@ -42,14 +43,18 @@ function parseArgs(args) {
     return { error: { code: 'MISSING_ARGUMENT', message: 'No issue number provided. Usage: node resolve-preamble.js <issue>' } };
   }
 
-  const cleaned = positionals[0].replace(/^#/, '');
-  const num = parseInt(cleaned, 10);
-  // The same check review-preamble.js and review-finalize.js apply, so the two
-  // halves of one review cycle validate the argument identically (#3600):
-  // '12abc' and '12.5' are not issue 12.
-  if (isNaN(num) || num <= 0 || String(num) !== cleaned) {
+  // The same parser review-preamble.js uses, so the two halves of one review
+  // cycle read the argument identically (#3600, #4217): '12abc' and '12.5' are
+  // not issue 12, and owner/repo#N or an issue URL naming another repository
+  // is a companion issue, refused before anything reads the board.
+  const parsed = parseIssueArgument(positionals[0]);
+  if (parsed && parsed.companion) {
+    return { error: companionIssueError(parsed.companion, '/resolve-review') };
+  }
+  if (!parsed) {
     return { error: { code: 'INVALID_ARGUMENT', message: `Invalid issue number: ${positionals[0]}` } };
   }
+  const num = parsed.issue;
 
   // One issue per call: a second positional is refused by name, never
   // silently dropped (#3900). /resolve-review runs this once per issue.
@@ -344,6 +349,26 @@ function applyStaleReview(envelope, issueData, issue) {
   return out;
 }
 
+/**
+ * A `pending` issue whose latest review recommends Ready but still lists an
+ * unresolved finding is not "Already ready" (#4215): that label has no other
+ * exit, so `earlyExit` becomes false and the findings are resolved. Runs after
+ * applyStaleReview(); an envelope that does not early-exit is returned as is.
+ * Labels are `{ name }` objects (`gh issue view`) or strings (`gh pmu view`).
+ *
+ * @param {object} envelope - applyStaleReview() result
+ * @param {{labels?: Array}} issueData
+ * @returns {object} The envelope, updated
+ */
+function applyPendingFindings(envelope, issueData) {
+  if (!envelope.earlyExit) return envelope;
+  const labels = (issueData && issueData.labels) || [];
+  const pending = labels.some((l) => (typeof l === 'string' ? l : l && l.name) === 'pending');
+  const f = envelope.findings || {};
+  const unresolved = (f.autoFixable || []).length + (f.needsUserInput || []).length;
+  return pending && unresolved > 0 ? { ...envelope, earlyExit: false } : envelope;
+}
+
 function buildErrorEnvelope(errors) {
   return {
     ok: false,
@@ -411,10 +436,10 @@ async function main() {
 
   const suggestions = parseSuggestions(reviewResult.body);
 
-  const envelope = applyStaleReview(
+  const envelope = applyPendingFindings(applyStaleReview(
     buildSuccessEnvelope(reviewResult, classified, suggestions, issueType, recommendation),
     issueData, issue
-  );
+  ), issueData);
   applyRunFlags(envelope, args);
   reportUnrecognizedFlags(envelope, args);
   process.stdout.write(JSON.stringify(envelope, null, 2) + '\n');
@@ -445,6 +470,7 @@ module.exports = {
   extractRecommendation,
   buildSuccessEnvelope,
   applyStaleReview,
+  applyPendingFindings,
   applyRunFlags,
   buildErrorEnvelope,
   reportUnrecognizedFlags,

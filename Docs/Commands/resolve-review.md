@@ -6,7 +6,7 @@ Parse the latest review findings on an issue and systematically resolve each one
 
 | Argument | Required | Description |
 |----------|----------|-------------|
-| `#issue` | Yes | Issue number to resolve findings for (e.g., `#42` or `42`) |
+| `#issue` | Yes | Issue number to resolve findings for (e.g., `#42` or `42`). `owner/repo#N` or an issue URL naming this repository is accepted as that issue; one naming another repository is refused (see below) |
 | `--prior-art` | No | Forwarded verbatim to the re-review, which runs the sweep. `/resolve-review` performs no sweep itself |
 | `--accept` | No | Apply each user-input suggestion the shared classifier accepts without asking, and ask only about the ones it holds, each with the reason it was held. Applies to this command's own resolution pass only — never forwarded to the re-review. Boolean — takes no value |
 | `--help` | No | Open this page. Takes precedence over every other argument and performs no action. |
@@ -22,6 +22,7 @@ Parse the latest review findings on an issue and systematically resolve each one
 
 ## Key Behaviors
 
+- **An issue in another repository is refused.** Given `owner/repo#N` or an issue URL naming a different repository (for example a companion), the command stops before reading any board and names the repository that owns the issue; run `/resolve-review` from a checkout of that repository
 - Works with findings from `/review-issue`, `/review-proposal`, `/review-prd`, and `/review-test-plan`
 - Multiple issues are resolved one at a time: each issue's cycle ends with its re-review verdict before the next begins
 - Stops early with "Already ready — no action needed." if the issue recommendation already starts with "Ready for". If the latest review was Ready but the issue body has changed since, it says so and names the re-review to run instead — there are no findings to resolve

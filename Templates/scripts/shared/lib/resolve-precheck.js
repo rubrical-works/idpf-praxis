@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * resolve-precheck.js — /resolve-review's deterministic check of its own edits
  * before the Step 4 re-review (#3542).
  *
@@ -37,6 +37,15 @@ const { checkDeclaredScope } = require('./declared-scope-check.js');
 const { stripGateSuffix } = require('./review-body-hash.js');
 // One flag-value reader, shared with review-references.js (#3627, #3664).
 const { readFlagValues } = require('./command-args.js');
+
+// gh.js ships only with enableGitHubWorkflow and this script may ship without it,
+// so the implementer guard (#4090, #4109) is loaded at call time and skipped
+// where gh.js is absent.
+function guardGhArgs(args, opts) {
+  let guard;
+  try { guard = require('./gh.js').guardGhArgs; } catch (err) { if (err && err.code === 'MODULE_NOT_FOUND') return; throw err; }
+  guard(args, opts);
+}
 
 // One issue-reference pattern, owned by review-references.js (#3563).
 const { issueRefPattern, checkReferences, extractIssueRefs, extractPathRefs, extractCommandRefs } = require('./review-references.js');
@@ -202,7 +211,9 @@ function runPrecheck(body, opts = {}) {
 
 function defaultFetchBody(issue) {
   const { execFileTimed } = require('./exec.js');
-  return String(execFileTimed('gh', ['pmu', 'view', String(issue), '--body-stdout'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], shell: false }));
+  const args = ['pmu', 'view', String(issue), '--body-stdout'];
+  guardGhArgs(args, { spawnFns: [execFileTimed], source: 'resolve-precheck.js' });
+  return String(execFileTimed('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], shell: false }));
 }
 
 /**

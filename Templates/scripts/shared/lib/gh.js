@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description GitHub CLI wrapper with retry logic, transient-error detection, and safe exec helpers. Exports ghExec(), ghQuery(), isTransientError(), and related utilities. Used by most preamble and workflow scripts.
  * @checksum sha256:placeholder
  *
@@ -260,6 +260,8 @@ function getTagTriggeredRun(tag, repo) {
 
 const IMPLEMENTER_MARKER = 'idpf-implementer-run';
 const REFUSAL_LOG = 'idpf-implementer-gh-refusals.jsonl';
+// A test that puts a stub `gh` first on PATH writes this file beside it (#4231).
+const GH_TEST_DOUBLE_MARKER = '.idpf-gh-test-double';
 const REFUSED_CODE = 'IMPLEMENTER_GH_REFUSED';
 
 /** `gh pmu` subcommands that only read. Anything else under `pmu` mutates. */
@@ -306,6 +308,46 @@ function positionals(argv) {
 
 const hasFlag = (argv, names) => argv.some((a) => names.some((n) => a === n || String(a).startsWith(`${n}=`)));
 
+/**
+ * Whether argv asks gh for help or its version, counting a flag only where gh
+ * reads it as one (#4107). `VALUE_FLAGS` does not list subcommand value flags
+ * (`--body`, `--status`, `--title`…), so a `-h`/`--help` right after any flag
+ * without `=` is taken as that flag's value: `--body "-h"` posts the comment.
+ * That over-refuses a help after a boolean flag (`--web -h`), the safe
+ * direction for a guard. `-v`/`--version` live on the root command alone, so
+ * they count only with no subcommand (`gh --version`).
+ * @param {string[]} args
+ * @returns {boolean}
+ */
+function isHelpRequest(args) {
+    const help = args.some((a, i) => {
+        if (!hasFlag([a], ['-h', '--help'])) return false;
+        const prev = i > 0 ? args[i - 1] : null;
+        return prev === null || !prev.startsWith('-') || prev.includes('=');
+    });
+    return help || (hasFlag(args, ['-v', '--version']) && positionals(args).length === 0);
+}
+
+/**
+ * The values of every typed field (`-F`/`--field`, separate, `=`-attached,
+ * `-Fkey=value` or `-F=key=value`), each with its `key=` removed. Raw fields (`-f`) are not
+ * included: gh never reads a file for them.
+ */
+function typedFieldValues(args) {
+    const out = [];
+    for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        let field = null;
+        if (a === '-F' || a === '--field') field = args[++i];
+        else if (a.startsWith('--field=')) field = a.slice(8);
+        else if (/^-F./.test(a)) field = a.slice(a[2] === '=' ? 3 : 2); // -Fk=v and pflag's -F=k=v
+        if (field == null) continue;
+        const eq = field.indexOf('=');
+        out.push(eq === -1 ? field : field.slice(eq + 1));
+    }
+    return out;
+}
+
 function apiMutates(argv) {
     const args = argv.map(String);
     let method = null;
@@ -316,7 +358,12 @@ function apiMutates(argv) {
     }
     if (method) return method !== 'GET';
     const endpoint = positionals(args.slice(1))[0] || '';
-    if (endpoint === 'graphql') return args.some((a) => /\bmutation\b/.test(a));
+    if (endpoint === 'graphql') {
+        // A query read from a file or stdin (`-F query=@q.graphql`, `-F query=@-`)
+        // or sent as an --input body is not in argv: its kind is unknown, so fail closed.
+        if (hasFlag(args, ['--input']) || typedFieldValues(args).some((v) => v.startsWith('@'))) return true;
+        return args.some((a) => /\bmutation\b/.test(a));
+    }
     // gh api sends POST when any field or an --input body is given.
     return hasFlag(args, ['-f', '-F', '--field', '--raw-field', '--input']);
 }
@@ -329,7 +376,7 @@ function apiMutates(argv) {
  */
 function isMutatingGhArgs(argv) {
     const args = (Array.isArray(argv) ? argv : []).map(String);
-    if (hasFlag(args, ['-h', '--help', '-v', '--version'])) return false;
+    if (isHelpRequest(args)) return false;
     const pos = positionals(args);
     const [group, sub] = pos;
     if (!group) return false;
@@ -393,17 +440,38 @@ function splitShell(text) {
         const strip = s[j] === '-';
         if (strip) j++;
         while (s[j] === ' ' || s[j] === '\t') j++;
+        // Quote removal on the delimiter word, as in block-cd.js (#4155, #4228):
+        // `<<\EOF`, `<<E"OF"` and `<<'E'OF` all end at `EOF`. A quoted empty word
+        // (`<<''`, `<<""`) still opens a heredoc: bash ends it at the first empty line (#4227).
         let delim = '';
-        if (s[j] === "'" || s[j] === '"') {
-            const q = s[j];
-            const end = s.indexOf(q, j + 1);
-            const k = end === -1 ? s.length : end;
-            delim = s.slice(j + 1, k);
-            j = k + 1;
-        } else {
-            while (j < s.length && !/[\s;&|()<>]/.test(s[j])) delim += s[j++];
+        let quoted = false;
+        while (j < s.length && !/[\s;&|()<>]/.test(s[j])) {
+            if (s[j] === "'") {
+                quoted = true;
+                const end = s.indexOf("'", j + 1);
+                const k = end === -1 ? s.length : end;
+                delim += s.slice(j + 1, k);
+                j = k + 1;
+            } else if (s[j] === '"') {
+                // In double quotes `\` escapes only `$`, `` ` ``, `"` and `\`; backslash-newline is dropped.
+                quoted = true;
+                j++;
+                while (j < s.length && s[j] !== '"') {
+                    if (s[j] === '\\' && s[j + 1] === '\n') { j += 2; continue; }
+                    if (s[j] === '\\' && /[$`"\\]/.test(s[j + 1] || '')) j++;
+                    delim += s[j++];
+                }
+                j++;
+            } else if (s[j] === '\\' && j + 1 < s.length) {
+                // Backslash-newline is a line continuation: it contributes nothing.
+                quoted = true;
+                if (s[j + 1] !== '\n') delim += s[j + 1];
+                j += 2;
+            } else {
+                delim += s[j++];
+            }
         }
-        if (delim) heredocs.push({ delim, strip });
+        if (delim || quoted) heredocs.push({ delim, strip });
         return j;
     };
     const skipHeredocBodies = (i) => {
@@ -411,7 +479,8 @@ function splitShell(text) {
             while (i < s.length) {
                 const nl = s.indexOf('\n', i);
                 const end = nl === -1 ? s.length : nl;
-                const line = s.slice(i, end);
+                // A CRLF line still matches its delimiter, as in block-cd.js.
+                const line = s.slice(i, end).replace(/\r$/, '');
                 i = end + 1;
                 if ((strip ? line.replace(/^\t+/, '') : line) === delim) break;
             }
@@ -447,7 +516,35 @@ function splitShell(text) {
         }
         if (c === '$' && s[i + 1] === '(') { endWord(); i = takeSubstitution(i); continue; }
         if (c === '`') { endWord(); i = takeBacktick(i); continue; }
-        if (s.startsWith('<<', i) && s[i + 2] !== '<') { endWord(); i = takeHeredocOperator(i); continue; }
+        // A bare `(( … ))` arithmetic command is one word, as in block-cd.js (#4249):
+        // its `<<` is a shift, never a heredoc. `$(( … ))` goes through takeSubstitution.
+        // As in bash, `((` is arithmetic only when the `)` matching its second `(` is
+        // directly followed by `)`. Otherwise (`((gh …) )`, `((gh …); (true))`) bash runs
+        // nested subshells, so the form falls through to the `(` operator and its gh counts.
+        if (word === null && s.startsWith('((', i)) {
+            let j = i + 1;
+            let depth = 0;
+            do {
+                if (s[j] === '(') depth++;
+                else if (s[j] === ')') depth--;
+                j++;
+            } while (j < s.length && depth > 0);
+            if (depth === 0 && s[j] === ')') {
+                // Bash still runs a `$(…)` or backtick substitution inside the arithmetic,
+                // so each is pushed to `nested` for the caller to parse.
+                for (let k = i + 2; k < j - 1;) {
+                    if (s[k] === '$' && s[k + 1] === '(') k = takeSubstitution(k);
+                    else if (s[k] === '`') k = takeBacktick(k);
+                    else k++;
+                }
+                word = s.slice(i, j + 1);
+                i = j + 1;
+                continue;
+            }
+        }
+        // A `<<<` here-string is one operator: never let its last two `<` read as a heredoc (#4249).
+        if (s.startsWith('<<<', i)) { word = (word || '') + '<<<'; i += 3; continue; }
+        if (s.startsWith('<<', i)) { endWord(); i = takeHeredocOperator(i); continue; }
         if (c === '\n' && heredocs.length) { endSegment(); i = skipHeredocBodies(i + 1); continue; }
         const op = OPERATORS.find((o) => s.startsWith(o, i));
         if (op) { endSegment(); i += op.length; continue; }
@@ -593,10 +690,12 @@ function readGhRefusals(worktreePath, fsMod = require('fs')) {
 
 /**
  * End the implementer run for the linked worktree at `worktreePath`: return
- * its refusals, then remove the refusal log and the mark. The Merge-Back
- * Review Gate calls this before its own suite runs, so the gate, a Tier 1
- * re-run and any later parent script in the worktree are not the
- * implementer's, and refusals are never reported twice. A fix-cycle
+ * its refusals and remove the mark. The Merge-Back Review Gate calls this
+ * before its own suite runs, so the gate, a Tier 1 re-run and any later parent
+ * script in the worktree are not the implementer's. The refusal log stays
+ * (#4110): a Tier 1 re-run before the merge comment posts — after a halt, a
+ * crash or a resume — reports the same refusals, and the gate clears the log
+ * (clearGhRefusals) only once the comment naming them has posted. A fix-cycle
  * implementer's first Bash call re-marks the worktree (the hook), so the
  * hook→script path stays refused while it works. Never throws.
  * @returns {Array<{at: string|null, source: string|null, command: string}>}
@@ -605,11 +704,25 @@ function consumeImplementerRun(worktreePath, fsMod = require('fs')) {
     const refusals = readGhRefusals(worktreePath, fsMod);
     const gitDir = worktreeGitDir(worktreePath, fsMod);
     if (gitDir) {
-        for (const name of [REFUSAL_LOG, IMPLEMENTER_MARKER]) {
-            try { fsMod.rmSync(require('path').join(gitDir, name), { force: true }); } catch (_) { /* best effort */ }
-        }
+        try { fsMod.rmSync(require('path').join(gitDir, IMPLEMENTER_MARKER), { force: true }); } catch (_) { /* best effort */ }
     }
     return refusals;
+}
+
+/**
+ * Remove the refusal log of the linked worktree at `worktreePath` (#4110): the
+ * gate calls this once the merge comment reporting the refusals has posted, so
+ * they are never reported twice. Returns whether no log remains. Never throws.
+ */
+function clearGhRefusals(worktreePath, fsMod = require('fs')) {
+    const gitDir = worktreeGitDir(worktreePath, fsMod);
+    if (!gitDir) return true;
+    try {
+        fsMod.rmSync(require('path').join(gitDir, REFUSAL_LOG), { force: true });
+        return true;
+    } catch (_) {
+        return false;
+    }
 }
 
 function refusalMessage(command) {
@@ -630,6 +743,8 @@ function guardGhArgs(argv, { cwd, env, source = 'gh.js', spawnFns = [] } = {}) {
     if (spawnFns.some(isTestDouble)) return;
     const runCwd = cwd || process.cwd();
     if (!isImplementerRun({ cwd: runCwd, env: env || process.env })) return;
+    // A stub `gh` first on PATH that a test marked reaches nothing either (#4231).
+    if (isPathStubGh({ env: env || process.env, cwd: runCwd, shell: spawnsThroughShell(spawnFns) })) return;
     const command = ['gh', ...args].join(' ');
     recordGhRefusal({ cwd: runCwd, command, source });
     const err = new Error(refusalMessage(command));
@@ -646,8 +761,108 @@ function guardGhCommand(command, opts = {}) {
     for (const argv of ghInvocationsInCommand(command)) guardGhArgs(argv, opts);
 }
 
-/** A Jest mock or spy: `jest.fn`, `jest.mock` automocks and `jest.spyOn` all carry the flag. */
-const isTestDouble = (fn) => typeof fn === 'function' && fn._isMockFunction === true;
+/**
+ * A Jest mock or spy: `jest.fn`, `jest.mock` automocks and `jest.spyOn` all
+ * carry the flag. A lib/exec.js wrapper is looked through to the
+ * child_process function it spawns with (`spawnTarget`), so a suite that
+ * mocks child_process under the wrapper is a test double too (#4129).
+ */
+const isTestDouble = (fn) => typeof fn === 'function' && (fn._isMockFunction === true
+    || (typeof fn.spawnTarget === 'function' && isTestDouble(fn.spawnTarget())));
+
+/**
+ * Whether every spawn function runs its command through a shell: each one is,
+ * or wraps (`spawnTarget`), child_process `exec` or `execSync`. Unknown or
+ * shell-less spawns answer false, so the caller checks both resolutions.
+ */
+function spawnsThroughShell(spawnFns) {
+    const cp = require('child_process');
+    const target = (fn) => (typeof fn === 'function' && typeof fn.spawnTarget === 'function' ? target(fn.spawnTarget()) : fn);
+    return Array.isArray(spawnFns) && spawnFns.length > 0
+        && spawnFns.every((fn) => { const t = target(fn); return t === cp.exec || t === cp.execSync; });
+}
+
+/**
+ * Walk one resolution's search list (#4231): 'stub' when the gh it runs is in
+ * a marked directory, 'real' when it may be in an unmarked one, 'none' when
+ * nothing there can run. A directory vouches only through `observed` names, the
+ * ones gh.test.js pins against a real spawn; an `uncertain` position (the
+ * Windows cwd) and the `possible`-only names can refuse but never vouch.
+ * Vouching needs an entry the spawn would run: a regular file, executable on
+ * POSIX (a `gh` directory or a file without an exec bit is skipped by the
+ * spawn). Refusing stays on existence, so an unmarked entry of any kind refuses.
+ */
+function walkGhResolution(searchDirs, { observed, possible }, pathMod, fsMod, win) {
+    const exists = (dir, names) => names.some((n) => fsMod.existsSync(pathMod.join(dir, n)));
+    const runnable = (dir, names) => names.some((n) => {
+        const p = pathMod.join(dir, n);
+        try {
+            if (!fsMod.statSync(p).isFile()) return false;
+            if (!win) fsMod.accessSync(p, require('fs').constants.X_OK);
+            return true;
+        } catch (_) {
+            return false;
+        }
+    });
+    for (const { dir, uncertain } of searchDirs) {
+        const marked = fsMod.existsSync(pathMod.join(dir, GH_TEST_DOUBLE_MARKER));
+        const runsObserved = runnable(dir, observed);
+        const mayRun = exists(dir, observed) || exists(dir, possible);
+        if (uncertain || !runsObserved) {
+            if (mayRun && !marked) return 'real';
+            continue;
+        }
+        return marked ? 'stub' : 'real';
+    }
+    return 'none';
+}
+
+/**
+ * Whether the `gh` a spawn would run is a test's stub (#4231). A suite that
+ * puts a stub gh first on PATH spawns for real, so isTestDouble cannot see it;
+ * the stub's directory names it with GH_TEST_DOUBLE_MARKER. It stands down
+ * only under a test runner (JEST_WORKER_ID or NODE_TEST_CONTEXT in `env`), so
+ * a marked directory alone never opens the guard outside a test run.
+ *
+ * The directory is found the way the spawn finds it, as observed on a real
+ * spawn by gh.test.js (Windows, Node 24):
+ * - a shell-less spawn (execFileSync) runs gh.exe, skipping gh.cmd and an
+ *   extensionless gh; gh.com is unobserved, so it can refuse but never vouch;
+ * - a shell spawn (cmd.exe) runs gh.cmd ahead of a gh.exe later on PATH; the
+ *   other PATHEXT names are unobserved, and likewise only refuse;
+ * - both resolve a quoted PATH entry unquoted;
+ * - both search the cwd before PATH only when NoDefaultCurrentDirectoryInExePath
+ *   is unset, so a gh in the cwd refuses when unmarked and never vouches.
+ * On POSIX the first PATH directory holding `gh` runs it, and an empty entry
+ * is the cwd at that place. Unless every spawn function is shown to use a
+ * shell (`shell: true`), both Windows resolutions must land on a marked
+ * directory or on nothing. Never throws.
+ */
+function isPathStubGh({ env = process.env, platform = process.platform, cwd = process.cwd(), shell = false, fsMod = require('fs') } = {}) {
+    if (!env || !(env.JEST_WORKER_ID || env.NODE_TEST_CONTEXT)) return false;
+    const win = platform === 'win32';
+    // Paths are split and joined for the host fs; the platform sets only the search order and names.
+    const pathMod = require('path');
+    const pathValue = env.PATH !== undefined ? env.PATH
+        : Object.entries(env).find(([k]) => k.toUpperCase() === 'PATH')?.[1];
+    if (!pathValue) return false;
+    const entries = String(pathValue).split(pathMod.delimiter)
+        .map((entry) => (win ? entry.replace(/^"(.*)"$/, '$1') : entry));
+    const searchDirs = win
+        ? [{ dir: cwd, uncertain: true }, ...entries.filter(Boolean).map((dir) => ({ dir }))]
+        : entries.map((entry) => ({ dir: entry || cwd }));
+    const pathext = String(env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean).map((ext) => `gh${ext.toLowerCase()}`);
+    const resolutions = win
+        ? [{ observed: pathext.filter((n) => n === 'gh.cmd' || n === 'gh.exe'), possible: pathext }]
+            .concat(shell ? [] : [{ observed: ['gh.exe'], possible: ['gh.com'] }])
+        : [{ observed: ['gh'], possible: [] }];
+    try {
+        const results = resolutions.map((r) => walkGhResolution(searchDirs, r, pathMod, fsMod, win));
+        return results.includes('stub') && results.every((r) => r !== 'real');
+    } catch (_) {
+        return false;
+    }
+}
 
 module.exports = {
     exec,
@@ -675,8 +890,12 @@ module.exports = {
     recordGhRefusal,
     readGhRefusals,
     consumeImplementerRun,
+    clearGhRefusals,
     refusalMessage,
     guardGhArgs,
     guardGhCommand,
     isTestDouble,
+    GH_TEST_DOUBLE_MARKER,
+    isPathStubGh,
+    spawnsThroughShell,
 };

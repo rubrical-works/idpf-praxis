@@ -1,5 +1,5 @@
 ---
-version: "v0.125.0"
+version: "v0.126.0"
 description: Review issues against the IDPF framework's type-specific criteria.
 argument-hint: "#issue [#issue...] | --status <status> [--agents N] [--sequential] [--with ...] [--mode ...] [--force] [--prior-art] [--accept] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -12,7 +12,7 @@ Delegates setup to `review-preamble.js`, cleanup to `review-finalize.js`.
 ## Arguments
 | Argument | Required | Description |
 |----------|----------|-------------|
-| `#issue` | Yes, unless `--status` | Issue numbers (`#42` or `42 43 44`) |
+| `#issue` | Yes, unless `--status` | Issue numbers (`#42` or `42 43 44`). `owner/repo#N` or an issue URL naming this repo is that issue; another repo → refused (`COMPANION_ISSUE`) |
 | `--status <status>` | No | Every open issue in a board status configured in `.gh-pmu.json`, planned as a typed multi-issue selection; typed numbers beside it deduplicated. Unconfigured status rejected, naming the configured ones; empty status → empty selection, nothing reviewed |
 | `--agents N` | No | Multi-issue concurrency cap: `--agents N` > `framework-config.json` project default > 3, source reported. Positive integer; `--agents 1` = sequential path. Single issue: ignored, reported |
 | `--sequential` | No | Review a multi-issue selection one at a time, inline, typed order. Boolean, takes no value |
@@ -47,6 +47,7 @@ Follow `.claude/rules/09-review-execution.md` (auto-loaded at session start). It
 |-----------|----------|
 | Preamble `ok: false` | Report `errors[0].message` → STOP |
 | Issue not found | Preamble error → STOP |
+| Companion issue (`owner/repo#N` or URL naming another repo) | Preamble returns `COMPANION_ISSUE` naming the owning repo, before any board read → report → STOP; run the command from a checkout of that repo |
 | Issue closed | Ask user (from preamble context) |
 | Unknown label | Preamble uses generic criteria |
 | Finalize fails | Report error; body may already be updated |

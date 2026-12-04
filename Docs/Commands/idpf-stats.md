@@ -26,6 +26,7 @@ Generate a session statistics report with development velocity metrics.
 - Issue breakdown requires `gh` CLI and `.gh-pmu.json`; skipped if either is missing
 - Categorizes issues by label: `bug`, `enhancement`, `security`, `documentation`, `infrastructure`, `code-review`
 - Throughput (commits/hour, lines/hour, issues/hour) uses a 1-hour minimum denominator to avoid division by zero on short sessions
+- DORA metrics and the trailing-baseline comparison come from the same collection run, per repository: a multi-repo report shows one DORA table and one baseline line for each repository, with no combined figure. The `bug` issues the two DORA proxies need are fetched with `gh`; if that query fails, or reaches its 1000-issue limit and may be truncated, those metrics are shown as not collected with the reason, never as zero
 - If no commits exist in the range, reports "No activity found" and skips all tables
 - Invalid date format or `--until` before `--since` produces an error and stops
 - With `--daily-log`, the days come only from the prose after the flag. `--today`, `--date`, `--since`, `--until`, `--save`, `--repos` and `--repos-edit` have no effect there. Each one you typed is named on an `Ignored for --daily-log` line, so `--daily-log --date 2026-09-01` does not silently produce today's log. To choose the days, use prose such as `for 2026-09-01`

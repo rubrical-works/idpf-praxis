@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description UserPromptSubmit hook that enforces branch-gated work requirements. Blocks 'work #N' commands when the target issue lacks branch assignment and provides branch context awareness for branch-aware workflows. Registered as a Claude Code hook.
  * @checksum sha256:placeholder
  *
@@ -10,6 +10,15 @@
  */
 
 const { execSync } = require('child_process');
+
+// gh.js ships only with enableGitHubWorkflow and this script may ship without it,
+// so the implementer guard (#4090, #4109) is loaded at call time and skipped
+// where gh.js is absent.
+function guardGhArgs(args, opts) {
+  let guard;
+  try { guard = require('./lib/gh.js').guardGhArgs; } catch (err) { if (err && err.code === 'MODULE_NOT_FOUND') return; throw err; }
+  guard(args, opts);
+}
 
 let input = '';
 
@@ -31,6 +40,7 @@ process.stdin.on('end', () => {
 
         try {
             // Query issue's Branch field via gh pmu view
+            guardGhArgs(['pmu', 'view', String(issueNumber), '--json=fieldValues'], { spawnFns: [execSync], source: 'validate-release.js' });
             const result = execSync(
                 `gh pmu view ${issueNumber} --json=fieldValues`,
                 { encoding: 'utf-8', timeout: 10000 }

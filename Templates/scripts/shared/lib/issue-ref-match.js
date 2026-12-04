@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  *
  * Boundary-anchored issue-reference matching and name-status parsing (#2467).
  *
@@ -301,6 +301,77 @@ function main(argv, deps = {}) {
   return 0;
 }
 
+// ─── Issue arguments (#4217) ───
+
+/** This repository: `.gh-pmu.json` `repositories[0]` under `root`, else null. */
+function readLocalRepo(root) {
+  try {
+    const cfg = JSON.parse(require('fs').readFileSync(require('path').join(root, '.gh-pmu.json'), 'utf8'));
+    return Array.isArray(cfg.repositories) && typeof cfg.repositories[0] === 'string' ? cfg.repositories[0] : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/** A positive integer written exactly as digits ('12abc', '12.5' and '042' are not). */
+function exactNumber(digits) {
+  const n = parseInt(digits, 10);
+  return n > 0 && String(n) === digits ? n : null;
+}
+
+const QUALIFIED_REF = /^([A-Za-z0-9][A-Za-z0-9-]*)\/([A-Za-z0-9._-]+)#(\d+)$/;
+
+/** A github.com issue or pull URL as the [, owner, repo, number] match shape, else null. */
+function matchIssueUrl(text) {
+  if (!/^https?:\/\//.test(text)) return null;
+  let url;
+  try { url = new URL(text); } catch (_) { return null; }
+  if (url.hostname !== 'github.com') return null;
+  const parts = url.pathname.split('/').filter(Boolean);
+  if (parts.length !== 4 || !['issues', 'pull'].includes(parts[2]) || !/^\d+$/.test(parts[3])) return null;
+  const whole = `${parts[0]}/${parts[1]}#${parts[3]}`;
+  return QUALIFIED_REF.exec(whole);
+}
+
+/**
+ * Classify one issue argument of the review and resolve preambles.
+ *   `42`, `#42`                          → { issue: 42 }
+ *   `owner/repo#5`, a github.com issue or pull URL:
+ *     naming this repository (case-insensitive) → { issue: 5 }
+ *     naming any other                          → { companion: { repo, number, ref } }
+ *   anything else                        → null (an invalid argument)
+ * A qualified reference when this repository is unknown is a companion: it is
+ * never guessed to be local, since a wrong guess reviews the wrong issue.
+ * @param {string} arg
+ * @param {{localRepo?: string|null, root?: string}} [opts] — localRepo wins; else read from root (default cwd)
+ */
+function parseIssueArgument(arg, opts = {}) {
+  const text = String(arg);
+  const bare = /^#?(\d+)$/.exec(text);
+  if (bare) {
+    const n = exactNumber(bare[1]);
+    return n ? { issue: n } : null;
+  }
+  const m = QUALIFIED_REF.exec(text) || matchIssueUrl(text);
+  if (!m) return null;
+  const number = exactNumber(m[3]);
+  if (!number) return null;
+  const repo = `${m[1]}/${m[2]}`;
+  const localRepo = Object.prototype.hasOwnProperty.call(opts, 'localRepo') ? opts.localRepo : readLocalRepo(opts.root || process.cwd());
+  if (localRepo && localRepo.toLowerCase() === repo.toLowerCase()) return { issue: number };
+  return { companion: { repo, number, ref: text } };
+}
+
+/** The COMPANION_ISSUE error both preambles return for a companion reference. */
+function companionIssueError(companion, command) {
+  return {
+    code: 'COMPANION_ISSUE',
+    repository: companion.repo,
+    message: `${companion.ref} belongs to ${companion.repo}, not to this repository's project board. ` +
+      `${command} reviews only this board's issues: run it from a checkout of ${companion.repo}.`,
+  };
+}
+
 if (require.main === module) process.exitCode = main(process.argv.slice(2));
 
 module.exports = {
@@ -312,5 +383,7 @@ module.exports = {
   attributeCommitsToIssues,
   ATTRIBUTION_KEYWORDS,
   ATTRIBUTION_MAX_BUFFER,
+  parseIssueArgument,
+  companionIssueError,
   main
 };

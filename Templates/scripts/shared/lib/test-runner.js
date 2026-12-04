@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * test-runner.js — suite resolution, scoped routing, sweep sets, run
  * classification (#2852).
  *
@@ -633,7 +633,22 @@ function scopedInvocations({ suites = [], changedFiles = [], inWorktree = false,
     if (mode === DEFAULT_SCOPING_MODE) {
       chunks = [{ command: suite.full, files }];
     } else {
-      const template = scoped.command || suite.full;
+      // #4171: the paired selector's fallback is the suite's touched files,
+      // never full — built as a selected run is (selectedTemplate), so a
+      // registry-shaped suite with no scoped command still expands {files} —
+      // in its verified file-argument form (#4170); with none, appended to
+      // full unverified, and the fallback names that too.
+      const pairedFallback = fallback && selectorKey(suite, selectionTier) === 'scopedSelect'
+        && suite.scopedSelect === PAIRED_SELECTOR;
+      let template = scoped.command || (pairedFallback && selectedTemplate(suite, files));
+      if (!template && pairedFallback) {
+        const form = pairedFileForm(suite, files);
+        template = form.unverified;
+        if (form.reason && fallback.fallback !== 'no-verified-form') {
+          fallback = { ...fallback, report: `${fallback.report}; ${form.reason}` };
+        }
+      }
+      template = template || suite.full;
       // #4034: a deleted file is still in the touched set, but a command
       // handed a missing path fails on the path itself (eslint exits 2). It
       // is left out of every narrowing placeholder ({files}, {dir}, {stem},
@@ -699,17 +714,78 @@ function scopedInvocations({ suites = [], changedFiles = [], inWorktree = false,
 }
 
 /**
+ * The file-argument form each paired harness's CLI was checked to read as
+ * "run exactly these files, collecting no coverage" (#4170), keyed by the
+ * registry's exact `full` command. The evidence for each is recorded in
+ * Construction/Design-Decisions/2026-11-30-per-ac-direct-and-paired-test-selection.md.
+ * `unsafe` names a selected path the form would misread; such a path has no
+ * form. pytest has none: its only coverage switch (`--no-cov`) is an error
+ * where pytest-cov is absent.
+ */
+const PAIRED_FILE_FORMS = new Map([
+  // A bare Jest argument is a regex pattern; --runTestsByPath reads a path.
+  ['npx jest', { template: 'npx jest --coverage=false --runTestsByPath {files}' }],
+  // Vitest filters are path substrings: literal, never missing a selected file.
+  // Documentation-backed only (vitest.dev Test Filtering, config coverage.enabled):
+  // never run against a real Vitest, which this repository does not install.
+  ['npx vitest run', { template: 'npx vitest run --coverage.enabled=false {files}' }],
+  // Node 21+ reads each --test argument as a glob.
+  ['node --test', { template: 'node --test {files}', unsafe: /[[\]*?{}]/, misreads: 'node --test reads each argument as a glob' }],
+]);
+
+/**
+ * The verified `{files}` template for a `full` command alone (#4210), or
+ * `null` when `full` matches no verified harness file-argument form. This is
+ * the value /charter's Jest Sweep Selector offer writes as `scoped.command`
+ * for a suite that has none; never `"<full> {files}"`, which Jest reads as
+ * regex patterns. It does not check selected paths: a form's `unsafe`
+ * characters are checked per run by pairedFileForm.
+ */
+function verifiedFileForm(full) {
+  const form = fileFormEntry(full);
+  return form ? form.template : null;
+}
+
+/** The PAIRED_FILE_FORMS entry for a `full` command, or undefined. */
+function fileFormEntry(full) {
+  return typeof full === 'string' ? PAIRED_FILE_FORMS.get(full.trim()) : undefined;
+}
+
+const UNVERIFIED_TAIL =' — the selected tests are not carried in it, and the touched files are appended to it unverified';
+
+/**
+ * The paired selector's file-argument form for a `path`-mode suite with no
+ * `scoped.command` (#4164, #4170): `{ template }` when the suite's `full`
+ * command is a verified harness form that reads every one of `files` as a
+ * path, else `{ reason, unverified }` naming why not, where `unverified` is the
+ * `full` command with `{files}` appended: the touched-tree fallback's only
+ * way to carry the touched files, used and labeled as unverified (#4170).
+ * Any other suite: `{}`.
+ */
+function pairedFileForm(suite, files = []) {
+  const scoped = suite.scoped || {};
+  if (suite.scopedSelect !== PAIRED_SELECTOR || scoped.mode !== 'path' || typeof suite.full !== 'string') return {};
+  const form = fileFormEntry(suite.full);
+  const unverified = `${suite.full} {files}`;
+  if (!form) {
+    return { reason: `the full command "${suite.full}" is no verified harness file-argument form${UNVERIFIED_TAIL}`, unverified };
+  }
+  const misread = form.unsafe ? files.find((f) => form.unsafe.test(f)) : undefined;
+  if (misread !== undefined) return { reason: `${form.misreads}, so ${misread} would not name itself${UNVERIFIED_TAIL}`, unverified };
+  return { template: form.template };
+}
+
+/**
  * The command a selected run carries its tests in. The suite's own `scoped.command`
- * when it declares one; otherwise, for the built-in paired selector (#4164) on
- * a `path`-mode suite — the registry's paired harnesses declare no command —
- * its `full` command with the selected tests appended. A command selector
+ * when it declares one; otherwise, for the built-in paired selector on a
+ * `path`-mode suite — the registry's paired harnesses declare no command — its
+ * harness's verified file-argument form (pairedFileForm). A command selector
  * keeps today's rule: no `{files}` placeholder, no narrowing.
  */
-function selectedTemplate(suite) {
+function selectedTemplate(suite, files) {
   const scoped = suite.scoped || {};
   if (typeof scoped.command === 'string') return scoped.command;
-  if (suite.scopedSelect === PAIRED_SELECTOR && scoped.mode === 'path' && typeof suite.full === 'string') return `${suite.full} {files}`;
-  return undefined;
+  return pairedFileForm(suite, files).template;
 }
 
 /**
@@ -739,7 +815,11 @@ function selectedRun(suite, result, changedFiles, platform, tier = 'scoped') {
   }
   if (selection.mode !== 'selected') return touched(selection);
 
-  const template = selectedTemplate(suite);
+  const template = selectedTemplate(suite, selection.tests);
+  if (typeof template !== 'string') {
+    const { reason } = pairedFileForm(suite, selection.tests);
+    if (reason) return touched({ fallback: 'no-verified-form', report: reason });
+  }
   if (typeof template !== 'string' || !template.includes('{files}')) {
     return touched({ fallback: 'no-files-placeholder', report: 'the scoped command has no {files} placeholder to carry every selected test' });
   }
@@ -845,6 +925,15 @@ function deferredInvocations({ suites = [], changedFiles = [], cannotNarrow = []
 
 /** The prefix framework-owned worktrees carry under the project root. */
 const WORKTREE_PREFIX = '.tmp-wt-';
+
+/**
+ * Whether `dir` is, or lies inside, a framework `.tmp-wt-*` worktree (#4115).
+ * A run launched there has the worktree as its root (#4114); any other launch
+ * is a root launch, where kept worktrees sit and `excludeWorktrees` applies.
+ */
+function isWorktreePath(dir) {
+  return String(dir).split(/[\\/]/).some((seg) => seg.startsWith(WORKTREE_PREFIX));
+}
 
 /** Whether a suite declares the argument that keeps its runner out of `.tmp-wt-*` worktrees (#4089). */
 function declaresWorktreeExclude(suite) {
@@ -983,8 +1072,16 @@ const PAIRED_SELECTOR = 'paired';
  */
 const PAIRING_CONVENTIONS_REL = '.claude/skills/tdd-refactor-coverage-audit/resources/test-coverage-conventions.json';
 
-/** Directories the paired selector's walk never enters: dependencies, build output, framework worktrees. */
-const PAIRING_SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build']);
+/**
+ * Directories the paired selector's walk never enters, matched by exact name at
+ * any depth: dependencies (`node_modules`, `vendor`), virtual environments and
+ * caches (`.venv`, `venv`, `__pycache__`), build and coverage output (`dist`,
+ * `build`, `out`, `target`, `.next`, `coverage`) and `.git` — so a dependency's
+ * `test_*.py` never inflates the M of "selected N of M" (#4169). The same set
+ * as `charter-shape.js` `SKIP_DIRS`; a test holds the two equal. Framework
+ * worktrees (`.tmp-*`) are skipped by prefix in `listProjectFiles`.
+ */
+const PAIRING_SKIP_DIRS = new Set(['node_modules', '.git', 'coverage', 'dist', 'build', 'out', 'vendor', '.next', 'target', '.venv', 'venv', '__pycache__']);
 const PAIRING_MAX_DEPTH = 12;
 
 /** Every file under `root`, repo-relative with `/`, skipping PAIRING_SKIP_DIRS and `.tmp-*`. */
@@ -1025,8 +1122,16 @@ const stringsOf = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'strin
 
 /** Whether `file` has a test's shape under one of a language's patterns: `{dir}` its own, `{stem}` open. */
 function looksLikeTest(file, testPatterns) {
-  const { dir } = splitPath(file);
-  return stringsOf(testPatterns).some((p) => globMatch(file, bindPattern(p, dir, '*')));
+  // `{dir}` is bound to each ancestor of the file's directory in turn — the
+  // directory itself, its parent, … the root `''` — so a pattern with a segment
+  // after `{dir}` (`{dir}/__tests__/{stem}.js`, Rust `{dir}/tests/{stem}.rs`)
+  // recognizes its own tests (#4168). The binding stays exact; no `**` widening.
+  const ancestors = [];
+  for (let dir = splitPath(file).dir; ; dir = splitPath(dir).dir) {
+    ancestors.push(dir);
+    if (dir === '') break;
+  }
+  return stringsOf(testPatterns).some((p) => ancestors.some((dir) => globMatch(file, bindPattern(p, dir, '*'))));
 }
 
 /** The language entry whose source extensions claim `file`, unless its exclude patterns reject it. */
@@ -1242,9 +1347,12 @@ function resolveSelection(suite, result, changedFiles, tier = 'sweep') {
  * `chunk: {index, of}`; together they run every selected test once. Each part
  * is reported on its own line, never collapsed into one verdict.
  *
- * The sweep is launched from the project root (#4089): a run of the suite's
- * `full` command appends its declared `worktreeExclude`, so a kept
- * `.tmp-wt-*` worktree's tests are not collected. A selected run is untouched.
+ * `excludeWorktrees` (#4089, #4114) states the sweep is launched from the
+ * project root: a run of the suite's `full` command then appends its declared
+ * `worktreeExclude`, so a kept `.tmp-wt-*` worktree's tests are not
+ * collected. Launched inside a member worktree (the default, `false`), the
+ * worktree is the root and the command is untouched: an unanchored pattern
+ * would match the worktree's own path. A selected run is untouched either way.
  *
  * @returns {{runs: object[], collapsed: {suiteIds: string[]}[], manualOnly: string[],
  *            skipped: string[], selectedNone: object[], warnings: string[]}} A run
@@ -1253,7 +1361,7 @@ function resolveSelection(suite, result, changedFiles, tier = 'sweep') {
  *   is not the code's. Suites whose phases, `cwd` and selection match share
  *   one run carrying every id (#3025); `collapsed` names each merge.
  */
-function sweepInvocations({ suites = [], sweepScope = 'all', changedFiles = [], selections = {}, source, error, platform = process.platform } = {}) {
+function sweepInvocations({ suites = [], sweepScope = 'all', changedFiles = [], selections = {}, source, error, platform = process.platform, excludeWorktrees = false } = {}) {
   // #3266: a resolution that could not read the config blocks the sweep. Run
   // nothing, and say why — never the "nothing declared" report, which blamed
   // the declaration for a parse error and let in_review proceed unverified.
@@ -1289,10 +1397,10 @@ function sweepInvocations({ suites = [], sweepScope = 'all', changedFiles = [], 
       selectedNone.push({ suiteId: suite.id, report: selection.report, reason: selection.reason, verdict: 'selected none — ran nothing, not a pass' });
       continue;
     }
-    // #4089: the sweep is launched from the project root, so a full run
-    // carries the suite's declared worktreeExclude; a selected run names its
-    // tests and never collects a worktree's.
-    let commands = [withWorktreeExclude(suite, suite.full)];
+    // #4089/#4114: a root-launched sweep's full run carries the suite's
+    // declared worktreeExclude; an in-worktree run is untouched, and a
+    // selected run names its tests and never collects a worktree's.
+    let commands = [excludeWorktrees ? withWorktreeExclude(suite, suite.full) : suite.full];
     if (selection.mode === 'selected') {
       const template = (suite.scoped || {}).command;
       if (typeof template !== 'string' || !PLACEHOLDER_RE.test(template)) {
@@ -1443,7 +1551,9 @@ function scopedPlan({ root = process.cwd(), changedFiles = [], runSelector, plat
   const fs = require('fs');
   const path = require('path');
   const exists = (f) => fs.existsSync(path.join(root, f));
-  const scoped = scopedInvocations({ suites: resolved.suites, changedFiles: files, selections, platform, exists });
+  // #4115: launched from the project root, an unnarrowed run carries its
+  // suite's worktreeExclude, as leftoverWorktrees' root pass does.
+  const scoped = scopedInvocations({ suites: resolved.suites, changedFiles: files, selections, platform, exists, excludeWorktrees: !isWorktreePath(path.resolve(root)) });
   return {
     ok: true,
     tier: 'scoped',
@@ -1539,7 +1649,10 @@ function sweepReport({ root = process.cwd(), changedFiles = [], runSelector, run
       ...(result.spawnError ? { spawnError: result.spawnError } : {}),
     });
   }
-  const set = sweepInvocations({ suites: resolved.suites, sweepScope: resolved.sweepScope, changedFiles: files, selections, platform });
+  // #4114: launched from the project root, a full run carries its suite's
+  // worktreeExclude; launched inside a .tmp-wt-* worktree it is untouched.
+  const path = require('path');
+  const set = sweepInvocations({ suites: resolved.suites, sweepScope: resolved.sweepScope, changedFiles: files, selections, platform, excludeWorktrees: !isWorktreePath(path.resolve(root)) });
 
   const prepareFailed = new Set();
   const runs = set.runs.map((run) => {
@@ -1577,14 +1690,6 @@ function sweepReport({ root = process.cwd(), changedFiles = [], runSelector, run
   };
 }
 
-/** A Tier 1 deferral's note, in words: the suite is not run before merge (#3730). */
-function tier1DeferralNote(suiteId, reason) {
-  const why = reason === 'exclusive' ? 'it is exclusive, so it never runs inside a worktree'
-    : reason === 'selected-none' ? 'its selector chose no test over files it matches'
-      : 'it cannot narrow to the changed files';
-  return `${suiteId} is not run before merge: ${why}. The parent runs it on the tracker after merge-back.`;
-}
-
 /**
  * The Merge-Back Review Gate's Tier 1 test selection as one call (#4134), for
  * an implementer to run before it returns: exactly what merge-back-gate.js
@@ -1594,7 +1699,8 @@ function tier1DeferralNote(suiteId, reason) {
  * `scopedSelect`), then `scopedInvocations({ inWorktree: true, selectionTier:
  * 'sweep' })` — and so are its deferrals: an exclusive suite, a run that cannot
  * narrow, and a matched suite whose selector chose nothing are named and not
- * run. Each narrowed run goes through `runPhase` and is classified with
+ * run, each with the note runTier1 gives it (merge-back-gate.js `deferredNote`,
+ * #4148). Each narrowed run goes through `runPhase` and is classified with
  * `classifyRunResult()`; every run runs, so one passing never masks another.
  *
  * Tier 1's pass/fail rule too, from merge-back-gate.js itself rather than a
@@ -1610,11 +1716,13 @@ function tier1DeferralNote(suiteId, reason) {
  *
  * @param {{root?: string, changedFiles?: string[], platform?: string,
  *   runSelector: Function, runPhase: Function, settle?: Function}} input - the seams `sweepReport` takes, plus
- *   `settle`, the pause before an environmental retry
+ *   `settle`, the pause before an environmental retry — by default merge-back-gate.js's
+ *   `settleEnvironment` (its `ENV_SETTLE_MS`), read at call time, so the pause has one owner (#4147)
  * @returns {object} `runs[]`, `deferred[]`, `notRun` and `blocksReview`; `ok: false` for an unreadable config.
  */
-function tier1Report({ root = process.cwd(), changedFiles = [], runSelector, runPhase, platform = process.platform, settle = settleBeforeRetry } = {}) {
-  const { notRunFailure, classifyEnvironmentalFailure } = require('./merge-back-gate.js');
+function tier1Report({ root = process.cwd(), changedFiles = [], runSelector, runPhase, platform = process.platform, settle } = {}) {
+  const { notRunFailure, classifyEnvironmentalFailure, settleEnvironment, deferredNote } = require('./merge-back-gate.js');
+  const pause = settle || settleEnvironment;
   const resolved = resolveSuites(root);
   const files = changedFiles.map((f) => String(f).replace(/\\/g, '/'));
   if (resolved.source === 'unreadable') {
@@ -1649,7 +1757,7 @@ function tier1Report({ root = process.cwd(), changedFiles = [], runSelector, run
     const reason = raw.exitCode !== 0 ? classifyEnvironmentalFailure(raw) : null;
     let environmental = null;
     if (reason) {
-      settle();
+      pause();
       raw = invoke();
       const again = raw.exitCode !== 0 ? classifyEnvironmentalFailure(raw) : null;
       environmental = { reason, retried: true, ...(again ? { persisted: again } : {}) };
@@ -1671,7 +1779,7 @@ function tier1Report({ root = process.cwd(), changedFiles = [], runSelector, run
     source: resolved.source,
     changedFiles: files,
     runs,
-    deferred: deferred.map((d) => ({ ...d, note: tier1DeferralNote(d.suiteId, d.cause || d.reason) })),
+    deferred: deferred.map((d) => ({ ...d, note: deferredNote(d.suiteId, d.cause || d.reason) })),
     ...(notRun ? { notRun: notRun.message } : {}),
     warnings: [...(scoped.warnings || []), ...selectorSet.notRun.map((n) => `Selector for suite "${n.suiteId}" was not run: ${n.reason}`)],
     blocksReview: runs.some((r) => r.blocksReview) || notRun !== null,
@@ -1747,7 +1855,7 @@ function writeTier1Record({ report, git, root, before }) {
     if (!common || /[\r\n]/.test(common) || path.basename(common) !== '.git') return { written: false, reason: `the common git directory ${JSON.stringify(common)} is not a project root's .git` };
     const file = path.join(path.dirname(path.resolve(root, common)), tier1RecordFile(after.tree));
     const record = {
-      version: 1, tree: after.tree, changedFiles: report.changedFiles,
+      version: 1, tree: after.tree, branch: checkedOutBranch(git), changedFiles: report.changedFiles,
       runs: (report.runs || []).map((r) => ({ suiteIds: r.suiteIds, command: r.command, selection: r.selection, exitCode: r.exitCode })),
     };
     fs.writeFileSync(file, JSON.stringify(record, null, 2) + '\n');
@@ -1758,17 +1866,28 @@ function writeTier1Record({ report, git, root, before }) {
 }
 
 /**
+ * The branch the worktree has checked out, for the run record (#4198): the
+ * member's teardown clears every record naming its branch, so one left by a
+ * tree a later fix-cycle commit superseded goes too. Null on a detached HEAD
+ * or a git failure — the record is still written, and only the tip-tree
+ * lookup can then clear it.
+ */
+function checkedOutBranch(git) {
+  try {
+    const name = gitOut(git(['symbolic-ref', '--short', '-q', 'HEAD']));
+    return name && !/[\r\n]/.test(name) ? name : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+/**
  * The command line's git for the run record: merge-back-gate.js's bounded
  * cliGit, so this module stays spawn-free. Required lazily, as tier1Report
  * requires it: merge-back-gate.js requires this module.
  */
 function defaultGit(root) {
   return require('./merge-back-gate.js').cliGit(root);
-}
-
-/** The pause before an environmental retry: merge-back-gate.js's 5s, slept synchronously (#4117). */
-function settleBeforeRetry() {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);
 }
 
 /**
@@ -1873,7 +1992,10 @@ module.exports = {
   resolveSelection,
   pairedSelection,
   PAIRED_SELECTOR,
+  pairedFileForm,
+  verifiedFileForm,
   PAIRING_CONVENTIONS_REL,
+  PAIRING_SKIP_DIRS,
   resolveSuites,
   scopedInvocations,
   sweepInvocations,
@@ -1886,6 +2008,7 @@ module.exports = {
   CONCURRENCY_VALUES,
   EXCLUSIVE_BY_ROLE,
   WORKTREE_PREFIX,
+  isWorktreePath,
   classifyRunResult,
   commandLineLimit,
   commandLineBudget,

@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description Timed child-process wrappers. Exports execTimed(), execTimedAsync(), execFileTimed(), execFileTimedAsync() and withTimeout() — every spawn under shared/ routes through one of these so a hung gh/git call fails with ETIMEDOUT instead of blocking the workflow forever.
  * @checksum sha256:placeholder
  *
@@ -47,16 +47,33 @@ const cp = require('child_process');
 const os = require('os');
 const { promisify } = require('util');
 
+// Each cache records the child_process function it was built from and is
+// rebuilt when that function is no longer the live one, so the async spawn goes
+// through whatever cp.exec / cp.execFile is at call time — the same function
+// spawnTarget reports to the #4090 guard (#4205).
 let _execAsync = null;
+let _execAsyncSrc = null;
 let _execFileAsync = null;
+let _execFileAsyncSrc = null;
 
 function execAsync(command, options) {
-  if (!_execAsync) _execAsync = promisify(cp.exec);
+  if (!_execAsync || _execAsyncSrc !== cp.exec) {
+    // Built into a local first: a promisify that throws leaves the cache whole.
+    const src = cp.exec;
+    const built = promisify(src);
+    _execAsync = built;
+    _execAsyncSrc = src;
+  }
   return _execAsync(command, options);
 }
 
 function execFileAsync(file, args, options) {
-  if (!_execFileAsync) _execFileAsync = promisify(cp.execFile);
+  if (!_execFileAsync || _execFileAsyncSrc !== cp.execFile) {
+    const src = cp.execFile;
+    const built = promisify(src);
+    _execFileAsync = built;
+    _execFileAsyncSrc = src;
+  }
   return _execFileAsync(file, args, options);
 }
 
@@ -201,6 +218,17 @@ async function execFileTimedAsync(file, args = [], options = {}) {
     throw normalizeTimeoutError(err, `${file} ${args.join(' ')}`.trim(), opts.timeout, opts.killSignal);
   }
 }
+
+// Each wrapper names the child_process function it spawns through, read at
+// call time so a test's mock of child_process is what it returns. The async
+// wrappers spawn through that same live function: execAsync / execFileAsync
+// rebuild their promisified cache when cp.exec / cp.execFile changes (#4205).
+// The #4090 implementer guard (lib/gh.js guardGhArgs) is handed these wrappers, and a
+// spawn a test has mocked reaches nothing, so the guard stands down (#4129).
+execTimed.spawnTarget = () => cp.execSync;
+execTimedAsync.spawnTarget = () => cp.exec;
+execFileTimed.spawnTarget = () => cp.execFileSync;
+execFileTimedAsync.spawnTarget = () => cp.execFile;
 
 module.exports = {
   DEFAULT_TIMEOUT_MS,

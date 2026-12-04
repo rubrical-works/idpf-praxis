@@ -1,13 +1,14 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * measure-marker.js
  *
  * Collection-marker lifecycle for `/idpf-measure` (#2794).
  *
  * `.idpf-measure.json` is what says collection is armed. The tap consults it
  * before appending, `--report` reads the calibrated spawn cost out of it, and
- * `--stop` removes it.
+ * `--stop` removes it — after appending that cost to the retained log, where a
+ * post-hoc `--report` finds it once the marker is gone (#4060).
  *
  * ## Liveness is borrowed, never re-derived
  *

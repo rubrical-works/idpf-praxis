@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * measure-report.js
  *
  * Report generation for `/idpf-measure` (#2794). `--stop` and `--report` both
@@ -48,22 +48,54 @@ const { CREATED_EMPTY_LOG_HINT } = require('./measure-wiring.js');
  */
 const DEFAULT_SPAWN_MS = 95;
 
-/** Parse JSONL into records, ordered by timestamp. Malformed lines are skipped. */
-function parseLog(text) {
-  if (!text) return [];
-  const out = [];
+/**
+ * `type` of the log line that carries the calibrated spawn cost (#4060).
+ * `--stop` appends it before removing the marker, the only other place the
+ * figure lives, so a post-hoc `--report` on the retained log still has it. It
+ * is a calibration, not a tool call: `parseLog` never returns it.
+ */
+const SPAWN_RECORD_TYPE = 'idpf-measure-spawn-cost';
+
+/** The log line `--stop` appends to keep the calibrated spawn cost (#4060). */
+function spawnRecordLine(spawnMs) {
+  return JSON.stringify({ type: SPAWN_RECORD_TYPE, spawnMs }) + '\n';
+}
+
+function eachLogObject(text, fn) {
+  if (!text) return;
   for (const line of String(text).split('\n')) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     try {
       const rec = JSON.parse(trimmed);
-      if (rec && typeof rec === 'object') out.push(rec);
+      if (rec && typeof rec === 'object') fn(rec);
     } catch (_) {
       // A measured command can mutate the log it is being written into; a torn
       // or partial line is expected rather than exceptional.
     }
   }
+}
+
+/** Parse JSONL into records, ordered by timestamp. Malformed lines are skipped. */
+function parseLog(text) {
+  const out = [];
+  eachLogObject(text, (rec) => {
+    if (rec.type !== SPAWN_RECORD_TYPE) out.push(rec);
+  });
   return out.sort((a, b) => (a.t || 0) - (b.t || 0));
+}
+
+/**
+ * The calibrated spawn cost recorded in a retained log, or null when the log
+ * carries none — one written before #4060, or by a run never stopped. The last
+ * record wins.
+ */
+function recordedSpawnMs(text) {
+  let spawnMs = null;
+  eachLogObject(text, (rec) => {
+    if (rec.type === SPAWN_RECORD_TYPE && isNum(rec.spawnMs)) spawnMs = rec.spawnMs;
+  });
+  return spawnMs;
 }
 
 function isNum(v) {
@@ -503,12 +535,15 @@ function formatReport(a, opts) {
       lines.push('  Instrument overhead (timelines above):');
     }
     lines.push(`    The ${ms(a.spawnMs)} is a FALLBACK constant, not this machine's calibration:`);
+    // #4060: after --stop the cost is read from the retained log, so a log
+    // without one names both places that were looked in.
+    lines.push('    no spawn cost was available from the marker or the retained log.');
     if (a.calls > 0) {
-      lines.push('    no spawn cost was available from the marker. Overhead above, and the');
-      lines.push('    model-generation figure it is subtracted from, are therefore');
+      lines.push('    Overhead above, and the model-generation figure it is subtracted');
+      lines.push('    from, are therefore');
     } else {
-      lines.push('    no spawn cost was available from the marker. Each timeline\'s overhead,');
-      lines.push('    and the generation figure it is subtracted from, are therefore');
+      lines.push('    Each timeline\'s overhead, and the generation figure it is');
+      lines.push('    subtracted from, are therefore');
     }
     lines.push('    approximate. Re-run --start to calibrate.');
   }
@@ -552,5 +587,8 @@ module.exports = {
   parseLog,
   analyze,
   formatReport,
+  recordedSpawnMs,
+  spawnRecordLine,
   DEFAULT_SPAWN_MS,
+  SPAWN_RECORD_TYPE,
 };

@@ -1,5 +1,5 @@
 # /work Execution Rule — Rationale
-**Version:** v0.125.0
+**Version:** v0.126.0
 **Source:** Reference/work-execution-rationale.md
 The reasoning behind decisions `Reference/work-execution.md` (rule 08) directs without re-arguing (#3248). Nothing auto-loads this file; rule 03's On-Demand Documentation Loading table names it for a session questioning a `/work` directive. It ships with every other `Reference/` document and is never registered under `deploymentFiles.rules`. Each section names the rule step it explains.
 ## Execution Instructions: why the task-tools degradation is announced (#2593)
@@ -28,6 +28,11 @@ Routing sits beside epic and branch, not inside them — an approval issue's six
 
 **Why neither Step 3 gate runs and nothing is moved.** The Review-State Gate and the Pre-Work Status Gate belong to `/work`'s own work; a redirected issue's work belongs to the command it was handed to, and the command that owns the work owns the transition.
 **Why `qa-required` is absent from the shared map (#2824).** `review-preamble.js` acts on every key of `issue-type.js`'s `REDIRECT_LABELS` with no honored set of its own, so adding the label there would send `review #N` — and a story that also carries the label — into `/qa`. An unassigned `qa-required` issue never reaches the redirect, because `gatherAllData` returns `NO_BRANCH` first; that error names `/qa`, which handles the assignment itself.
+## Step 1: the GitHub status advisory (#4207)
+`/work` moves board status at Step 1 and Step 5, so it checks GitHub's status once, first, with the `work` profile (Webhooks, Issues, API Requests): when Webhooks or Issues is degraded the Kanban may not update, and the board looks stale even though the move succeeded (or silently did not).
+**Why advisory, never asking.** Unlike `/done`, `/prepare-release`, `/prepare-beta` and `/merge-branch` (#4206), `/work` pushes, tags and waits on no CI: an outage costs a lagging board view, not a half-finished release. A prompt would stop every `--nonstop` run for a display problem, so the profile is advisory-only in the helper — `prompt` is never set — and the rule prints `report` and continues, without asking.
+**The workaround is in the report.** A degraded report names `gh pmu board` (e.g. `gh pmu board --status in_progress`), which reads true board state through the API; an unreachable status API is reported with the caveat that no information is not the same as all clear.
+**Once per invocation.** Not per sub-issue, batch member or compaction resume: a resumed run starts after Step 1, and a per-member check adds a network call each for a condition that changes over hours.
 ## Step 1a: the CI wait's scope and exit 5 (#2464)
 The gate is scoped to the branch and commit passed: a green run on an unrelated branch does not satisfy it. Exit 5 means the 15-minute cap passed with jobs still running — re-run `--wait` or check the run directly; the code is a stop, not a failure verdict.
 ## Step 1d: why a single-issue selection loads nothing (#3248)

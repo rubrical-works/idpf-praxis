@@ -1,5 +1,5 @@
 # GitHub Workflow Integration
-**Version:** v0.125.0
+**Version:** v0.126.0
 **Source:** Reference/GitHub-Workflow.md
 Configures Claude to manage GitHub issues during development sessions. Reasoning: `{frameworkPath}/Reference/GitHub-Workflow-Rationale.md` (not auto-loaded).
 ## Project Configuration
@@ -18,6 +18,8 @@ When these keywords appear with an issue reference (#N):
 2. **STOP** - Do not implement
 3. Use **read-only** commands (queries, not mutations)
 4. End with: "Analysis complete. Say 'work' to implement."
+Offer "work" only when the next action is `/work` on an issue; otherwise name the concrete next action (file the issue, change the config, answer the question) — "work" routes to `/work`.
+Analysis mode applies to that prompt only; it does not carry to later prompts. A slash command the user types is an explicit instruction to run that command.
 **Forbidden during analysis:** side-effect scripts, creating/editing/moving issues, code changes, `gh pmu move`, `git commit`, state-modifying `node` scripts (e.g. `assign-branch.js --add-ready`). OK: `gh pmu view 123`, `gh issue view 123 --json body`.
 **Pre-Work Status Gate:** Before work begins on an issue — **before its first acceptance criterion is worked**, inline or via spawned Agent — verify issue is `in_progress`:
 ```bash

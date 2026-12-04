@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description Concurrent workstream planning — argument parsing, analysis, and execution. Handles deterministic operations for /plan-workstreams: argument validation, directory scanning, module boundary detection, conflict risk matrix computation, workstream grouping via union-find, and branch creation with .workstreams.json metadata.
  * @checksum sha256:placeholder
  *
@@ -12,6 +12,15 @@
 // Spawns bounded via lib/exec.js (#2469) — aliased to the original names
 // so call sites are unchanged.
 const { execTimed: execSync } = require('./lib/exec.js');
+
+// gh.js ships only with enableGitHubWorkflow and this script may ship without it,
+// so the implementer guard (#4090, #4109) is loaded at call time and skipped
+// where gh.js is absent.
+function guardGhArgs(args, opts) {
+  let guard;
+  try { guard = require('./lib/gh.js').guardGhArgs; } catch (err) { if (err && err.code === 'MODULE_NOT_FOUND') return; throw err; }
+  guard(args, opts);
+}
 
 /** The branch prefix when none is given (`--prefix`), and the cancel fallback (#3194). */
 const DEFAULT_PREFIX = 'workstream/';
@@ -126,6 +135,7 @@ async function validateEpics(epics) {
 
   for (const num of epics) {
     try {
+      guardGhArgs(['issue', 'view', String(num), '--json', 'number,title,labels,state'], { spawnFns: [execSync], source: 'plan-workstreams.js' });
       const output = execSync(
         `gh issue view ${num} --json number,title,labels,state`,
         { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }

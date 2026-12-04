@@ -1,5 +1,5 @@
 # Anti-Hallucination Rules for Software Development
-**Version:** v0.125.0
+**Version:** v0.126.0
 **Core Principle:** Verification over assumption. Project state over training memory. Observable actions over confident-sounding answers. Every rule names a *condition* and an *observable action*.
 ## Information Source Hierarchy
 When facts conflict, trust them in this order:
@@ -75,6 +75,8 @@ A command spec's STOP boundary (e.g., `## STOP — Workflow Boundary`) is a **ha
 2. **No "helpful continuation."** Do not proceed past STOP even if the next steps seem logical, helpful, or obvious.
 3. **User instruction required.** Only an explicit user instruction authorizes crossing a STOP boundary.
 4. **Re-verify after context loss.** After compaction, re-read the command spec before continuing — do not assume pre-compaction state.
+## A Tool a Command Spec Step Names Is a Literal Directive
+When a command spec step names a tool — **ASK USER** via `AskUserQuestion`, `TaskCreate`, `Skill`, `SendMessage` — that tool is called at that step. It is never replaced by a prose question, folded into a batched check-in, or delayed behind an extra pacing stop, because the steps after it rely on what that call produces: a structured answer, a tracked task, a loaded skill, a delivered message.
 ## Externalized File References
 V6 applies to every externalized file a command spec names (configs, criteria, templates): re-read it with the Read tool before acting, by full path, and treat every reference after compaction as a fresh read.
 ## When in Doubt

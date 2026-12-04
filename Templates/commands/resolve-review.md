@@ -1,5 +1,5 @@
 ---
-version: "v0.125.0"
+version: "v0.126.0"
 description: Resolve an issue's review findings, using the IDPF framework.
 argument-hint: "#issue [--prior-art] [--accept] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -16,7 +16,7 @@ Parse the latest review findings and resolve each one. Delegates parsing/classif
 ## Arguments
 | Argument | Description |
 |----------|-------------|
-| `#issue` | Issue number (e.g., `#42`) |
+| `#issue` | Issue number (e.g., `#42`). `owner/repo#N` or an issue URL naming this repo is that issue; another repo → refused (`COMPANION_ISSUE`) |
 | `--prior-art` | Forwarded verbatim to the Step 4 re-review, which runs the sweep. No sweep is performed here (#2725) |
 | `--accept` | In Pass 2, apply each suggestion the shared classifier accepts and ask only the held ones, each with its hold reason. This command's Pass 2 only — never forwarded to the Step 4 re-review (#3879). Boolean, takes no value |
 | `--help` | Open this command's docs page. Takes precedence over every other argument and performs no action. |
@@ -46,6 +46,7 @@ Follow `.claude/rules/09-review-execution.md` (auto-loaded at session start). It
 |-----------|----------|
 | Preamble `ok: false` | Report error → STOP |
 | No review comment | Preamble errors → STOP |
+| Companion issue (`owner/repo#N` or URL naming another repo) | Preamble returns `COMPANION_ISSUE` naming the owning repo, before any board read → report → STOP; run the command from a checkout of that repo |
 | Already ready | "Already ready — no action needed." → STOP |
 | `gh pmu` fails | Report error → STOP |
 | User declines all | "No changes made." → STOP |

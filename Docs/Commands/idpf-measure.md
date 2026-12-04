@@ -71,7 +71,7 @@ So `--start` registers the hook and `--stop` removes it. Between those two comma
 |---|---|
 | `.claude/settings.local.json` | `--start` adds the hook entry, creating the file if your project has none. `--stop` restores it. If the tap was already wired when you ran `--start`, `--stop` removes just the tap entry and says so; other hooks in the file survive, though unrelated formatting may be normalized. |
 | `.idpf-measure.json` | The marker that says collection is armed. Written by `--start`, removed by `--stop`. |
-| `.idpf-measure.jsonl` | The event log. Reset by `--start` and by `--reset`, kept after `--stop` so a later `--report` still works. |
+| `.idpf-measure.jsonl` | The event log. Reset by `--start` and by `--reset`, kept after `--stop` so a later `--report` still works; `--stop` also records the calibration in it, so that report keeps this machine's figure. |
 
 Both `.idpf-measure.*` files are gitignored. Neither is durable — this command answers "why was that slow just now", not "how has this changed over months".
 
@@ -89,7 +89,7 @@ Both `.idpf-measure.*` files are gitignored. Neither is durable — this command
 | Only one call recorded | Model generation time is reported as not measurable rather than zero: with no gap between calls there is nothing to measure. |
 | The first call has no reported duration | Shares of the run are withheld rather than computed against an assumed zero; the component totals still print. |
 | Report run after collection stopped | The report notes that its figures cover only up to the last recorded call. |
-| Calibration missing from the marker | Overhead is marked as a fallback constant rather than this machine's calibration, and model generation as correspondingly approximate. |
+| Calibration missing from both the marker and the retained event log | Overhead is marked as a fallback constant rather than this machine's calibration, and model generation as correspondingly approximate. |
 | `--reset` with nothing armed | A warning, not an error. Any previous log is still cleared. |
 | `--reset` with no log present | Reports nothing to clear. |
 | `--reset` while another session is measuring | Refused, with the log left intact and the owning process named — the shared log holds that session's events. |

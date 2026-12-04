@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description Post-nonstop audit for /work epic/branch processing. Performs four audits:
  *   (1) Commit density — warning if commit count < (AC count / 3) across sub-issues
  *   (2) AC checkbox — blocking if any sub-issue has unchecked - [ ] boxes in its body
@@ -14,14 +14,17 @@
  * deliberate: (3) is an established reference in the Step 6a spec, so the new audit takes
  * the next number rather than renumbering it.
  *
- * Usage: node nonstop-audit.js --issue <N>
+ * Usage: node nonstop-audit.js --issue <N> [--processed <N,...>] [--finish-only <N,...>] [--carried <N,...>]
  *
  * Output (JSON envelope on stdout):
  *   { ok, issueNumber, audits: { commitDensity:       { status, commitCount, acCount, threshold, message },
  *                                acCheckbox:          { status, unchecked: [{ subIssue, uncheckedCount }], message },
  *                                announcementPairing: { status, missingOpener, missingCloser, unrecorded,
  *                                                       undispatched, skipped, caveats, message },
- *                                docJudgment:         { status, missing: [N], message } },
+ *                                docJudgment:         { status, missing: [N], message },
+ *                                gateDecisions:       { status, missing: [N],
+ *                                                       acceptedEarlier: [{ issue, invocation, source, sessionPid }],
+ *                                                       message } },
  *     warnings: [string], blocks: [string] }
  *
  * Only (2) can populate `blocks`. (1), (4) and (5) are advisory — (4) audits a channel that
@@ -35,14 +38,22 @@ const { issueRefGrepPattern } = require('./lib/issue-ref-match.js');
 const { scanCheckboxes } = require('./lib/checkbox-scan.js');
 const { readLedger, reconcile: reconcileLedger, invocationWindow, normalizeSessionPid } = require('./lib/announce-ledger.js');
 
+function parseIssueList(raw) {
+  return String(raw).split(',').map((s) => parseInt(s.trim().replace(/^#/, ''), 10)).filter(Number.isInteger);
+}
+
 function parseArgs(argv) {
   const out = { issue: null };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--issue' && argv[i + 1]) out.issue = parseInt(argv[++i], 10);
     // #3271: the sub-issues this run processed; omitted → every child, as before.
     else if (argv[i] === '--processed' && argv[i + 1]) {
-      out.processed = argv[++i].split(',').map((s) => parseInt(s.replace(/^#/, '').trim(), 10)).filter(Number.isInteger);
+      out.processed = parseIssueList(argv[++i]);
     }
+    // #4104: a resumed --concurrent run's finish-only members (concurrencyPlan.finishOnly).
+    else if (argv[i] === '--finish-only' && argv[i + 1]) out.finishOnly = parseIssueList(argv[++i]);
+    // #4272: the members a rebuilt rolling state carried from before the rebuild (its `carried`).
+    else if (argv[i] === '--carried' && argv[i + 1]) out.carried = parseIssueList(argv[++i]);
   }
   if (!out.issue || Number.isNaN(out.issue)) {
     return { error: 'Missing or invalid --issue <number> argument.' };
@@ -200,6 +211,53 @@ function auditCommitDensityPerSubIssue(details, countFn) {
  * there would get the whole audit ignored — which costs more than the gap it
  * reports. No ledger file at all means the question was never asked.
  */
+function isReviewStateDecision(e) {
+  return !!e && e.event === 'gate-decision' && e.gate === 'review-state' && Array.isArray(e.issues);
+}
+
+/**
+ * The `work-invocation` that opens this run's window, mirroring
+ * `invocationWindow`: this session's latest when its pid is known and has one,
+ * else the root's latest (#4188). Null when the root has none.
+ */
+function currentInvocation(forRoot, sessionPid) {
+  const isInv = (e) => e.event === 'work-invocation';
+  const mine = sessionPid == null ? [] : forRoot.filter((e) => isInv(e) && e.sessionPid === sessionPid);
+  const pool = mine.length ? mine : forRoot.filter(isInv);
+  return pool.length ? pool[pool.length - 1] : null;
+}
+
+/**
+ * The latest Review-State Gate decision for `issue` under `root`, in any
+ * window and any session (#4104). The ledger interleaves concurrent sessions,
+ * so a decision is credited to the latest invocation before it **in its own
+ * session** (its `sessionPid`), falling back to the root's latest before it
+ * when its session has none or the pid is unrecorded. A decision positioned
+ * after this run's invocation is not an earlier invocation's: it is another
+ * session's decision inside this run's window (session narrowing dropped it),
+ * and is named `current-window-other-session`. A decision with no invocation
+ * before it belongs to no window: null.
+ */
+function findEarlierDecision(entries, root, issue, sessionPid) {
+  const forRoot = (Array.isArray(entries) ? entries : []).filter((e) => e && e.root === root);
+  const current = currentInvocation(forRoot, sessionPid);
+  const currentAt = current ? forRoot.indexOf(current) : -1;
+  let found = null;
+  forRoot.forEach((e, i) => {
+    if (!isReviewStateDecision(e) || !e.issues.includes(issue)) return;
+    const before = forRoot.slice(0, i).filter((x) => x.event === 'work-invocation');
+    const own = e.sessionPid == null ? [] : before.filter((x) => x.sessionPid === e.sessionPid);
+    const opened = (own.length ? own : before).pop();
+    if (!opened) return;
+    found = {
+      invocation: opened,
+      source: currentAt !== -1 && i > currentAt ? 'current-window-other-session' : 'earlier-invocation',
+      sessionPid: e.sessionPid == null ? null : e.sessionPid,
+    };
+  });
+  return found;
+}
+
 /**
  * Audit (6) — per-sub-issue gate decisions (#3271). Step 3 records each
  * Review-State Gate decision in the ledger (record-only `gate-decision`);
@@ -211,22 +269,57 @@ function auditCommitDensityPerSubIssue(details, countFn) {
  * a decision from an earlier — say, halted — run would otherwise pass a
  * sub-issue whose gate did not fire this time. The window is the one
  * `findGateDecision` reads: after the latest `work-invocation` for `root`,
- * narrowed to this session when its pid is known.
+ * narrowed to this session when its pid is known and has an invocation of its
+ * own — a run finished in a restarted session reads the root's latest
+ * invocation instead (#4188).
+ *
+ * A finish-only member of a resumed `--concurrent` run (#4104,
+ * `concurrencyPlan.finishOnly`) gets Steps 4–5 only — its gate fired in the
+ * invocation that worked it, now outside the window. For those members alone
+ * every invocation for `root` is searched and the latest decision found counts; each one passed
+ * that way is listed in `acceptedEarlier` with the invocation of its own session,
+ * its `source` and the deciding session's pid (`findEarlierDecision`).
+ *
+ * A member carried across a rebuild of the rolling state (#4272, the run
+ * state's `carried`) was processed before the rebuild, by an invocation the
+ * rebuild's own `work-invocation` closed, so it is searched the same way and
+ * named apart from the finish-only members.
  */
-function auditGateDecisions(subIssueNumbers, entries, { root, sessionPid = null } = {}) {
+function auditGateDecisions(subIssueNumbers, entries, { root, sessionPid = null, finishOnly = [], carried = [] } = {}) {
   const decided = new Set();
   for (const e of invocationWindow({ entries, root, sessionPid })) {
-    if (e && e.event === 'gate-decision' && e.gate === 'review-state' && Array.isArray(e.issues)) {
+    if (isReviewStateDecision(e)) {
       for (const n of e.issues) decided.add(n);
     }
   }
-  const missing = subIssueNumbers.filter((n) => !decided.has(n));
+  const finishing = new Set(Array.isArray(finishOnly) ? finishOnly : []);
+  const carriedSet = new Set(Array.isArray(carried) ? carried : []);
+  const acceptedEarlier = [];
+  const missing = [];
+  const fromRebuild = new Set();
+  for (const n of subIssueNumbers) {
+    if (decided.has(n)) continue;
+    const earlier = finishing.has(n) || carriedSet.has(n) ? findEarlierDecision(entries, root, n, sessionPid) : null;
+    if (earlier) {
+      acceptedEarlier.push({ issue: n, invocation: earlier.invocation.ts || null, source: earlier.source, sessionPid: earlier.sessionPid });
+      if (!finishing.has(n)) fromRebuild.add(n);
+    } else missing.push(n);
+  }
+  const verdict = missing.length
+    ? `No Review-State Gate decision recorded for ${missing.map((n) => `#${n}`).join(', ')} — the per-sub-issue gate may not have run. Warning only — does not block.`
+    : 'Every processed sub-issue has a recorded Review-State Gate decision.';
+  // #4104: a finish-only pass is named for where its decision came from, never silent.
+  const describe = (a) => (a.source === 'current-window-other-session'
+    ? `#${a.issue} on a decision recorded in this run's window by another session (pid ${a.sessionPid == null ? 'unrecorded' : a.sessionPid})`
+    : `#${a.issue} on the decision recorded by the invocation of ${a.invocation || 'an unrecorded time'}`);
+  const named = (label, list) => (list.length ? ` ${label}, accepted on a decision outside this session's window: ${list.map(describe).join('; ')}.` : '');
+  const accepted = named('Finish-only', acceptedEarlier.filter((a) => !fromRebuild.has(a.issue)))
+    + named('Carried across a rebuild of the run state', acceptedEarlier.filter((a) => fromRebuild.has(a.issue)));
   return {
     status: missing.length ? 'warn' : 'pass',
     missing,
-    message: missing.length
-      ? `No Review-State Gate decision recorded for ${missing.map((n) => `#${n}`).join(', ')} — the per-sub-issue gate may not have run. Warning only — does not block.`
-      : 'Every processed sub-issue has a recorded Review-State Gate decision.',
+    acceptedEarlier,
+    message: verdict + accepted,
   };
 }
 
@@ -310,7 +403,7 @@ function auditDocJudgment(details) {
   };
 }
 
-function audit({ issueNumber, listFn, fetchFn, countFn, ledgerFn, reconcileFn, processed, workEnabled = false, sessionPid = null }) {
+function audit({ issueNumber, listFn, fetchFn, countFn, ledgerFn, reconcileFn, processed, workEnabled = false, sessionPid = null, finishOnly = [], carried = [] }) {
   // #3271: audit what this run processed. Every child included closed ones and
   // skipped qa-required members the run never touched, so audits (2) and (5)
   // flagged work nobody was asked to do. Omitted → every child, as before.
@@ -366,11 +459,11 @@ function audit({ issueNumber, listFn, fetchFn, countFn, ledgerFn, reconcileFn, p
   // --processed is not a working directory with no ledger.
   let gateDecisions;
   if (!scope) {
-    gateDecisions = { status: 'skip', missing: [], message: 'Gate decisions not audited — --processed was not passed, so the gate decisions of this run cannot be told from earlier ones.' };
+    gateDecisions = { status: 'skip', missing: [], acceptedEarlier: [], message: 'Gate decisions not audited — --processed was not passed, so the gate decisions of this run cannot be told from earlier ones.' };
   } else if (!ledgerRead || ledgerRead.exists === false) {
-    gateDecisions = { status: 'skip', missing: [], message: 'Gate decisions not audited — no ledger in this working directory.' };
+    gateDecisions = { status: 'skip', missing: [], acceptedEarlier: [], message: 'Gate decisions not audited — no ledger in this working directory.' };
   } else {
-    gateDecisions = auditGateDecisions(details.map((d) => d.number), ledgerRead.entries, { root: issueNumber, sessionPid });
+    gateDecisions = auditGateDecisions(details.map((d) => d.number), ledgerRead.entries, { root: issueNumber, sessionPid, finishOnly, carried });
   }
 
   const warnings = [];
@@ -419,6 +512,8 @@ function main() {
       countFn: (n) => countCommitsForIssue(n),
       ledgerFn: () => readLedger({ cwd: process.cwd(), includeRecordOnly: true }),
       processed: args.processed,
+      finishOnly: args.finishOnly,
+      carried: args.carried,
       workEnabled,
       sessionPid: normalizeSessionPid(process.env.CLAUDE_PID)
     });

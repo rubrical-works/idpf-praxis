@@ -1,5 +1,5 @@
 ---
-version: "v0.125.0"
+version: "v0.126.0"
 description: Instrument an IDPF command run and report where its time went.
 argument-hint: "--start | --stop | --report [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -78,7 +78,7 @@ The report names each excluded session and its call count, so a filtered report 
 | A call with no `duration_ms` | Counted, excluded from the total, surfaced as making the figure partial. A missing duration is the harness declining to report, not a 0ms call |
 | Fewer than two events | Model generation **not measurable**, not zero |
 | No marker at report time | **Coverage** qualified: collection had already stopped, so figures cover only up to the last recorded call. The marker's absence suffices — no timestamp threshold, since any bare timeout would be invented (#2800) |
-| Spawn cost unavailable from the marker | Overhead marked a **fallback constant**, not this machine's calibration, and model generation called correspondingly approximate. The fallback is deliberate (older markers still render); presenting it as a calibration was the defect (#2800) |
+| Spawn cost unavailable from the marker or the retained log | Overhead marked a **fallback constant**, not this machine's calibration, and model generation called correspondingly approximate. The fallback is deliberate (older markers still render); presenting it as a calibration was the defect (#2800) |
 | Marker present, but records stop early | **Not** inferred — reported through the fields above, never a truncation verdict; the marker, not a clock, decides |
 | `--reset` with nothing armed | Warning, not an error, as `--stop`. Any previous log is still cleared and the unarmed state reported |
 | `--reset` with no log present | Reports nothing to clear. Not an error |

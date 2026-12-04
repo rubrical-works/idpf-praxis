@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description Step 4c state-drift gate (#2404). Compares the files touched by
  * the current sub-issue's commits against a declared scope parsed from the
  * issue body, and against an always-protected paths list from
@@ -431,13 +431,25 @@ function hasMinimizeChain(root = process.cwd()) {
 // Step 4d's own commit (rule 08 item 3): `Refs #N — minimize <file>.md`,
 // anchored to the subject's start; one or more `Refs #N` may lead it (a
 // shared regeneration, e.g. `Refs #3995, Refs #3991 — minimize done.md`).
-// Parsed in two parts rather than one regex, which would nest quantifiers.
-// Returns the named `<file>.md`, or null when the subject is not that shape.
+// One commit may minimize several specs (#4218): `minimize done.md,
+// prepare-release.md` names each, comma-separated; the list ends at the first
+// item that is not a bare `<file>.md` or at trailing text after a name.
+// Parsed in parts rather than one regex, which would nest quantifiers.
+// Returns the named `<file>.md` list, or null when the subject is not that shape.
+const STEP_4D_ITEM = /^\s*(?:CommandsSrc\/)?([^\s/,]+\.md)\b(.*)$/;
 function step4dFile(subject) {
-  const m = /^([^—–]*)[—–]\s*minimize\s+(?:CommandsSrc\/)?([^\s/]+\.md)\b/.exec(String(subject || ''));
+  const m = /^([^—–]*)[—–]\s*minimize\s+(.*)$/.exec(String(subject || ''));
   if (!m) return null;
   const refs = m[1].trim().split(',');
-  return refs.every((r) => /^\s*Refs #\d+\s*$/.test(r)) ? m[2] : null;
+  if (!refs.every((r) => /^\s*Refs #\d+\s*$/.test(r))) return null;
+  const files = [];
+  for (const item of m[2].split(',')) {
+    const f = STEP_4D_ITEM.exec(item);
+    if (!f) break;
+    files.push(f[1]);
+    if (f[2].trim() !== '') break;
+  }
+  return files.length > 0 ? files : null;
 }
 const STEP_4D_SUBJECT = { test: (s) => step4dFile(s) !== null };
 
@@ -479,8 +491,7 @@ function derivedOutputViolations(commits) {
   const seen = new Set();
   const violations = [];
   for (const c of commits || []) {
-    const file = step4dFile(c.subject);
-    const licensed = file ? step4dOutputs(file) : [];
+    const licensed = (step4dFile(c.subject) || []).flatMap(step4dOutputs);
     for (const p of derivedOutputPaths(c.touched)) {
       if (seen.has(p) || licensed.includes(p)) continue;
       seen.add(p);

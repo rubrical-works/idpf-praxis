@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * story-dependency-inference.js — Infer PRD story `**Depends on:**` edges
  * from acceptance criteria, and refuse a cyclic graph (#3785)
  *
@@ -36,7 +36,8 @@
  */
 
 const { topoOrder } = require('./topo-order.js');
-const { extractAcceptanceCriteria } = require('./checkbox-scan.js');
+const { extractAcceptanceCriteria, computeFenceMask } = require('./checkbox-scan.js');
+const { matchDependencyLine, isIssueDependencyValue } = require('./depends-on.js');
 
 const RULE = 'Story T depends on story S when an acceptance criterion of T consumes, extends or calls '
   + 'an artifact (a backticked helper, schema, field, flag or command) that an acceptance criterion '
@@ -54,7 +55,12 @@ const ARTIFACT_RE = /`([^`\n]+)`/g;
 // the literal `new` (the story `/add-story` is about to create).
 const STORY_REF_RE = /\bStory\s+(\d+\.\d+)\b|(?<![\w#])(#\d+)\b/g;
 const STORY_HEADING_RE = /^###\s+Story\s+(#\d+|\d+\.\d+|new)\s*:?\s*(.*)$/;
-const DEPENDS_LINE_RE = /^\*\*Depends on:\*\*\s*(.*)$/;
+// A story's dependency line is read by depends-on.js matchDependencyLine
+// (#4203): the grammar issue bodies use — `Depends on` or `Blocked by`, any
+// case, bold or not. A non-bold line counts when its value is `none`, a `#N`
+// or a `Story X.Y` id; prose (`Blocked by: the CI outage`) does not.
+const STORY_VALUE_RE = /\bStory\s+\d+\.\d+\b/i;
+const storyDependencyValue = (value) => isIssueDependencyValue(value) || STORY_VALUE_RE.test(value);
 
 /**
  * Backticked tokens in an AC, trimmed; placeholders (`<...>`) are skipped.
@@ -112,6 +118,35 @@ function parseDependsValue(value) {
 }
 
 /**
+ * A story block's stated dependencies, read as depends-on.js reads an issue
+ * body (#4203): a line inside a fenced block is an example and skipped
+ * (checkbox-scan.js computeFenceMask); every other dependency line is read
+ * and their ids unioned; the story is `none` only when every line says
+ * `none`. `raw` joins the non-`none` values with `; `, a separator
+ * parseDependsValue splits on, so formatStoryLine writes them all back.
+ * @param {string[]} lines - The story block's lines.
+ * @returns {{found: boolean, none: boolean, ids: string[], unreadable: string[], raw: string}}
+ */
+function storyDependsOn(lines) {
+  const mask = computeFenceMask(lines);
+  const parsed = lines
+    .filter((_l, i) => !mask[i])
+    .map((l) => matchDependencyLine(l, { acceptValue: storyDependencyValue }))
+    .filter(Boolean)
+    .map((m) => parseDependsValue(m.value));
+  if (parsed.length === 0) return { found: false, none: false, ids: [], unreadable: [], raw: '' };
+  const stated = parsed.filter((p) => !p.none);
+  if (stated.length === 0) return { found: true, ...parsed[0] };
+  const ids = [];
+  const unreadable = [];
+  for (const p of stated) {
+    for (const id of p.ids) if (!ids.includes(id)) ids.push(id);
+    for (const u of p.unreadable) if (!unreadable.includes(u)) unreadable.push(u);
+  }
+  return { found: true, none: false, ids, unreadable, raw: stated.map((p) => p.raw).join('; ') };
+}
+
+/**
  * Split a PRD into its stories.
  * @param {string} markdown - PRD text.
  * @returns {Array<{id: string, title: string, acceptanceCriteria: string[],
@@ -140,14 +175,11 @@ function parsePrdStories(markdown) {
 
   return blocks.map(({ id, title, lines }) => {
     const body = lines.join('\n');
-    const depLine = lines.map((l) => l.match(DEPENDS_LINE_RE)).find(Boolean);
     return {
       id,
       title,
       acceptanceCriteria: extractAcceptanceCriteria(body).items.map((i) => i.text.trim()),
-      dependsOn: depLine
-        ? { found: true, ...parseDependsValue(depLine[1]) }
-        : { found: false, none: false, ids: [], unreadable: [], raw: '' },
+      dependsOn: storyDependsOn(lines),
     };
   });
 }

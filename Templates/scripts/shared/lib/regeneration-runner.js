@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * regeneration-runner.js — Post-merge regeneration of derived artifacts and
  * verification of recomputed values (#3120, PRD Concurrent-Work Story 1.3)
  *
@@ -157,7 +157,7 @@ function exitCodeOf(r) {
 function verifyRecomputed(entry, { cwd, execFn, timeout }) {
   // Function-scoped: test-runner.js requires framework-config.js lazily for
   // the same reason, and keeping this lazy too makes load order irrelevant.
-  const { resolveSuites, scopedInvocations } = require('./test-runner.js');
+  const { resolveSuites, scopedInvocations, isWorktreePath } = require('./test-runner.js');
   const verifiedBy = normalizePath(entry.verifiedBy);
   const base = { path: entry.path, verifiedBy, commands: [], exitCode: null, reason: null };
 
@@ -167,7 +167,10 @@ function verifyRecomputed(entry, { cwd, execFn, timeout }) {
   } catch (err) {
     return { ...base, status: 'unverifiable', reason: `declared suites could not be resolved: ${err.message}` };
   }
-  const inv = scopedInvocations({ suites, changedFiles: [verifiedBy] });
+  // #4115: reconcile runs this on the tracker at the project root while
+  // member .tmp-wt-* worktrees are live, so an unnarrowed run carries its
+  // suite's worktreeExclude; launched inside a worktree (#4114) it does not.
+  const inv = scopedInvocations({ suites, changedFiles: [verifiedBy], excludeWorktrees: !isWorktreePath(path.resolve(cwd)) });
   if (inv.runs.length === 0) {
     return { ...base, status: 'unverifiable', reason: `no declared suite covers ${verifiedBy}` };
   }

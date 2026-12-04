@@ -456,6 +456,11 @@
       "reason": "Fires only for a test-plan or PRD label, which redirects at Step 1 and is returned to the parent."
     },
     {
+      "id": "2a-vii",
+      "title": "Dependency Offer (#4199)",
+      "reason": "You have no AskUserQuestion, and a dependency is never written unprompted: the parent offers the line before dispatch (#4199)."
+    },
+    {
       "id": "2b",
       "title": "Ask Subjective Criteria",
       "reason": "You have no AskUserQuestion: the parent asks, and the brief carries any answers (see overrides)."

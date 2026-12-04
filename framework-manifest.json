@@ -1,7 +1,7 @@
 {
   "$schema": "./.claude/scripts/framework/manifest-schema.json",
   "name": "IDPF Framework",
-  "version": "0.125.0",
+  "version": "0.126.0",
   "description": "Interactive Development Process Frameworks for AI-assisted software development",
   "consumerCompatibility": {
     "praxisHubManager": {
@@ -583,6 +583,7 @@
           "gh-auth-check.js",
           "hook-health-check.js",
           "idpf-measure.js",
+          "jest-temp-root.js",
           "json-merge-driver.js",
           "log-changed-files.js",
           "merge-pr.js",
@@ -691,6 +692,7 @@
           "gh.js",
           "git-path.js",
           "git.js",
+          "github-status.js",
           "harness-registry.js",
           "hook-heartbeat.js",
           "input-validation.js",
@@ -865,6 +867,12 @@
         "timeout": 5
       }
     ],
+    "settingsConfig": {
+      "claudeMdExcludes": [
+        "**/.tmp-wt-*/CLAUDE.md",
+        "**/.tmp-wt-*/.claude/rules/**"
+      ]
+    },
     "rulesDeploymentMode": "copied",
     "rules": [
       {

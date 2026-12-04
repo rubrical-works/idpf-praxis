@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * framework-config.js — Read/validate/write helper for framework-config.json
  *
  * Purpose: Single entry point for all writers of framework-config.json. Every
@@ -989,9 +989,14 @@ function pairingHarnessIds(registry) {
  * the suite falls back to its `sweepSelect` selector, else its touched files;
  * a selector command is never touched. A value-setter: a second run changes
  * nothing. A `path`-mode suite with no `scoped.command` runs its paired tests
- * appended to its `full` command; any other suite set to `paired` whose
- * `scoped.command` carries no `{files}` placeholder is named in `warnings` —
- * its paired selections fall back to the touched files until it does.
+ * in its harness's verified file-argument form (test-runner.js
+ * `pairedFileForm`, #4170); one whose `full` command matches no verified form
+ * is named in `warnings` (#4209) — its per-AC runs fall back to the touched
+ * files. Any other suite set to `paired` whose `scoped.command` carries no
+ * `{files}` placeholder is named there too — its paired selections fall back
+ * to the touched files until it does. Only the `full` command is judged: the
+ * per-file check a form applies (`node --test` globs) depends on the files a
+ * run selects, which the setter cannot know.
  *
  * Written through `updateKey` → `write`, so the result is schema-validated
  * against the file as it is now; a config the schema rejects throws and
@@ -1044,12 +1049,21 @@ function setAcScope(cwd, value, { dryRun = false, registry } = {}) {
         return s;
       }
       result.changed.push({ suiteId: s.id, from: null, to: PAIRED_SCOPED_SELECT });
-      // A path-mode suite with no command carries the paired tests on its full
-      // command (test-runner.js selectedTemplate); any other suite needs {files}.
+      // A path-mode suite with no command carries the paired tests in its
+      // harness's verified file-argument form, decided as test-runner.js
+      // decides it at run time (pairedFileForm, #4170); a full command matching
+      // no verified form falls back to the touched files. Any other suite needs
+      // {files}. Required here: test-runner.js requires this module lazily.
       const scoped = s.scoped || {};
       const command = typeof scoped.command === 'string' ? scoped.command : null;
-      const appends = command === null && scoped.mode === 'path';
-      if (!appends && !(command || '').includes('{files}')) {
+      if (command === null && scoped.mode === 'path') {
+        const { pairedFileForm } = require('./test-runner.js');
+        const { template, reason } = pairedFileForm({ ...s, scopedSelect: PAIRED_SCOPED_SELECT });
+        if (!template) {
+          const why = reason || 'it declares no full command, so its per-AC runs fall back to the touched files';
+          result.warnings.push(`Suite "${s.id}" has no scoped.command, and ${why}.`);
+        }
+      } else if (!(command || '').includes('{files}')) {
         result.warnings.push(`Suite "${s.id}" has no scoped.command carrying {files}, so its paired selections fall back to the touched files until it does.`);
       }
       return { ...s, scopedSelect: PAIRED_SCOPED_SELECT };

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description Analyze a project and generate CI improvement recommendations based on detected languages, test tooling, deployment targets, and deprecated action versions. Produces structured recommendation objects consumed by ci-recommend-ui.js and ci-apply.js.
  * @checksum sha256:placeholder
  *
@@ -15,6 +15,15 @@ const yaml = require('yaml');
 
 const { analyzeProject } = require('./ci-analyze.js');
 const { loadFeatureRegistry } = require('./ci-list.js');
+
+// gh.js ships only with enableGitHubWorkflow and this script may ship without it,
+// so the implementer guard (#4090, #4109) is loaded at call time and skipped
+// where gh.js is absent.
+function guardGhArgs(args, opts) {
+  let guard;
+  try { guard = require('./lib/gh.js').guardGhArgs; } catch (err) { if (err && err.code === 'MODULE_NOT_FOUND') return; throw err; }
+  guard(args, opts);
+}
 
 const RECOMMENDATION_TYPES = ['Add', 'Remove', 'Alter', 'Improve'];
 
@@ -1143,7 +1152,9 @@ const REPO_VISIBILITIES = ['public', 'private', 'internal'];
 function readRepoVisibility(projectDir, { exec = require('child_process').execFileSync } = {}) {
   if (!fs.existsSync(path.join(projectDir, '.git'))) return null;
   try {
-    const out = exec('gh', ['repo', 'view', '--json', 'visibility', '--jq', '.visibility'], {
+    const args = ['repo', 'view', '--json', 'visibility', '--jq', '.visibility'];
+    guardGhArgs(args, { cwd: projectDir, spawnFns: [exec], source: 'ci-recommend.js' });
+    const out = exec('gh', args, {
       cwd: projectDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15000
     });
     const visibility = String(out || '').trim().toLowerCase();

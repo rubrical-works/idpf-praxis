@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description Consolidate all review cleanup into a single script call. Updates issue body metadata (review count, reviewed-by), formats and posts the review comment with findings, and assigns labels (reviewed/pending) to the reviewed issue only — never to its sub-issues (#2869).
  * @checksum sha256:placeholder
  *
@@ -557,6 +557,9 @@ const BLOCKING_RECOMMENDATIONS = new Set(['Needs revision', 'Needs major rework'
 
 const READY_RECOMMENDATION = 'Ready for work';
 
+// The recommendation a repaired review is lowered to when a problem remains (#4215).
+const MINOR_REVISION_RECOMMENDATION = 'Needs minor revision';
+
 /**
  * Criterion ids and name keys (criterionNameKey) forming one advisory set.
  * @typedef {{ ids: Set<string>, names: Set<string> }} AdvisorySet
@@ -647,7 +650,9 @@ function advisoryForType(advisory, type) {
  *
  * Repairs (#3544): when the review repaired anything, the label follows the
  * criteria, not the recommendation string — any non-pass criterion left
- * unrepaired is `pending`. With neither, this is determineLabel(recommendation).
+ * unrepaired is `pending`. A `pending` repair outcome never keeps a "Ready …"
+ * recommendation (#4215): it is lowered to 'Needs minor revision' and reported
+ * in `recommendationAdjusted`, its cause in `adjustmentReason`. With neither, this is determineLabel(recommendation).
  *
  * @param {{ findings?: object, repairs?: object[], acVerdicts?: object[], recommendation?: string }} findings
  * @param {{ advisory?: AdvisoryCriteria|TypeAdvisorySet|AdvisorySet }} [options] - `advisory`
@@ -685,8 +690,22 @@ function decideReviewOutcome(findings, options = {}) {
   // A repair never masks a remaining problem: a blocking recommendation, an
   // unrepaired non-pass criterion, or a warn/fail acceptance-criterion verdict
   // — which is where rule 09 2a-vi's re-check over the repaired body lands.
-  if (BLOCKING_RECOMMENDATIONS.has(recommendation) || acBlocked) return keep('pending');
-  return keep(remaining.length === 0 ? 'reviewed' : 'pending');
+  if (BLOCKING_RECOMMENDATIONS.has(recommendation)) return keep('pending');
+  if (!acBlocked && remaining.length === 0) return keep('reviewed');
+  // #4215: `pending` under a "Ready …" recommendation has no exit —
+  // /resolve-review early-exits on Ready — so the recommendation is lowered,
+  // the advisory path's adjustment in the other direction.
+  if (typeof recommendation === 'string' && recommendation.startsWith('Ready')) {
+    // The comment names what blocked: an unrepaired non-advisory finding, a
+    // warn/fail acceptance-criterion verdict, or both.
+    const why = [
+      remaining.length > advisoryFindings.length ? 'a non-advisory finding remains unrepaired' : null,
+      acBlocked ? 'an acceptance-criterion verdict is warn or fail' : null,
+    ].filter(Boolean).join(' and ');
+    return { label: 'pending', recommendation: MINOR_REVISION_RECOMMENDATION,
+      recommendationAdjusted: { from: recommendation, to: MINOR_REVISION_RECOMMENDATION }, adjustmentReason: why, advisoryFindings };
+  }
+  return keep('pending');
 }
 
 /**
@@ -726,8 +745,9 @@ function applyReviewOutcome(findings, outcome) {
     out.suggestions = [...base, ...outcome.advisoryFindings.map((x) => `Advisory: ${x.criterion} — ${x.evidence || ''}`.trimEnd())];
   }
   if (outcome.recommendationAdjusted) {
-    const { from } = outcome.recommendationAdjusted;
-    const note = `Recommendation adjusted from "${from}": every remaining warning is advisory.`;
+    const { from, to } = outcome.recommendationAdjusted;
+    const why = outcome.adjustmentReason || (to === READY_RECOMMENDATION ? 'every remaining warning is advisory' : 'a problem remains');
+    const note = `Recommendation adjusted from "${from}": ${why}.`;
     out.recommendation = outcome.recommendation;
     out.recommendationReason = findings.recommendationReason ? `${note} ${findings.recommendationReason}` : note;
   }

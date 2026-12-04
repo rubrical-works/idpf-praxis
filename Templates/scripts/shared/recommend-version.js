@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description Recommend semver bump based on commit types. Classifies commits via conventional commit prefixes (feat:, fix:) with fallback to issue label lookup via GitHub API. Returns major/minor/patch recommendation with rationale. Used by /prepare-release version determination, and by /prepare-beta with --prerelease for prerelease lines.
  * @checksum sha256:placeholder
  *
@@ -12,6 +12,15 @@
 // Spawns bounded via lib/exec.js (#2469) — aliased to the original names
 // so call sites are unchanged.
 const { execTimed: execSync } = require('./lib/exec.js');
+
+// gh.js ships only with enableGitHubWorkflow and this script may ship without it,
+// so the implementer guard (#4090, #4109) is loaded at call time and skipped
+// where gh.js is absent.
+function guardGhArgs(args, opts) {
+  let guard;
+  try { guard = require('./lib/gh.js').guardGhArgs; } catch (err) { if (err && err.code === 'MODULE_NOT_FOUND') return; throw err; }
+  guard(args, opts);
+}
 
 /** Semver prerelease/build identifier characters. */
 const PRERELEASE_IDENTIFIER = /^[0-9A-Za-z-]+$/;
@@ -235,6 +244,7 @@ function classifyCommit(message, lookupLabels) {
  */
 function lookupIssueLabels(issueNumber) {
     try {
+        guardGhArgs(['issue', 'view', String(issueNumber), '--json', 'labels'], { spawnFns: [execSync], source: 'recommend-version.js' });
         const output = execSync(
             `gh issue view ${issueNumber} --json labels --jq="[.labels[].name]"`,
             { encoding: 'utf8', timeout: 5000 }

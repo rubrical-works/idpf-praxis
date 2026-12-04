@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description Select issues by board status for a multi-issue command. Exports resolveStatusIssues() (the gh pmu list query /work --status and /review-issue --status share), main() (a read-only CLI, `--status <status>`, printing { issues } or { error } as JSON; #3815), runCli() (the CLI entry, any rejection printed as an INTERNAL error envelope; #3821) and classifyError() (the gh error classifier work-preamble.js re-exports). Status validation and typed-number merging live in review-preamble.js selectByStatus().
  * @checksum sha256:placeholder
  *
@@ -17,6 +17,15 @@
 'use strict';
 
 const { execFileTimedAsync } = require('./exec.js');
+
+// gh.js ships only with enableGitHubWorkflow and this script may ship without it,
+// so the implementer guard (#4090, #4109) is loaded at call time and skipped
+// where gh.js is absent.
+function guardGhArgs(args, opts) {
+  let guard;
+  try { guard = require('./gh.js').guardGhArgs; } catch (err) { if (err && err.code === 'MODULE_NOT_FOUND') return; throw err; }
+  guard(args, opts);
+}
 
 const EXEC_OPTS = { encoding: 'utf-8' };
 
@@ -50,7 +59,9 @@ async function resolveStatusIssues(status, deps = {}) {
   const errorMsg = `Failed to query issues in "${status}" status`;
   let output;
   try {
-    const { stdout } = await exec('gh', ['pmu', 'list', '--status', status, '--json=number,title'], EXEC_OPTS);
+    const args = ['pmu', 'list', '--status', status, '--json=number,title'];
+    guardGhArgs(args, { spawnFns: [exec], source: 'status-selection.js' });
+    const { stdout } = await exec('gh', args, EXEC_OPTS);
     output = String(stdout).trim();
   } catch (e) {
     const msg = e.stderr ? e.stderr.toString().trim() : e.message;

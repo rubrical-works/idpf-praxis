@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description Poll GitHub Actions workflow status with adaptive timeout. Monitors workflow runs
  * by commit SHA with 15-second polling intervals and 5-minute default timeout. Detects running/queued
- * jobs and extends timeout by 30s increments up to a 15-minute hard cap. Returns structured JSON with
+ * jobs and extends timeout by 30s increments up to a 15-minute hard cap; a caller may set its own step and
+ * cap with --extend-by and --max-total, bounded at 30 minutes (#4196). Returns structured JSON with
  * run status, conclusion, and URL. Used by /prepare-release CI gate and /work --wait.
  *
  * Before declaring NO_RUNS it waits out a registration window: GitHub registers a
@@ -29,7 +30,7 @@ const EXIT_CODES = {
     FAILURE: 1,        // CI failed
     TIMEOUT: 2,        // Timeout, no jobs running
     NO_RUNS: 3,        // No CI runs found
-    TIMEOUT_RUNNING: 5 // Timeout, jobs still running (hit 15-min cap)
+    TIMEOUT_RUNNING: 5 // Timeout, jobs still running (hit the 15-min cap, or --max-total)
 };
 
 // --- Constants ---
@@ -44,6 +45,9 @@ const REGISTRATION_INTERVAL = 15000; // 15 seconds between empty polls
 const REGISTRATION_WINDOW = 90000;   // give up after 90 seconds with no run
 const EXTENSION_MS = 30000;       // 30 seconds per extension
 const MAX_CAP = 900000;           // 15 minutes hard cap (#3022: the release waits request 900s)
+// Ceiling for a per-call --max-total and --extend-by (#4196). The release PR
+// wait extends in 300s steps up to here; every other caller keeps MAX_CAP.
+const MAX_TOTAL_CEILING = 1800000; // 30 minutes
 const GH_CALL_TIMEOUT = 30000;    // 30s per gh call — a hung call must not eat the budget
 const MAX_FETCH_ATTEMPTS = 3;     // consecutive gh failures before aborting
 
@@ -64,12 +68,13 @@ function getAdaptiveTimeout({ elapsed, currentTimeout, hasRunningJobs, maxCap = 
         return { extended: false, newTimeout: currentTimeout, capped: false };
     }
 
-    const proposedTimeout = currentTimeout + extensionMs;
-    if (proposedTimeout > maxCap) {
+    if (currentTimeout >= maxCap) {
         return { extended: false, newTimeout: currentTimeout, capped: true };
     }
 
-    return { extended: true, newTimeout: proposedTimeout, capped: false };
+    // A step that would pass the cap is clamped to it (#4202): a step that
+    // does not divide the remaining budget still reaches the cap.
+    return { extended: true, newTimeout: Math.min(currentTimeout + extensionMs, maxCap), capped: false };
 }
 
 // --- Running Job Detection ---
@@ -114,13 +119,20 @@ function sleep(ms) {
  * and run() writes the warning to stderr. A silent clamp let three release
  * specs describe a 15-minute budget the script never granted.
  *
+ * `--extend-by` and `--max-total` (#4196) set this call's extension step and
+ * total cap, in seconds. Omitted, they are EXTENSION_MS and MAX_CAP; a value
+ * above MAX_TOTAL_CEILING is clamped to it and reported in `capWarnings`.
+ * `--timeout` is clamped to the total cap in force.
+ *
  * @returns {{ok: true, branch: string|null, commit: string|null, timeoutMs: number,
- *           requestedTimeoutMs: number|null, clamped: boolean, clampWarning: string|null}
+ *           requestedTimeoutMs: number|null, clamped: boolean, clampWarning: string|null,
+ *           extensionMs: number, maxTotalMs: number, capWarnings: string[]}
  *          |{ok: false, error: string}}
  */
 function parseArgs(argv) {
-    const result = { ok: true, branch: null, commit: null, workflow: null, timeoutMs: DEFAULT_TIMEOUT, requestedTimeoutMs: null, clamped: false, clampWarning: null };
+    const result = { ok: true, branch: null, commit: null, workflow: null, timeoutMs: DEFAULT_TIMEOUT, requestedTimeoutMs: null, clamped: false, clampWarning: null, extensionMs: EXTENSION_MS, maxTotalMs: MAX_CAP, capWarnings: [] };
     let timeoutSeen = null;
+    const ceilingSeen = {};
 
     for (let i = 0; i < argv.length; i++) {
         const token = argv[i];
@@ -133,7 +145,7 @@ function parseArgs(argv) {
             value = token.slice(eq + 1);
         }
 
-        if (name !== '--branch' && name !== '--commit' && name !== '--sha' && name !== '--timeout' && name !== '--workflow') {
+        if (!['--branch', '--commit', '--sha', '--timeout', '--workflow', '--extend-by', '--max-total'].includes(name)) {
             return { ok: false, error: `Unknown argument: ${token}` };
         }
 
@@ -154,8 +166,22 @@ function parseArgs(argv) {
             // #3676: wait on one workflow's runs — the run Step 4.4a dispatched,
             // which a sibling push run finishing first must not stand in for.
             result.workflow = value;
+        } else if (name === '--extend-by' || name === '--max-total') {
+            ceilingSeen[name] = value;
         } else {
             timeoutSeen = value;
+        }
+    }
+
+    for (const [flag, key] of [['--extend-by', 'extensionMs'], ['--max-total', 'maxTotalMs']]) {
+        if (ceilingSeen[flag] === undefined) continue;
+        const seconds = Number(ceilingSeen[flag]);
+        if (!Number.isFinite(seconds) || seconds <= 0) {
+            return { ok: false, error: `Invalid ${flag} value: ${ceilingSeen[flag]}` };
+        }
+        result[key] = Math.min(seconds * 1000, MAX_TOTAL_CEILING);
+        if (seconds * 1000 > MAX_TOTAL_CEILING) {
+            result.capWarnings.push(`${flag} ${seconds}s exceeds the ${MAX_TOTAL_CEILING / 1000}s ceiling; using ${MAX_TOTAL_CEILING / 1000}s.`);
         }
     }
 
@@ -166,11 +192,15 @@ function parseArgs(argv) {
             return { ok: false, error: `Invalid --timeout value: ${timeoutSeen}` };
         }
         result.requestedTimeoutMs = seconds * 1000;
-        result.timeoutMs = Math.min(result.requestedTimeoutMs, MAX_CAP);
-        result.clamped = result.requestedTimeoutMs > MAX_CAP;
+        const cap = result.maxTotalMs;
+        result.timeoutMs = Math.min(result.requestedTimeoutMs, cap);
+        result.clamped = result.requestedTimeoutMs > cap;
         if (result.clamped) {
-            result.clampWarning = `--timeout ${seconds}s exceeds the ${MAX_CAP / 1000}s cap; waiting at most ${MAX_CAP / 1000}s.`;
+            result.clampWarning = `--timeout ${seconds}s exceeds the ${cap / 1000}s cap; waiting at most ${cap / 1000}s.`;
         }
+    } else {
+        // A --max-total below the default must bound the default too.
+        result.timeoutMs = Math.min(result.timeoutMs, result.maxTotalMs);
     }
 
     return result;
@@ -433,7 +463,7 @@ function decideVerdict(runs, filter, target = selectRun(runs, filter)) {
 function schema() {
     return {
         script: 'wait-for-ci.js',
-        arguments: ['--branch <name> (keyed to the local HEAD when <name> is checked out, #4081)','--commit <sha> | --sha <sha>', '--workflow <file name>', '--timeout <seconds>', '--schema'],
+        arguments: ['--branch <name> (keyed to the local HEAD when <name> is checked out, #4081)','--commit <sha> | --sha <sha>', '--workflow <file name>', '--timeout <seconds>', `--extend-by <seconds> (extension step while runs are in flight; default ${EXTENSION_MS / 1000}, at most ${MAX_TOTAL_CEILING / 1000})`, `--max-total <seconds> (total cap; default ${MAX_CAP / 1000}, at most ${MAX_TOTAL_CEILING / 1000})`, '--schema'],
         modes: [
             { mode: '--pr-tested --pr <branch> --sha <merge commit>', meaning: 'Decide whether /prepare-release Step 4.4a may skip its post-merge wait (#3444). Prints {path: skip|wait, reason, runId, runs, workflows}; exits 0 on either path, 1 on bad arguments. Waits nothing.' }
         ],
@@ -442,7 +472,7 @@ function schema() {
             { code: EXIT_CODES.FAILURE,         name: 'FAILURE',         meaning: 'CI failed, bad arguments, or gh unavailable after retries.',                          ruleAction: 'STOP' },
             { code: EXIT_CODES.TIMEOUT,         name: 'TIMEOUT',         meaning: 'Timeout with no jobs running.',                                                       ruleAction: 'STOP' },
             { code: EXIT_CODES.NO_RUNS,         name: 'NO_RUNS',         meaning: `No CI runs found for this branch/commit after a ${REGISTRATION_WINDOW / 1000}s registration window (re-polled every ${REGISTRATION_INTERVAL / 1000}s), or every matching run was non-executing.`, ruleAction: 'continue' },
-            { code: EXIT_CODES.TIMEOUT_RUNNING, name: 'TIMEOUT_RUNNING', meaning: 'Timeout with jobs still running at the 15-minute cap; re-run --wait or check the run.', ruleAction: 'STOP' }
+            { code: EXIT_CODES.TIMEOUT_RUNNING, name: 'TIMEOUT_RUNNING', meaning: 'Timeout with jobs still running at the total cap (15 minutes, or --max-total up to 30); re-run --wait or check the run.', ruleAction: 'STOP' }
         ]
     };
 }
@@ -503,6 +533,9 @@ async function run(argv = [], deps = {}) {
         }
     }
 
+    for (const warning of parsed.capWarnings) {
+        console.error(`Warning: ${warning}`);
+    }
     if (parsed.clamped) {
         console.error(`Warning: ${parsed.clampWarning}`);
     }
@@ -648,25 +681,28 @@ async function run(argv = [], deps = {}) {
                     elapsed,
                     currentTimeout: timeout,
                     hasRunningJobs: hasRunning,
-                    maxCap: MAX_CAP,
-                    extensionMs: EXTENSION_MS
+                    maxCap: parsed.maxTotalMs,
+                    extensionMs: parsed.extensionMs
                 });
 
                 if (adaptive.extended) {
+                    const stepMs = adaptive.newTimeout - timeout;
                     timeout = adaptive.newTimeout;
-                    const jobNames = runningJobs.map(j => j.name).join(', ');
-                    console.error(`CI jobs still running (${jobNames}). Extending timeout to ${Math.round(timeout / 1000)}s...`);
+                    const jobDetails = runningJobs.map(j => `${j.name} (${j.status})`).join(', ');
+                    console.error(`CI jobs still running at ${Math.round(elapsed / 1000)}s: ${jobDetails}. Extending timeout by ${Math.round(stepMs / 1000)}s to ${Math.round(timeout / 1000)}s of ${parsed.maxTotalMs / 1000}s...`);
                     // Continue polling
                 } else if (adaptive.capped && hasRunning) {
-                    // Hit 15-minute cap with jobs still running
+                    // Hit the total cap (15 minutes, or --max-total) with jobs still running
                     const jobDetails = runningJobs.map(j => `${j.name} (${j.status})`).join(', ');
                     const elapsedMin = Math.round(elapsed / 60000);
+                    // The deadline actually used, never the configured --max-total (#4202).
+                    const ceilingMin = Math.round(timeout / 60000);
                     console.log(JSON.stringify({
                         success: false,
-                        message: `CI jobs still running after ${elapsedMin} minutes: ${jobDetails}`,
+                        message: `CI jobs still running after ${elapsedMin} minutes: ${jobDetails}. The ${ceilingMin}-minute ceiling was reached.`,
                         data: {
                             status: 'timeout_running',
-                            timeoutMs: MAX_CAP,
+                            timeoutMs: timeout,
                             runningJobs: runningJobs
                         }
                     }));
@@ -1189,6 +1225,7 @@ module.exports = {
     REGISTRATION_WINDOW,
     EXTENSION_MS,
     MAX_CAP,
+    MAX_TOTAL_CEILING,
     GH_CALL_TIMEOUT,
     MAX_FETCH_ATTEMPTS
 };

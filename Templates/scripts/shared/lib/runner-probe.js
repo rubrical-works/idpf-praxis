@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description Runner-presence probe for the verification gates and the startup dependency check (#3012). Resolves the first token of a suite command on PATH — `where` on win32, `command -v` through `sh` elsewhere — without ever spawning the runner itself, and names the suites each missing runner would have served.
  * @checksum sha256:placeholder
  *
@@ -195,7 +195,9 @@ const PHASE_TIMEOUT_MS = 60 * 60 * 1000;
  * @param {{command: string, cwd: string|null}} run - one phase of a sweepInvocations run
  * @param {{root?: string, exec?: Function, tmpdir?: string}} [options] - `exec` replaces
  *   execTimed and `tmpdir` the stderr file's directory (default `os.tmpdir()`) in tests
- * @returns {{exitCode: number|null, output: string, spawnError?: string}}
+ * @returns {{exitCode: number|null, output: string, spawnError?: string, signal?: string}}
+ *   `signal` names the signal that killed the run (#4149); a signal-killed run
+ *   with no exit status keeps its `spawnError`, so its verdict is unchanged.
  */
 function runPhaseCommand(run, { root = process.cwd(), exec = execTimed, tmpdir } = {}) {
   const cwd = containedCwd(root, run.cwd);
@@ -231,8 +233,11 @@ function runPhaseCommand(run, { root = process.cwd(), exec = execTimed, tmpdir }
     return { exitCode: 0, output: `${stdout || ''}${stderr()}` };
   } catch (err) {
     const output = `${err.stdout || ''}${stderr()}`;
-    if (Number.isInteger(err.status)) return { exitCode: err.status, output };
-    return { exitCode: null, output, spawnError: err.code || err.message };
+    // The killing signal, as merge-back-gate.js cliRunSuite reports it (#4149):
+    // classifyEnvironmentalFailure retries a crash signal, never a timeout's SIGTERM.
+    const killed = err.signal ? { signal: err.signal } : {};
+    if (Number.isInteger(err.status)) return { exitCode: err.status, output, ...killed };
+    return { exitCode: null, output, spawnError: err.code || err.message, ...killed };
   } finally {
     // Reached only after the open succeeded; cleanup never throws.
     try {

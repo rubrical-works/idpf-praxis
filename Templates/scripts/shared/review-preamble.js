@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description Consolidate /review-issue setup into a single JSON response. Fetches issue metadata, detects type for routing (redirects to /review-proposal, /review-prd, /review-test-plan as needed), loads review mode and criteria (common + type-specific + domain extensions), and computes review sequence number. Pass --no-redirect to suppress redirect and load criteria directly (used by redirected review commands to avoid infinite loops).
  * @checksum sha256:placeholder
  *
@@ -23,6 +23,7 @@ const { REVIEW_HEADER_PATTERN, REVIEWS_MARKER_PATTERN } = require('./lib/review-
 // #3811: --status resolves through the function /work --status uses — one
 // definition in the shared module, never a copy here.
 const { resolveStatusIssues } = require('./lib/status-selection.js');
+const { parseIssueArgument, companionIssueError } = require('./lib/issue-ref-match.js');
 const fs = require('fs');
 const path = require('path');
 
@@ -176,12 +177,17 @@ function parseArgs(args) {
       unrecognizedFlags.push(arg);
       i += 1;
     } else {
-      // Positional: issue number
-      const cleaned = arg.replace(/^#/, '');
-      const num = parseInt(cleaned, 10);
-      if (isNaN(num) || num <= 0 || String(num) !== cleaned) {
+      // Positional: an issue number, or owner/repo#N or an issue URL (#4217):
+      // one naming another repository is a companion issue, refused here,
+      // before anything reads the board.
+      const parsed = parseIssueArgument(arg);
+      if (parsed && parsed.companion) {
+        return { error: companionIssueError(parsed.companion, '/review-issue') };
+      }
+      if (!parsed) {
         return { error: { code: 'INVALID_ARGUMENT', message: `Invalid issue number: "${arg}". Must be a positive integer.` } };
       }
+      const num = parsed.issue;
       issue = num;
       typedIssues.push(num);
       i += 1;

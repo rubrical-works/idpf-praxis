@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description Check branch sync status with upstream. Detects behind, ahead,
  *   diverged, and no-upstream states, and reports the post-fetch upstream tip.
  *   On diverged, derives the analysis a person needs to pick a recovery path
@@ -19,6 +19,15 @@
 // so call sites are unchanged. execFileTimed is the shell-free form: anything
 // derived from a ref name or read back from git config goes through it (#3042).
 const { execTimed: execSync, execFileTimed } = require('./lib/exec.js');
+
+// gh.js ships only with enableGitHubWorkflow and this script may ship without it,
+// so the implementer guard (#4090, #4109) is loaded at call time and skipped
+// where gh.js is absent.
+function guardGhArgs(args, opts) {
+  let guard;
+  try { guard = require('./lib/gh.js').guardGhArgs; } catch (err) { if (err && err.code === 'MODULE_NOT_FOUND') return; throw err; }
+  guard(args, opts);
+}
 
 const EXEC_OPTS = { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] };
 
@@ -258,6 +267,7 @@ function lookupIssueStatuses(numbers) {
   const wanted = numbers.slice(0, MAX_ISSUE_LOOKUPS);
   const statuses = wanted.map((number) => {
     try {
+      guardGhArgs(['pmu', 'view', String(number), '--json=status', '--jq=.status'], { spawnFns: [execSync], source: 'branch-sync-check.js' });
       const raw = execSync(`gh pmu view ${number} --json=status --jq=.status`, EXEC_OPTS).trim();
       const status = raw.replace(/^"(.*)"$/, '$1');
       return { number, status: status || null };

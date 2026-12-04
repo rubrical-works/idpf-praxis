@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * block-cd.js
  *
  * PreToolUse hook that blocks working-directory changes in the Bash and
@@ -15,7 +15,8 @@
  * (at unquoted separators, skipping heredoc bodies), and returns a deny
  * decision when any segment's command word — past leading NAME=value
  * assignments, reserved words and the command / builtin prefixes — is a
- * cwd-changing command standing alone (not a substring) (#4119).
+ * cwd-changing command standing alone (not a substring) (#4119), directly
+ * or as the command line a Bash `eval` re-reads (#4156).
  *
  * One exception (#4178): a leading plain `cd <path>` whose target is already
  * the session's cwd is stripped through `updatedInput` instead of denied —
@@ -96,16 +97,37 @@ function splitSegments(command, shell) {
       const strip = s[j] === '-';
       if (strip) j++;
       while (s[j] === ' ' || s[j] === '\t') j++;
+      // Quote removal on the delimiter word: `<<\EOF`, `<<E"OF"` and `<<'E'OF` all end at `EOF`.
+      // A quoted empty word (`<<''`, `<<""`) still opens a heredoc: bash ends it at the first empty line.
       let delim = '';
-      if (s[j] === "'" || s[j] === '"') {
-        const end = s.indexOf(s[j], j + 1);
-        const k = end === -1 ? s.length : end;
-        delim = s.slice(j + 1, k);
-        j = k + 1;
-      } else {
-        while (j < s.length && !/[\s;&|()<>]/.test(s[j])) delim += s[j++];
+      let quoted = false;
+      while (j < s.length && !/[\s;&|()<>]/.test(s[j])) {
+        if (s[j] === "'") {
+          quoted = true;
+          const end = s.indexOf("'", j + 1);
+          const k = end === -1 ? s.length : end;
+          delim += s.slice(j + 1, k);
+          j = k + 1;
+        } else if (s[j] === '"') {
+          // In double quotes `\` escapes only `$`, `` ` ``, `"` and `\`; backslash-newline is a line continuation, dropped.
+          quoted = true;
+          j++;
+          while (j < s.length && s[j] !== '"') {
+            if (s[j] === '\\' && s[j + 1] === '\n') { j += 2; continue; }
+            if (s[j] === '\\' && /[$`"\\]/.test(s[j + 1] || '')) j++;
+            delim += s[j++];
+          }
+          j++;
+        } else if (s[j] === '\\' && j + 1 < s.length) {
+          // Backslash-newline is a line continuation: it contributes nothing.
+          quoted = true;
+          if (s[j + 1] !== '\n') delim += s[j + 1];
+          j += 2;
+        } else {
+          delim += s[j++];
+        }
       }
-      if (delim) heredocs.push({ delim, strip });
+      if (delim || quoted) heredocs.push({ delim, strip });
       current += ' ';
       i = j;
       continue;
@@ -167,7 +189,8 @@ function stripAssignments(segment) {
 /**
  * Check if a command line changes the working directory anywhere — at its
  * start, after a separator, or behind leading `NAME=value` words (#4119) —
- * in either shell the hook is registered for (#3017).
+ * in either shell the hook is registered for (#3017), or inside a Bash
+ * `eval` (#4156).
  * Matched case-insensitively — PowerShell names are case-insensitive.
  * Must match: cd, cd /, cd .., cd "path", cd ~, Set-Location, sl, chdir,
  *   Push-Location, pushd, and the space-less built-ins cd.. and cd\
@@ -179,7 +202,57 @@ function stripAssignments(segment) {
  * @returns {boolean}
  */
 function isCdCommand(command, { shell = 'bash' } = {}) {
-  return splitSegments(command, shell).some((segment) => startsWithCd(stripLeadingWords(segment)));
+  return splitSegments(command, shell).some((segment) => {
+    const rest = stripLeadingWords(segment);
+    if (shell !== 'powershell') {
+      // Bash `eval` re-reads its arguments as a command line in the current
+      // shell, so `eval cd dir` / `eval "cd dir"` change its cwd (#4156); an
+      // end-of-options `--` after it is not part of that command line.
+      const evalWord = /^\s*eval(?=\s)/.exec(rest);
+      if (evalWord) {
+        const args = rest.slice(evalWord[0].length).replace(/^\s+--(?=\s)/, '');
+        return isCdCommand(unquoteWords(args), { shell });
+      }
+    }
+    return startsWithCd(rest);
+  });
+}
+
+/**
+ * Remove one level of Bash quoting from a segment's text, as the shell does
+ * before `eval` sees its arguments: single-quoted text is literal, a
+ * double-quoted `\` escapes only `$`, `` ` ``, `"` and `\`, an unquoted `\`
+ * escapes the next character.
+ * @param {string} text
+ * @returns {string}
+ */
+function unquoteWords(text) {
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "'") {
+      const end = text.indexOf("'", i + 1);
+      const j = end === -1 ? text.length : end;
+      out += text.slice(i + 1, j);
+      i = j + 1;
+    } else if (c === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') {
+        if (text[j] === '\\' && '$`"\\'.includes(text[j + 1])) j++;
+        out += text[j] ?? '';
+        j++;
+      }
+      i = j + 1;
+    } else if (c === '\\') {
+      out += text[i + 1] ?? '';
+      i += 2;
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
 }
 
 // The shell each registered tool runs; any other tool name reads as Bash.
@@ -246,14 +319,27 @@ function defaultRealpath(p) {
  * Resolve a cd target and the session cwd to comparable keys under the
  * platform's path rules: an MSYS `/e/…` drive path read as `E:/…` on win32,
  * realpath applied where both exist, case folded on win32.
+ * The target follows the shell that will run the cd (#4184): only Bash reads
+ * `/e/…` as a drive — PowerShell roots it on the current drive, as
+ * `path.win32.resolve` does — and a Bash rooted non-drive target (`/tmp`)
+ * depends on the MSYS mount table, which is not read here, so it is never
+ * the cwd (fail closed).
+ * @param {string} target
+ * @param {string} cwd
+ * @param {{shell?: 'bash'|'powershell', platform: string, realpath: (p: string) => string|null}} options
  * @returns {boolean} true when the target is the cwd
  */
-function sameDirectory(target, cwd, { platform, realpath }) {
+function sameDirectory(target, cwd, { shell = 'bash', platform, realpath }) {
   const win = platform === 'win32';
   const p = win ? path.win32 : path.posix;
-  const drive = (s) => (win ? s.replace(/^\/([A-Za-z])(?=\/|$)/, '$1:') : s);
+  const msysDrive = /^\/([A-Za-z])(?=\/|$)/;
+  // `$1:/`, not `$1:`: a bare `E:` resolves drive-relative (to the cwd), but
+  // MSYS `/e` is the drive root.
+  const drive = (s) => (win ? s.replace(msysDrive, '$1:/') : s);
+  const bash = shell !== 'powershell';
+  if (win && bash && target.startsWith('/') && !msysDrive.test(target)) return false;
   const resolvedCwd = p.resolve(drive(cwd));
-  const resolvedTarget = p.resolve(resolvedCwd, drive(target));
+  const resolvedTarget = p.resolve(resolvedCwd, bash ? drive(target) : target);
   const realCwd = realpath(resolvedCwd);
   const realTarget = realpath(resolvedTarget);
   const [a, b] = realCwd && realTarget ? [realCwd, realTarget] : [resolvedCwd, resolvedTarget];
@@ -285,7 +371,7 @@ function noOpCdRewrite(command, cwd, { shell = 'bash', platform = process.platfo
   if (!separator) return null;
   const rest = command.slice(first.length + separator[0].length);
   if (rest.trim() === '' || isCdCommand(rest, { shell })) return null;
-  return sameDirectory(target, cwd, { platform, realpath }) ? rest : null;
+  return sameDirectory(target, cwd, { shell, platform, realpath }) ? rest : null;
 }
 
 // Heartbeat (#2917): records this hook's outcome under the project root for the

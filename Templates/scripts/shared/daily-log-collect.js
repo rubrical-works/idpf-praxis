@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description Collects the structured per-day facts behind /idpf-stats --daily-log (issues transitioned, bugs and qa-required opened/closed, review outcomes, releases, blockers, activity), plans one report file per active day, and verifies that every issue a written report cites traces to those facts.
  * @checksum sha256:placeholder
  *
@@ -29,6 +29,15 @@
 const fs = require('fs');
 const path = require('path');
 const { execFileTimed } = require('./lib/exec.js');
+
+// gh.js ships only with enableGitHubWorkflow and this script may ship without it,
+// so the implementer guard (#4090, #4109) is loaded at call time and skipped
+// where gh.js is absent.
+function guardGhArgs(args, opts) {
+  let guard;
+  try { guard = require('./lib/gh.js').guardGhArgs; } catch (err) { if (err && err.code === 'MODULE_NOT_FOUND') return; throw err; }
+  guard(args, opts);
+}
 const stats = require('./stats-collect.js');
 
 const CONFIG_PATH = path.resolve(__dirname, '../../metadata/stats-config.json');
@@ -103,8 +112,26 @@ function statsReportPath(since, until, config = DEFAULTS) {
  * PARTIAL error — one unresolvable number in a batch — while stdout still holds
  * every issue that did resolve; discarding it would lose the whole batch.
  */
+/**
+ * The argv the implementer guard classifies for a gh call whose GraphQL request
+ * travels on stdin (`--input -`, #4109). The guard sees only argv, and an
+ * --input body is unknown to it, so it fails closed and would refuse a read-only
+ * lookup. A JSON body with a string `query` is handed to the guard as the
+ * equivalent `-f query=<text>`, which gh.js classifies by the query itself; any
+ * other body keeps `--input -` and stays refused. Same helper in lib/review-references.js.
+ */
+function ghGuardArgv(args, input) {
+  const i = args.indexOf('--input');
+  if (i === -1 || args[i + 1] !== '-' || typeof input !== 'string') return args;
+  let query;
+  try { query = JSON.parse(input).query; } catch { return args; }
+  if (typeof query !== 'string') return args;
+  return [...args.slice(0, i), '-f', `query=${query}`, ...args.slice(i + 2)];
+}
+
 function runGhKeepOutput(args, cwd, input) {
   try {
+    guardGhArgs(ghGuardArgv(args, input), { cwd, spawnFns: [execFileTimed], source: 'daily-log-collect.js' });
     const out = execFileTimed('gh', args, { cwd, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], input, shell: false });
     return { ok: true, output: String(out), error: null };
   } catch (e) {

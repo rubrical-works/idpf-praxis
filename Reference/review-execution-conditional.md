@@ -1,5 +1,5 @@
 # Review Execution Rule — Conditional Sections
-**Version:** v0.125.0
+**Version:** v0.126.0
 **Source:** Reference/review-execution-conditional.md
 On-demand companion to `Reference/review-execution.md` (#3009), on the `work-execution-conditional.md` pattern (#2765). The four bodies below execute only on an epic, a prior-art sweep or a test-plan/PRD review; rule 09 keeps each heading as a stub naming the trigger and this file, and its Step 1d states when the file is read.
 **This is not a rule.** Never auto-loaded; must never be registered under `deploymentFiles.rules`. Ships as every `Reference/` document does — minimized into `.min-mirror/Reference/`. Restates no peer-announcement event: those are defined once, in the rule.
@@ -37,6 +37,7 @@ On a type with no `prior-art-checked` criterion do **not** invent one: sweep, wr
 - **Peer announcements.** Concurrent path: the parent emits `review-started` **at dispatch**, the Step 3b verdict when that member's result returns. Sequential path: `review-started` at each member's turn (Step 1c). Either way **exactly one verdict per dispatched issue in the review phase**; an errored or malformed result emits none — never a guessed verdict. The resolve phase adds #3545's events: one `review-resolved` and one verdict per resolved issue. Gate and dispatch per rule 09 § Peer Announcements, resolved once for the run.
 - **A redirect ends that member's turn, not the batch** — as do an `ok: false` preamble and an early exit: settled in the parent, it takes no reviewer slot, and the remaining members are still reviewed.
 - **Step 2b.** A subagent cannot surface `AskUserQuestion`: outside solo mode the parent asks each member's subjective questions **one issue at a time, before dispatch**, and passes the answers in through the brief. Solo mode is unaffected — 2b skipped.
+- **Step 2a-vii under concurrency.** The reviewer skips 2a-vii (`issue-review-steps.json` `notRun`), so the parent runs it for each bug or enhancement member before dispatch, in every review mode (solo not exempt, unlike 2b): `depends-on.js commit-edges --issue N` on the member's body, then one `AskUserQuestion` per member with an offer, one issue at a time; an accepted line is written by `depends-on.js apply` into a session-scratchpad file chained with `&&` to `gh pmu edit -F` from it, then the file removed — `apply` exits 1 on an empty body (a failed read), so `&&` keeps the edit from wiping the issue; never a root `.tmp-` file — before that member is dispatched, so its reviewer reads the updated body. Sequential path: 2a-vii inline, unchanged.
 - **Agent tool unavailable → sequential fallback, reported once** for the run, not per issue; no review is skipped.
 - **Compaction resume** re-derives each member's state from its labels (`reviewed`, `pending`) and its `**Reviews:**` count against the count at dispatch, never from memory: a finalized issue is **never re-dispatched**; an errored one is **reported, not silently retried** — the roster names it for a re-run by number.
 
@@ -47,6 +48,7 @@ On a type with no `prior-art-checked` criterion do **not** invent one: sweep, wr
 | Plan — parent-handled members, deduplicated queue, groups, run mode | `.claude/scripts/shared/lib/review-dispatch-plan.js` | `planDispatch` |
 | Slot refill — what starts as a reviewer returns | `.claude/scripts/shared/lib/review-dispatch-plan.js` | `nextDispatches` |
 | Test-plan hold — a test plan behind its PRD's gate | `.claude/scripts/shared/lib/review-dispatch-plan.js` | `decideTestPlanHold` |
+| Step 2a-vii — before dispatch, each bug or enhancement member's `**Depends on:**` offer from unmerged `Refs #A` commits on its declared files (`depends-on.js commit-edges`; an accepted line via `depends-on.js apply`) | `.claude/scripts/shared/lib/depends-on.js` | `deriveDependencyEdges` |
 | Reviewer briefs — one `idpf-issue-reviewer` request per member | `.claude/scripts/shared/lib/issue-reviewer-brief.js` | `planIssueReviewerDispatch` |
 | Reply validation — a reply enters the roster only once validated | `.claude/scripts/shared/lib/review-roster.js` | `memberFromReply` (one reply), `collectMembers` (a batch) |
 | Verdict label — the label the Step 3b verdict event carries, or none | `.claude/scripts/shared/lib/review-roster.js` | `verdictEventLabel` |

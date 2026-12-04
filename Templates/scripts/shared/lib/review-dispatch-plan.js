@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description Plan a concurrent multi-issue /review-issue run. Exports planDispatch(), nextDispatches(), decideTestPlanHold(), planResolvePhase(). Pure: takes each member's review-preamble.js envelope and returns the parent-handled members (PRD before its test plan), the deduplicated dispatch queue with epic children ahead of their epic, the cap-bounded groups and the run mode; planResolvePhase() returns the deferred resolve phase once every member has settled (#3808).
  * @checksum sha256:placeholder
  *

@@ -1,5 +1,5 @@
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  *
  * Living Style Guide showcase server (#2430, Story 1.1).
  *
@@ -32,9 +32,10 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { pipeline } = require('stream');
 const lib = require('./lib/local-server.js');
 // Shared request-safety primitives (#2468) — one implementation, both servers.
-const { resolveSafe, resolveSafeReal, isLoopbackHost } = lib;
+const { resolveSafe, openVerified, isLoopbackHost } = lib;
 
 const DEFAULT_BUNDLE_DIR = 'Design-System/showcase';
 const DEFAULT_DECISIONS = 'Design-System/showcase/decisions.json';
@@ -184,26 +185,29 @@ function contentTypeFor(filePath) {
 // produced two vulnerable call sites.
 
 function serveStatic(bundleDir, req, res) {
-  // Lexical containment, then the real path (#4079): fs.stat and
-  // createReadStream below follow links, so a link inside the bundle that
-  // leaves it gets the same 400 a traversal does.
+  // Lexical containment first (#2468); then the file is opened ONCE and the
+  // descriptor proven to live inside the bundle (#4079, #4098). Serving from
+  // that descriptor, never re-opening by path, means neither a static link
+  // that leaves the bundle nor one swapped in after a check can be served.
   const filePath = resolveSafe(bundleDir, req.url || '/');
-  if (!filePath || !resolveSafeReal(bundleDir, req.url || '/')) {
+  const opened = filePath ? openVerified(bundleDir, filePath) : { error: 'outside' };
+  if (opened.error === 'outside') {
     res.statusCode = 400;
     res.end('400 Bad Request');
     return;
   }
-  fs.stat(filePath, (err, stat) => {
-    if (err || !stat.isFile()) {
-      res.statusCode = 404;
-      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      res.end('404 Not Found: ' + (req.url || '/'));
-      return;
-    }
-    res.statusCode = 200;
-    res.setHeader('Content-Type', contentTypeFor(filePath));
-    fs.createReadStream(filePath).pipe(res);
-  });
+  if (opened.error || !opened.stat.isFile()) {
+    if (!opened.error) fs.closeSync(opened.fd);
+    res.statusCode = 404;
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.end('404 Not Found: ' + (req.url || '/'));
+    return;
+  }
+  res.statusCode = 200;
+  res.setHeader('Content-Type', contentTypeFor(filePath));
+  // pipeline destroys the read stream (closing the descriptor) when the
+  // client goes away mid-response, not only when the file is fully read.
+  pipeline(fs.createReadStream(null, { fd: opened.fd, autoClose: true }), res, () => {});
 }
 
 // ─── Request body reader (bounded) ────────────────────────────────────────

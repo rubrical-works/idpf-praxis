@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * @description Collects development statistics from git history using config-driven
  *   metric definitions. Returns structured JSON for the /idpf-stats command to render.
  * @checksum sha256:placeholder
@@ -13,6 +13,15 @@
 // Spawns bounded via lib/exec.js (#2469) — aliased to the original names
 // so call sites are unchanged.
 const { execTimed: execSync, execFileTimed } = require('./lib/exec.js');
+
+// gh.js ships only with enableGitHubWorkflow and this script may ship without it,
+// so the implementer guard (#4090, #4109) is loaded at call time and skipped
+// where gh.js is absent.
+function guardGhArgs(args, opts) {
+  let guard;
+  try { guard = require('./lib/gh.js').guardGhArgs; } catch (err) { if (err && err.code === 'MODULE_NOT_FOUND') return; throw err; }
+  guard(args, opts);
+}
 const path = require('path');
 const fs = require('fs');
 
@@ -788,6 +797,7 @@ function median(nums) {
 /** Run a gh command, mirroring runGit's { ok, output, error } shape. */
 function runGh(args, cwd) {
   try {
+    guardGhArgs(args, { cwd, spawnFns: [execFileTimed], source: 'stats-collect.js' });
     const result = execFileTimed('gh', args, {
       cwd, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], shell: false
     });
@@ -894,9 +904,13 @@ function collectTimeToRestoreProxy(bugIssues) {
   return { value: { medianHours: round2(median(hours)), sampled: closed.length, isProxy: true }, reason: null };
 }
 
-/** Place a value in a published DORA tier. Null when there is nothing to place. */
+/**
+ * Place a value in a published DORA tier. Null when there is nothing to place:
+ * null, NaN and ±Infinity are never measurements, and a non-finite value would
+ * otherwise fall through to Low (or reach Elite on the minPerWeek walk) (#4236).
+ */
 function placeInTier(value, tierBlock, key) {
-  if (value == null || !tierBlock) return null;
+  if (!Number.isFinite(value) || !tierBlock) return null;
   for (const name of ['elite', 'high', 'medium', 'low']) {
     const tier = tierBlock[name];
     if (!tier) continue;
@@ -964,7 +978,16 @@ function computeTrailingBaseline(cwd, config, until) {
  * derived from issue labels and timestamps, not from deployment telemetry.
  */
 function collectDora(opts) {
-  const { since, until, cwd, config, bugIssues } = opts;
+  const { since, until, cwd, config } = opts;
+  // The proxies compare createdAt against a tag's Date and subtract closedAt -
+  // createdAt. An ISO string — what `gh --json createdAt,closedAt` returns —
+  // compares false and subtracts to NaN with no error, so every timestamp is
+  // normalized to a Date here, whatever the caller passed (#4237).
+  const bugIssues = opts.bugIssues && opts.bugIssues.map((i) => ({
+    ...i,
+    createdAt: new Date(i.createdAt),
+    closedAt: i.closedAt ? new Date(i.closedAt) : null
+  }));
   const unavailable = {};
 
   const tagResult = collectTags(cwd);
@@ -1002,35 +1025,108 @@ function collectDora(opts) {
   };
 }
 
+/**
+ * Bug issues created in the range, with `createdAt`/`closedAt` as Dates (#4237).
+ *
+ * `gh` returns ISO strings; the proxies compare and subtract timestamps, so they
+ * are converted here (collectDora normalizes again for any other caller). A failed `gh`
+ * call returns `issues: null` with its error — the proxies then report "issue
+ * data unavailable" instead of a rate of zero.
+ *
+ * The search window is the same local-offset ISO pair the git queries use
+ * (`created:<since>..<until>`), not date-only bounds: GitHub does not evaluate a
+ * date-only qualifier in the user's zone, so boundary bugs would land in a
+ * different window from the commits and tags they are scored against.
+ *
+ * `gh issue list` has no pagination, so a result that reaches
+ * BUG_ISSUE_LIMIT may be truncated; it is reported as unavailable rather than
+ * scored as a short count.
+ */
+const BUG_ISSUE_LIMIT = 1000;
+
+function collectBugIssues(cwd, since, until) {
+  const res = runGh([
+    'issue', 'list', '--label', 'bug', '--state', 'all', '--limit', String(BUG_ISSUE_LIMIT),
+    '--search', 'created:' + since + '..' + until,
+    '--json', 'number,createdAt,closedAt'
+  ], cwd);
+  if (!res.ok) return { issues: null, reason: res.error };
+  try {
+    const raw = JSON.parse(res.output || '[]');
+    if (raw.length >= BUG_ISSUE_LIMIT) {
+      return {
+        issues: null,
+        reason: 'gh issue list returned ' + raw.length + ' bug issues, the fetch limit — result may be truncated'
+      };
+    }
+    const issues = raw.map((i) => ({
+      number: i.number,
+      createdAt: new Date(i.createdAt),
+      closedAt: i.closedAt ? new Date(i.closedAt) : null
+    }));
+    return { issues, reason: null };
+  } catch (e) {
+    return { issues: null, reason: 'gh issue list returned unparseable JSON: ' + e.message };
+  }
+}
+
 // ─── CLI entry point ────────────────────────────────────────────
 
-if (require.main === module) {
-  const args = process.argv.slice(2);
-  const opts = parseArgs(args);
+/**
+ * One repository's DORA block and trailing baseline (#4237). A failed bug-issue
+ * query is recorded as `dora.unavailable.bugIssues`, beside the proxies' own
+ * "issue data unavailable" reasons.
+ */
+function collectRepoDora(cwd, since, until, config) {
+  const bugs = collectBugIssues(cwd, since, until);
+  const dora = collectDora({ since, until, cwd, config, bugIssues: bugs.issues });
+  if (bugs.reason) dora.unavailable.bugIssues = bugs.reason;
+  return { dora, baseline: computeTrailingBaseline(cwd, config, until) };
+}
 
+/**
+ * Build the JSON the CLI prints, with `dora` (collectDora's block) and
+ * `baseline` (computeTrailingBaseline's { value, reason }) in it, so the
+ * renderer reads them rather than calling the functions (#4237).
+ *
+ * Single-repo mode carries both at the top level. Multi-repo mode carries them
+ * on each `perRepo` entry and not on `aggregate`: DORA and the baseline describe
+ * one repository's releases and history, and no aggregate of them is defined.
+ */
+function runCli(args) {
+  const opts = parseArgs(args);
+  const config = loadStatsConfig();
+
+  let repos = null;
   if (opts.repos !== undefined || opts.useCache || opts.reposEdit) {
-    // Multi-repo mode
-    let repos = opts.repos || [];
+    repos = opts.repos || [];
     if (opts.useCache || (repos.length === 0 && !opts.reposEdit)) {
       repos = readRepoCache();
     }
     if (repos.length > 0) {
       writeRepoCache(repos);
     }
-    const result = collectMultiRepo({ since: opts.since, until: opts.until, repos });
-    process.stdout.write(JSON.stringify(result, null, 2) + '\n');
   } else {
     // Auto-detect: if idpf-stats/repos.json exists, use it for multi-repo mode
     const autoRepos = readRepoCache();
-    if (autoRepos.length > 0) {
-      const result = collectMultiRepo({ since: opts.since, until: opts.until, repos: autoRepos });
-      process.stdout.write(JSON.stringify(result, null, 2) + '\n');
-    } else {
-      // Single-repo mode
-      const result = collectMetrics(opts);
-      process.stdout.write(JSON.stringify(result, null, 2) + '\n');
-    }
+    if (autoRepos.length > 0) repos = autoRepos;
   }
+
+  if (repos) {
+    const result = collectMultiRepo({ since: opts.since, until: opts.until, repos });
+    for (const repo of result.perRepo) {
+      Object.assign(repo, collectRepoDora(repo.dir, opts.since, opts.until, config));
+    }
+    return result;
+  }
+
+  // Single-repo mode
+  const result = collectMetrics(opts);
+  return Object.assign(result, collectRepoDora(opts.cwd, opts.since, opts.until, config));
+}
+
+if (require.main === module) {
+  process.stdout.write(JSON.stringify(runCli(process.argv.slice(2)), null, 2) + '\n');
 }
 
 module.exports = {
@@ -1046,5 +1142,7 @@ module.exports = {
   loadStatsConfig, runGh, collectTags, collectDeploymentFrequency, collectLeadTime,
   collectChangeFailureProxy, collectTimeToRestoreProxy, placeInTier,
   computeTrailingBaseline, collectDora, median,
+  // #4237 — the CLI's JSON, with DORA and the baseline in it.
+  collectBugIssues, collectRepoDora, runCli, BUG_ISSUE_LIMIT,
   STATS_DIR, OLD_CACHE_PATH
 };

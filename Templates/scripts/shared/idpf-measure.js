@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  * idpf-measure.js
  *
  * CLI for `/idpf-measure` (#2794). Binds the three helpers together:
@@ -11,7 +11,8 @@
  *
  * Modes are mutually exclusive and each returns a JSON envelope:
  *   --start   calibrate, reset the log, write the marker, wire the tap
- *   --stop    disarm, unwire, print the report
+ *   --stop    disarm, unwire, print the report; the calibrated spawn cost is
+ *             appended to the retained log so a later --report keeps it (#4060)
  *   --report  print the report, mutating NOTHING, so a long --nonstop run can
  *             be inspected mid-flight
  *
@@ -26,7 +27,7 @@ const fs = require('fs');
 
 const marker = require('./lib/measure-marker.js');
 const wiring = require('./lib/measure-wiring.js');
-const { parseLog, analyze, formatReport } = require('./lib/measure-report.js');
+const { parseLog, analyze, formatReport, recordedSpawnMs, spawnRecordLine } = require('./lib/measure-report.js');
 const tap = require('../../hooks/measure-tap.js');
 
 const MODES = ['--start', '--stop', '--report', '--reset', '--schema'];
@@ -80,7 +81,34 @@ function readAnalysis(root, spawnMs, markerPresent, sessionId) {
   } catch (_) {
     raw = '';
   }
-  return analyze(parseLog(raw), { spawnMs, markerPresent, sessionId });
+  // With no marker, the calibration --stop recorded in the retained log (#4060).
+  // A log without one leaves spawnMs undefined, and analyze() reports fallback.
+  const recorded = typeof spawnMs === 'number' ? null : recordedSpawnMs(raw);
+  const effective = recorded === null ? spawnMs : recorded;
+  return analyze(parseLog(raw), { spawnMs: effective, markerPresent, sessionId });
+}
+
+/**
+ * Keep the calibrated spawn cost with the retained log before --stop removes
+ * the marker, its only other home (#4060). A failed append is returned, not
+ * thrown: the disarm still has to happen, and the warning says what was lost.
+ */
+function recordSpawnMs(root, spawnMs) {
+  const p = logPath(root);
+  try {
+    let lead = '';
+    try {
+      const existing = fs.readFileSync(p, 'utf8');
+      // A torn last line must not swallow the record into it.
+      if (existing && !existing.endsWith('\n')) lead = '\n';
+    } catch (_) {
+      // No log yet: the record starts it.
+    }
+    fs.appendFileSync(p, lead + spawnRecordLine(spawnMs));
+    return null;
+  } catch (e) {
+    return e.message;
+  }
 }
 
 function run(argv, opts) {
@@ -366,6 +394,15 @@ function run(argv, opts) {
     sessionId
   );
   const restored = wiring.unwire(root, stored.settings || {});
+  if (typeof m.spawnMs === 'number') {
+    const lost = recordSpawnMs(root, m.spawnMs);
+    if (lost) {
+      warnings.push(
+        `The calibrated spawn cost could not be kept with the retained log (${lost}), `
+        + 'so a later --report will use the fallback constant.'
+      );
+    }
+  }
   const removal = marker.removeMarker(root, { env });
 
   if (!removal.removed && removal.reason === 'foreign') {

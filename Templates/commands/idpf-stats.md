@@ -1,5 +1,5 @@
 ---
-version: "v0.125.0"
+version: "v0.126.0"
 description: Generate an IDPF session statistics report with development velocity metrics.
 argument-hint: "[--daily-log [prose]] [--today] [--date YYYY-MM-DD] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--repos /path/a,/path/b] [--repos-edit] [--save] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -71,7 +71,8 @@ Parse JSON output. Script handles: timezone-aware parsing (local, never UTC), gi
 
 **Auto-detection:** If no `--repos` flag but `<framework_root>/idpf-stats/repos.json` exists, auto-load and run multi-repo. It is the persistent source of truth, and resolves under the **hub** root when deployed — so every project sharing a hub shares this cache.
 
-**Multi-repo output shape:** `{ aggregate, perRepo, warnings }`. `aggregate` matches single-repo shape; `perRepo` is per-directory results; `warnings` lists skipped non-git dirs.
+**DORA and trailing baseline are in the output (#4237).** Each repository's result carries `dora` (`measured`, `proxies`, `tierPlacement`, `tierSource`, `unavailable`) and `baseline` (`{ value, reason }`). The script fetches the repo's in-range `bug` issues via `gh` itself; a failed query, or one hitting the 1000-issue fetch limit (possibly truncated), is recorded as `dora.unavailable.bugIssues`. Steps 3b and 3b-i read these fields and never call `collectDora()` or `computeTrailingBaseline()`.
+**Multi-repo output shape:** `{ aggregate, perRepo, warnings }`. `aggregate` matches single-repo shape minus `dora`/`baseline` (per-repo only; no aggregate defined); `perRepo` is per-directory results, each with its own `dora` and `baseline`; `warnings` lists skipped non-git dirs.
 
 **Script fails:** report error and STOP.
 **No commits:** `volume.commits: 0` → skip to Step 4 (empty report).
@@ -231,21 +232,22 @@ Velocity Assessment
 │ Issues/hour      │ ~{N}   │ 🟢/🟡/🔴  │
 └──────────────────┴────────┴────────────┘
 Deviation from this repository's trailing baseline: {N}x the median of {activeDays} active
-day(s) over the last {windowDays} days (`computeTrailingBaseline()`)
+day(s) over the last {windowDays} days (from `baseline.value`)
 Assumptions: {commits median} commits/hr, {lines median} lines/hr, {issues median} issues/hr
 Population: {population}   Source: {source}
 ```
 
+**The baseline comes from the collector's JSON.** Read `baseline` from the Step 1 output (multi-repo: each `perRepo[].baseline`, one line per repo); `baseline.value` holds `medianCommitsPerActiveDay`, `activeDays`, `windowDays`. Do not call `computeTrailingBaseline()`.
 Ratings: 🟢 above `high`, 🟡 between `low` and `high`, 🔴 below `low`.
 
 **Assumptions disclosure is mandatory, and satisfiable since #2676.** Show each benchmark's `median`, `population` and `source` — all three ship in `stats-config.json` and return on `assessVelocity()`'s `benchmarks` key. Before #2676 the rule demanded a source that existed nowhere.
 **Where a set is `validated: false`, say so.** The three throughput bands are unvalidated internal heuristics with no published citation; presenting them as "median human benchmarks" stated as fact was the defect removed. A labeled heuristic is usable with scepticism; an uncited one is not.
 **The "~Nx typical developer velocity" line is gone and must not return.** It divided this repository's rates by an uncited median and reported the quotient as a fact about developers. The replacement compares against **this repository's own** trailing history. `assessVelocity()` no longer returns `multiplier`; a test asserts its absence.
-**Insufficient history reports not-collected, never 0.** Fewer active days than `baseline.minDataPoints` → `computeTrailingBaseline()` returns `null` with a reason; render the reason. A median over two days is not a baseline.
+**Insufficient history reports not-collected, never 0.** Fewer active days than `baseline.minDataPoints` (`stats-config.json`) → the output's `baseline.value` is `null` with a `baseline.reason`; render the reason. A median over two days is not a baseline.
 
 ### Step 3b-i: DORA Metrics (#2676)
 **Trigger:** always attempted; each metric renders its own not-collected reason when absent.
-Call `collectDora()` from `stats-collect.js` → `measured`, `proxies`, `tierPlacement`, `tierSource`, `unavailable`. Render deployment frequency, lead time, change failure rate ‡ and time to restore ‡ with their tier, and head the table with `tierSource.source` + `reportYear`.
+Read `dora` from the Step 1 output (multi-repo: each `perRepo[].dora`, one table per repo) → `measured`, `proxies`, `tierPlacement`, `tierSource`, `unavailable`. Do not call `collectDora()`: the collector already fetched the `bug` issues and normalized their timestamps. Render deployment frequency, lead time, change failure rate ‡ and time to restore ‡ with their tier, and head the table with `tierSource.source` + `reportYear`.
 **The two proxies must be labeled wherever they appear (‡).** Change failure rate and time to restore derive from issue labels and timestamps, not deployment telemetry. They arrive under `proxies` rather than `measured` and each carries `isProxy: true` — render the marker. A proxy shown as measured invites a tier comparison the data does not support.
 **Attribution rule for both proxies.** A `bug` issue attributes to the **most recent release tag preceding its `createdAt`**. Issues predating the first tag in range are **excluded**, not attributed to it — attributing them would blame the first release for every bug that already existed.
 **Never render a missing metric as 0.** Every `unavailable` entry carries a reason; show it in place of the value. "No releases in range" is not a deployment frequency of zero, and rendering it as zero places the repo in the Low tier on a measurement that never happened.

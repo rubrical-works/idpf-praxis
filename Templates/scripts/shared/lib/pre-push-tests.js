@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  *
  * The pre-push test run (#3973): the tests covering every file a push would
  * publish, run locally before the push. One implementation for `/done` Step 0
@@ -200,6 +200,9 @@ function runPrePushTests({
 
   const plan = testRunner.sweepInvocations({
     suites: resolved.suites, sweepScope: resolved.sweepScope, changedFiles: files, selections, source: resolved.source, platform,
+    // #4114: a push launched inside a .tmp-wt-* worktree has it as its root;
+    // only a root launch appends the suites' worktreeExclude.
+    excludeWorktrees: !testRunner.isWorktreePath(path.resolve(root)),
   });
 
   const runs = [];

@@ -1,5 +1,5 @@
 /**
- * @framework-script 0.125.0
+ * @framework-script 0.126.0
  *
  * Static file server for /mockups --serve, built on http-server (#3023).
  *

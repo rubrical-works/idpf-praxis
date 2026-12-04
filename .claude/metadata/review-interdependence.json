@@ -19,7 +19,7 @@
     },
     "ordering": {
       "enabled": true,
-      "description": "Detect ordering dependencies (issue A should precede issue B)",
+      "description": "Detect ordering dependencies (issue A should precede issue B) between issues that share a declared Files to modify path; shared prose words or files named only in the text no longer relate a pair (#4199)",
       "signals": [
         "Refactor/restructure before feature addition",
         "Schema/model changes before dependent features",
