@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.126.0
+ * @framework-script 0.127.0
  * depends-on.js — Parse a sub-issue body's `**Depends on:** #N, #M` line into
  * dependency edges (#3127, PRD Concurrent-Work Story 1.10)
  *
@@ -14,7 +14,11 @@
  * every line says `none`.
  *
  * The line's value is `none` or a comma-separated list of `#N` references.
- * A parenthetical note on an entry is ignored (`#12 (shares helpers)`).
+ * A parenthetical note on an entry is ignored (`#12 (shares helpers)`),
+ * nested parentheses included (#4278), and so is prose after the list's
+ * first sentence break (`#12 (note). Until #12 lands, …`) — except that an
+ * issue the prose names and the list does not is an invalid entry
+ * (`named only in prose`), so it is reported rather than dropped.
  *
  * One hard rule: an entry that cannot be read as a valid member dependency —
  * malformed (`#abc`, `Story 1.1`, a bare `3126`), a self-reference, or a
@@ -55,13 +59,115 @@ const REF_RE = /^#([1-9]\d*)$/;
 const NUMBER_REF_RE = /(^|[^\w/&#])#[1-9]\d*\b/;
 
 /**
- * Whether a value says `none` (a parenthetical note ignored).
+ * A value with its parenthetical notes removed (#4278). Parentheses are
+ * matched by depth, so a note holding its own — `(whose `(default)` marker
+ * changes)` — goes whole; a single-pass `\([^)]*\)` stopped at the inner `)`
+ * and left the rest on the entry. A `(` never closed is not a note: it and
+ * what follows are kept, so the entry still reads as malformed.
+ *
+ * @param {string} value
+ * @returns {string}
+ */
+function stripNotes(value) {
+  const s = String(value);
+  let out = '';
+  let depth = 0;
+  let openAt = -1;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '(') {
+      if (depth === 0) openAt = i;
+      depth++;
+    } else if (ch === ')' && depth > 0) {
+      depth--;
+    } else if (depth === 0) {
+      out += ch;
+    }
+  }
+  return depth > 0 ? out + s.slice(openAt) : out;
+}
+
+/**
+ * The dependency list a line's value declares (#4278): its notes stripped,
+ * then cut at the first sentence break — a `.` before whitespace or the end.
+ * What follows is prose (`#12 (note). Until #12 lands, …`), and split on
+ * commas it became malformed entries. A `.` inside a word (`Story 1.1`) is
+ * no break, so such an entry is still read, and rejected.
+ *
+ * @param {string} value
+ * @returns {string}
+ */
+function dependencyList(value) {
+  return splitDependencyValue(value).list;
+}
+
+/**
+ * The value split at its first sentence break: the list, and the prose after
+ * it (notes stripped from both). The prose is never read as entries, but an
+ * issue it names is reported (see proseRefs), never dropped silently.
+ *
+ * @param {string} value
+ * @returns {{list: string, prose: string}}
+ */
+function splitDependencyValue(value) {
+  const stripped = stripNotes(value);
+  const m = stripped.match(/\.(?=\s|$)/);
+  if (!m) return { list: stripped.trim(), prose: '' };
+  return { list: stripped.slice(0, m.index).trim(), prose: stripped.slice(m.index + 1).trim() };
+}
+
+/**
+ * The offset in a raw value of the list's first sentence break (#4287): the
+ * `.` splitDependencyValue ends the list at, found outside notes with
+ * stripNotes's depth walk, so a `.` inside `(see v1.2. later)` is no break.
+ * A `(` never closed is not a note, as in stripNotes: what follows it is
+ * still searched. -1 when there is no break.
+ *
+ * @param {string} value
+ * @returns {number}
+ */
+function listBreakOffset(value) {
+  const s = String(value);
+  let depth = 0;
+  let openAt = -1;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '(') {
+      if (depth === 0) openAt = i;
+      depth++;
+    } else if (ch === ')' && depth > 0) {
+      depth--;
+    } else if (depth === 0 && ch === '.' && /^(\s|$)/.test(s.slice(i + 1, i + 2))) {
+      return i;
+    }
+  }
+  if (depth > 0) {
+    const rest = s.slice(openAt).search(/\.(?=\s|$)/);
+    if (rest >= 0) return openAt + rest;
+  }
+  return -1;
+}
+
+/** Every `#N` in prose, in order, once each; `#200` is never read as `#20`. */
+const PROSE_REF_RE = /(?:^|[^\w/&#])#([1-9]\d*)(?![\w])/g;
+
+function proseRefs(prose) {
+  const out = [];
+  for (const m of String(prose).matchAll(PROSE_REF_RE)) {
+    const n = Number(m[1]);
+    if (!out.includes(n)) out.push(n);
+  }
+  return out;
+}
+
+/**
+ * Whether a value says `none` (notes and trailing prose ignored).
  *
  * @param {string} value
  * @returns {boolean}
  */
 function isNoneValue(value) {
-  return /^none$/i.test(String(value).replace(/\([^)]*\)/g, '').trim());
+  return /^none$/i.test(dependencyList(value));
 }
 
 /**
@@ -162,8 +268,15 @@ function parseDependsOn(body, opts = {}) {
   const label = opts.self ? `#${opts.self}` : 'this issue';
   let allNone = true;
   for (const { kind, value: rawValue } of found) {
-    const value = rawValue.replace(/\([^)]*\)/g, '').trim();
-    if (/^none$/i.test(value)) continue;
+    const { list: value, prose } = splitDependencyValue(rawValue);
+    const isNone = /^none$/i.test(value);
+    const entries = isNone || value === '' ? [] : value.split(',').map((raw) => raw.trim());
+    // #4278: an issue the prose after the list names, and the list does not,
+    // may be a dependency written as a sentence. It is reported, never read
+    // as an edge and never dropped silently.
+    const listed = entries.map((e) => (e.match(REF_RE) || [])[1]).filter(Boolean).map(Number);
+    const unlisted = proseRefs(prose).filter((n) => !listed.includes(n) && n !== opts.self);
+    if (isNone && unlisted.length === 0) continue;
     allNone = false;
 
     const reject = (entry, reason) => {
@@ -171,13 +284,9 @@ function parseDependsOn(body, opts = {}) {
       result.warnings.push(`${label}: ${kind} entry ${JSON.stringify(entry)} is ${reason} — no edge recorded; not treated as satisfied.`);
     };
 
-    if (value === '') {
-      reject('', 'empty');
-      continue;
-    }
+    if (value === '') reject('', 'empty');
 
-    for (const raw of value.split(',')) {
-      const entry = raw.trim();
+    for (const entry of entries) {
       const ref = entry.match(REF_RE);
       if (!ref) { reject(entry, 'malformed'); continue; }
       const n = Number(ref[1]);
@@ -185,6 +294,7 @@ function parseDependsOn(body, opts = {}) {
       if (members && !members.has(n)) { reject(entry, 'non-member'); continue; }
       if (!result.edges.includes(n)) result.edges.push(n);
     }
+    for (const n of unlisted) reject(`#${n}`, 'named only in prose');
   }
   result.none = allNone;
   return result;
@@ -204,23 +314,103 @@ function isSatisfied(parsed, done) {
   return parsed.edges.every((n) => done.has(n));
 }
 
+/** The issue number an unreadable entry starts with (`#12 whose …`), if any. */
+const LEADING_REF_RE = /^#([1-9]\d*)(?![\w])/;
+
+/**
+ * The numbers a member must be ORDERED after (#4278): its edges, plus the
+ * number leading each malformed entry (`#12 whose marker changes`), its own
+ * excepted. Those entries stay in `invalid`, so the member is never treated
+ * as satisfied; this only keeps it from running ahead of what they name.
+ * buildGraph and topo-order.js both read edges through this, so they agree.
+ *
+ * @param {{edges: number[], invalid: Array<{entry: string, reason: string}>}} parsed
+ * @param {number} [self]
+ * @returns {number[]}
+ */
+function orderingEdges(parsed, self) {
+  const named = parsed.invalid
+    .filter((i) => i.reason === 'malformed')
+    .map((i) => (i.entry.match(LEADING_REF_RE) || [])[1])
+    .filter(Boolean)
+    .map(Number)
+    .filter((n) => n !== self);
+  return [...new Set([...parsed.edges, ...named])];
+}
+
+/**
+ * The numbers the prose after a member's list names (#4278): its
+ * `named only in prose` entries. Prose does not say which way a dependency
+ * runs (`#C depends on this issue`), so these are SOFT ordering edges —
+ * applied through addSoftEdges, which skips one that would close a cycle.
+ *
+ * @param {{invalid: Array<{entry: string, reason: string}>}} parsed
+ * @returns {number[]}
+ */
+function proseEdges(parsed) {
+  return parsed.invalid
+    .filter((i) => i.reason === 'named only in prose')
+    .map((i) => Number(i.entry.slice(1)));
+}
+
+/**
+ * Add soft ordering edges to a graph, in member order, skipping any whose
+ * target is not in the graph and any that would close a cycle with the edges
+ * already there. A skipped edge is warned, naming both members.
+ *
+ * @param {Object<number, number[]>} edges - mutated
+ * @param {Array<[number, number[]]>} soft - [member, targets] pairs
+ * @returns {string[]} warnings
+ */
+function addSoftEdges(edges, soft) {
+  const reaches = (from, to) => {
+    const seen = new Set();
+    const stack = [from];
+    while (stack.length > 0) {
+      const n = stack.pop();
+      if (n === to) return true;
+      if (seen.has(n)) continue;
+      seen.add(n);
+      stack.push(...(edges[n] || []));
+    }
+    return false;
+  };
+  const warnings = [];
+  for (const [n, targets] of soft) {
+    for (const t of targets) {
+      if (!(t in edges) || edges[n].includes(t)) continue;
+      if (reaches(t, n)) {
+        warnings.push(`#${n}: ordering it after #${t}, which its Depends on prose names, would form a cycle — not applied; #${n} stays unresolved.`);
+        continue;
+      }
+      edges[n].push(t);
+    }
+  }
+  return warnings;
+}
+
 /**
  * Parse every member against the set's own numbers.
  *
  * @param {Array<{number: number, body: string}>} members
  * @returns {{edges: Object<number, number[]>, invalid: Object<number, Array>, warnings: string[]}}
- *   `invalid` carries only members that have invalid entries.
+ *   `invalid` carries only members that have invalid entries. `edges` are
+ *   ordering edges (orderingEdges, then proseEdges through addSoftEdges),
+ *   restricted to the set — the edges topo-order.js orders by.
  */
 function buildGraph(members) {
   const graph = { edges: {}, invalid: {}, warnings: [] };
   if (!Array.isArray(members)) return graph;
   const numbers = members.map((m) => m.number);
+  const soft = [];
   for (const m of members) {
     const parsed = parseDependsOn(m.body, { self: m.number, members: numbers });
-    graph.edges[m.number] = parsed.edges;
+    graph.edges[m.number] = orderingEdges(parsed, m.number).filter((n) => numbers.includes(n));
+    soft.push([m.number, proseEdges(parsed)]);
     if (parsed.invalid.length > 0) graph.invalid[m.number] = parsed.invalid;
     graph.warnings.push(...parsed.warnings);
   }
+  graph.warnings.push(...addSoftEdges(graph.edges, soft));
   return graph;
 }
 
@@ -407,9 +597,16 @@ function applyDependsOn(body, numbers) {
   if (target) {
     const cr = lines[target.index].endsWith('\r') ? '\r' : '';
     const current = lines[target.index].replace(/\s+$/, '');
-    const written = /^none$/i.test(target.value.replace(/\([^)]*\)/g, '').trim())
+    const entries = fresh.map((n) => `#${n}`).join(', ');
+    // The new numbers go where parseDependsOn reads the list: before its
+    // first sentence break (#4287). Appended after prose, they read as prose.
+    const brk = listBreakOffset(target.value);
+    const at = brk < 0 ? -1 : lines[target.index].replace(/\r$/, '').length - target.value.length + brk;
+    const written = isNoneValue(target.value)
       ? target.prefix + formatDependsOnLine(fresh)
-      : `${current}, ${fresh.map((n) => `#${n}`).join(', ')}`;
+      : at >= 0
+        ? `${current.slice(0, at)}, ${entries}${current.slice(at)}`
+        : `${current}, ${entries}`;
     return [...lines.slice(0, target.index), written + cr, ...lines.slice(target.index + 1)].join('\n');
   }
   const line = formatDependsOnLine(fresh);
@@ -464,6 +661,9 @@ module.exports = {
   parseDependsOn,
   isSatisfied,
   buildGraph,
+  orderingEdges,
+  proseEdges,
+  addSoftEdges,
   commitDependencyEdges,
   resolveDefaultRef,
   readUnmergedRefCommits,

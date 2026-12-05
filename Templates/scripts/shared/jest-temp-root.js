@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.126.0
+ * @framework-script 0.127.0
  *
  * Jest per-run temp root (#4224): a test run leaves the OS temp directory as
  * it found it.
@@ -11,6 +11,8 @@
  * `os.tmpdir()` inside that root: fixture directories and the caches of nested
  * Jest runs land there, and teardown removes the root with everything in it.
  * Jest runs globalTeardown after a failing run too, so the root goes either way.
+ * A root a process a test started still holds after the retries is left
+ * behind with a warning naming it, never a failed run (#4279).
  *
  * The top-level run's own cache is not moved: Jest resolves its default
  * `cacheDirectory` while reading the config, before globalSetup runs, so that
@@ -26,7 +28,8 @@
  * down. A run recorded by another process — the parent of a nested Jest run,
  * whose environment the child inherits — is left alone, and the child sets up
  * its own root inside the parent's. A project with its own globalSetup calls
- * `setup()` and `teardown()` from it instead.
+ * `setup()` and `teardown()` from it instead; `teardown()` writes the
+ * left-behind warning to stderr itself and returns the path as `leftBehind`.
  *
  * Node built-ins only: deployed to projects, run from the hub.
  */
@@ -66,20 +69,29 @@ function setup({ env = process.env, tmpdir = os.tmpdir() } = {}) {
 }
 
 /**
- * Restore the temp variables setup replaced and remove the root. Without a
- * recorded run, or with a recorded root that is not a per-run directory, it
- * changes nothing.
- * @param {{env?: object}} [opts]
- * @returns {{removed: string|null}}
- */
-/**
  * Retried removal: on Windows a worker or child still exiting can hold a handle
  * under the root for a moment (EBUSY, EPERM, ENOTEMPTY), and one transient
  * failure must not fail an otherwise passing run.
  */
-const RM_OPTIONS = Object.freeze({ recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+const RM_OPTIONS = Object.freeze({ recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+/**
+ * Removal errors that mean something still holds a folder under the root
+ * (#4279): after the retries the root is left behind and reported, never
+ * thrown, because the run's own result is already decided.
+ */
+const HELD_CODES = new Set(['EPERM', 'EBUSY', 'ENOTEMPTY']);
 
-function teardown({ env = process.env, rm = fs.rmSync } = {}) {
+/**
+ * Restore the temp variables setup replaced and remove the root. Without a
+ * recorded run, or with a recorded root that is not a per-run directory, it
+ * changes nothing. A root still held after the retries is warned about,
+ * naming it, through `warn` (stderr by default; `null` when the caller reports
+ * it itself) and returned as `leftBehind` with the error; any other removal
+ * error is thrown. The variables are restored either way.
+ * @param {{env?: object, rm?: Function, warn?: Function|null}} [opts]
+ * @returns {{removed: string|null, leftBehind?: string, error?: Error}}
+ */
+function teardown({ env = process.env, rm = fs.rmSync, warn = defaultWarn } = {}) {
   const state = readState(env);
   if (!state || !path.basename(state.root).startsWith(RUN_PREFIX)) return { removed: null };
   for (const key of TEMP_KEYS) {
@@ -87,21 +99,38 @@ function teardown({ env = process.env, rm = fs.rmSync } = {}) {
     else delete env[key];
   }
   delete env[STATE_KEY];
-  rm(state.root, RM_OPTIONS);
+  try {
+    rm(state.root, RM_OPTIONS);
+  } catch (error) {
+    if (!HELD_CODES.has(error.code)) throw error;
+    const out = { removed: null, leftBehind: state.root, error };
+    if (warn) warn(leftBehindWarning(out));
+    return out;
+  }
   return { removed: state.root };
 }
 
 /**
  * The function Jest calls for globalSetup and for globalTeardown: tear down a
  * run this process set up, otherwise set one up.
- * @param {{env?: object, tmpdir?: string}} [opts]
+ * A root left behind at teardown is a warning, never a failed run (#4279).
+ * @param {{env?: object, tmpdir?: string, rm?: Function, warn?: Function}} [opts]
  */
 async function jestEntry(opts = {}) {
   const env = opts.env || process.env;
   const state = readState(env);
-  if (state && state.pid === process.pid) teardown({ env });
+  if (state && state.pid === process.pid) teardown({ env, rm: opts.rm, warn: opts.warn || defaultWarn });
   else setup({ env, tmpdir: opts.tmpdir || os.tmpdir() });
 }
+
+/** The warning for a root teardown could not remove: names it and why. */
+function leftBehindWarning({ leftBehind, error }) {
+  const why = error ? `${error.code || error.name}: ${error.message}` : 'unknown error';
+  return `jest-temp-root: the per-run temp root was left behind (${why}); a process a test started ` +
+    `probably still holds a folder in it. Tests are not affected; delete it once that process ends: ${leftBehind}`;
+}
+
+const defaultWarn = (message) => process.stderr.write(`Warning: ${message}\n`);
 
 /** The value both Jest hooks are given when this helper is wired in. */
 const ENTRY = '<rootDir>/.claude/scripts/shared/jest-temp-root.js';
@@ -123,7 +152,8 @@ const manualLines = () => HOOK_KEYS.map((k) => `${k}: '${ENTRY}'`).join(', ');
 function conflictMessage(file, conflicts) {
   return `${file} already sets ${conflicts.join(' and ')}; it is not overwritten. ` +
     'To keep its own hook and still get a per-run temp root, call this helper\'s setup() from ' +
-    'your globalSetup and teardown() from your globalTeardown (.claude/scripts/shared/jest-temp-root.js).';
+    'your globalSetup and teardown() from your globalTeardown (.claude/scripts/shared/jest-temp-root.js). ' +
+    'A root a running process still holds is left behind with a warning on stderr naming it, not a failed run.';
 }
 
 const manualMessage = (file, why) =>
@@ -231,6 +261,7 @@ module.exports.ENTRY = ENTRY;
 module.exports.jestEntry = jestEntry;
 module.exports.setup = setup;
 module.exports.teardown = teardown;
+module.exports.leftBehindWarning = leftBehindWarning;
 module.exports.RUN_PREFIX = RUN_PREFIX;
 module.exports.STATE_KEY = STATE_KEY;
 module.exports.TEMP_KEYS = TEMP_KEYS;

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.126.0
+ * @framework-script 0.127.0
  *
  * Which other issues' commits a `/done` push would carry (#3640).
  *
@@ -29,6 +29,9 @@
  * The result also carries `sweep` (#3775): the last `/work --nonstop`
  * end-of-run sweep verdict recorded on the branch tracker, with `warn` set when
  * it failed for an issue in the set (`--no-board` skips it: no gh call).
+ *
+ * `set` (#4295) is the issue set `/done` hands to `done-preamble.js --check`:
+ * the push is all or nothing, so the gate covers every issue it publishes.
  *
  * CLI: node push-ride-alongs.js --issues 3640,3641 [--no-board]
  */
@@ -63,13 +66,17 @@ const toIssues = (list) => [...new Set((list || []).map(Number).filter((n) => Nu
  * @param {{ issues: number[], cwd?: string, runGit?: Function }} opts
  * @returns {{ ok: boolean, upstream: boolean, reason?: string, error?: string,
  *   named: Array<{issue, count, shas}>, others: Array<{issue, count, shas}>,
- *   unreferenced: Array<{sha, short, subject}>, hasRideAlongs: boolean }}
+ *   unreferenced: Array<{sha, short, subject}>, set: number[], hasRideAlongs: boolean }}
  *   Commits are oldest first. A commit naming several issues is in each group.
+ *   `set` (#4295) is every issue the push publishes — the named issues in
+ *   argument order, then each other issue with a commit in the range — the
+ *   set `/done` gates as one. An unreferenced commit belongs to no member.
  */
 function groupUnpushedCommits(opts = {}) {
   const runGit = typeof opts.runGit === 'function' ? opts.runGit : defaultRunGit;
   const issues = toIssues(opts.issues);
-  const empty = { named: [], others: [], unreferenced: [], hasRideAlongs: false };
+  // #4295: with no range to read, the set is the named issues alone.
+  const empty = { named: [], others: [], unreferenced: [], set: issues, hasRideAlongs: false };
 
   // A git fault (not a repository, git missing, timeout) is not "no upstream".
   try {
@@ -77,17 +84,37 @@ function groupUnpushedCommits(opts = {}) {
   } catch (e) {
     return { ok: false, upstream: false, error: String((e && e.message) || e).split('\n')[0], ...empty };
   }
+  // The range the push publishes. With no upstream it is the merge-base with
+  // the default branch — the range pre-push-tests.js resolvePushRange tests,
+  // from the same refs (#4295 review) — so every issue whose commits that
+  // push carries is in the set; with no merge-base either, the named issues.
+  let range = RANGE;
+  let upstream = true;
+  let reason;
   try {
     runGit(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], opts.cwd);
   } catch {
-    return { ok: true, upstream: false, reason: 'no-upstream', ...empty };
+    const { DEFAULT_BRANCH_REFS } = require('./pre-push-tests.js');
+    let base = null;
+    for (const ref of DEFAULT_BRANCH_REFS) {
+      try {
+        base = String(runGit(['merge-base', 'HEAD', ref], opts.cwd)).trim() || null;
+      } catch {
+        base = null;
+      }
+      if (base) break;
+    }
+    if (!base) return { ok: true, upstream: false, reason: 'no-upstream', ...empty };
+    range = `${base}..HEAD`;
+    upstream = false;
+    reason = 'merge-base';
   }
 
   let commits;
   const candidates = new Set(issues);
   const confirmed = new Map();
   try {
-    const raw = runGit(['log', RANGE, '--reverse', '--no-merges', '--format=%H%x1f%s%x1f%B%x1e'], opts.cwd);
+    const raw = runGit(['log', range, '--reverse', '--no-merges', '--format=%H%x1f%s%x1f%B%x1e'], opts.cwd);
     commits = String(raw).split('\x1e').map((r) => r.trim()).filter(Boolean).map((r) => {
       const [sha, subject, body] = r.split('\x1f');
       return { sha: sha.trim(), subject, body: body || '' };
@@ -116,7 +143,7 @@ function groupUnpushedCommits(opts = {}) {
       confirmed.set(n, new Set(commits.filter((c) => re.test(c.body)).map((c) => c.sha)));
     }
   } catch (e) {
-    return { ok: false, upstream: true, error: String((e && e.message) || e).split('\n')[0], ...empty };
+    return { ok: false, upstream, ...(reason ? { reason } : {}), error: String((e && e.message) || e).split('\n')[0], ...empty };
   }
 
   const groupFor = (n) => {
@@ -131,12 +158,15 @@ function groupUnpushedCommits(opts = {}) {
   const unreferenced = commits.filter((c) => !referenced.has(c.sha))
     .map((c) => ({ sha: c.sha, short: c.sha.slice(0, 7), subject: c.subject }));
 
-  return { ok: true, upstream: true, named, others, unreferenced, hasRideAlongs: others.length > 0 || unreferenced.length > 0 };
+  // #4295: the set /done gates as one — every issue the push publishes.
+  const set = [...issues, ...others.map((g) => g.issue)];
+  return { ok: true, upstream, ...(reason ? { reason } : {}), named, others, unreferenced, set, hasRideAlongs: others.length > 0 || unreferenced.length > 0 };
 }
 
 /**
- * Add each other issue's title and board status. Only `In review` is
- * completable — an issue in any other status is listed, never offered.
+ * Add each other issue's title and board status, for the report. No subset
+ * is offered for completion (#4295): every member of the set is gated, and
+ * one that is not In review fails the gate for the whole push.
  *
  * @param {object} grouped `groupUnpushedCommits()` result
  * @param {{ runGh?: Function }} [deps]
@@ -154,9 +184,9 @@ function describeRideAlongs(grouped, deps = {}) {
     } catch (e) {
       warnings.push(`#${g.issue}: title and status unreadable — ${String((e && e.message) || e).split('\n')[0]}`);
     }
-    return { ...g, title, status, completable: isInReview(status) };
+    return { ...g, title, status };
   });
-  return { ...grouped, others, completable: others.filter((o) => o.completable).map((o) => o.issue), warnings };
+  return { ...grouped, others, warnings };
 }
 
 /**

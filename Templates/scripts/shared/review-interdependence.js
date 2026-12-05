@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.126.0
+ * @framework-script 0.127.0
  * @description Analyze interdependence between multiple issues.
  * Detects overlap, ordering dependencies, conflicts, and shared criteria
  * using config-driven evaluation dimensions.
@@ -21,7 +21,7 @@ const { parseDeclaredScope, matchesAny } = require('./scope-drift-check.js');
 const { loadConcurrency } = require('./lib/derived-artifacts.js');
 const { resolveIssueType } = require('./lib/issue-type.js');
 // The **Depends on:** parser /work orders by (#3128), reused for Step 3a (#4004).
-const { parseDependsOn } = require('./lib/depends-on.js');
+const { parseDependsOn, orderingEdges, proseEdges, addSoftEdges } = require('./lib/depends-on.js');
 
 const CONFIG_PATH = path.resolve(__dirname, '../../metadata/review-interdependence.json');
 
@@ -556,7 +556,10 @@ function detectDeclaredScopeOrdering(issues, config) {
  * An entry that cannot be read — malformed (`#abc`, `Story 1.1`, a bare
  * number), an empty value or a self-reference — yields no edge and is carried
  * in `unreadable` (#4015): dropping it would make an unreadable dependency
- * look like none, the rule depends-on.js states.
+ * look like none, the rule depends-on.js states. Such an entry still orders
+ * when /work would order by it (#4278): one led by a member's number, or a
+ * member named only in the prose after the list (unless that would close a
+ * cycle), gives an ordering finding whose evidence says which it was.
  *
  * @returns {{ findings: Array<object>, external: Array<{issue: number, dependsOn: number}>, unreadable: Array<{issue: number, entry: string, reason: string}> }}
  */
@@ -566,23 +569,51 @@ function detectDeclaredDependencies(issues, config) {
   const findings = [];
   const external = [];
   const unreadable = [];
+  // #4278: ordering reads the edges /work orders by (topo-order.js): the
+  // list's edges, a malformed entry led by a member (orderingEdges), and a
+  // member named only in the prose after the list (proseEdges) unless that
+  // would close a cycle (addSoftEdges). The entries stay in `unreadable`.
+  const edges = {};
+  const listed = {};
+  const soft = [];
   for (const issue of issues) {
     const parsed = parseDependsOn(issue.body || '', { self: issue.number });
     for (const bad of parsed.invalid) {
       unreadable.push({ issue: issue.number, entry: bad.entry, reason: bad.reason });
     }
     for (const dep of parsed.edges) {
-      if (members.has(dep)) {
-        findings.push({
-          dimension: 'ordering',
-          source: 'declared',
-          issues: [dep, issue.number],
-          severity,
-          evidence: `#${issue.number} declares **Depends on:** #${dep} — #${dep} should precede #${issue.number}`
-        });
-      } else {
-        external.push({ issue: issue.number, dependsOn: dep });
+      if (!members.has(dep)) external.push({ issue: issue.number, dependsOn: dep });
+    }
+    listed[issue.number] = parsed.edges;
+    edges[issue.number] = orderingEdges(parsed, issue.number).filter(n => members.has(n));
+    soft.push([issue.number, proseEdges(parsed).filter(n => members.has(n))]);
+  }
+  const hard = Object.fromEntries(Object.entries(edges).map(([n, deps]) => [n, [...deps]]));
+  // A prose edge skipped because it would close a cycle is said, as /work
+  // warns it (addSoftEdges returns one warning per skip): its unreadable
+  // entry names why it orders nothing.
+  if (addSoftEdges(edges, soft).length > 0) {
+    for (const [n, targets] of soft) {
+      for (const t of targets.filter(d => !edges[n].includes(d))) {
+        const u = unreadable.find(x => x.issue === n && x.entry === `#${t}` && x.reason === 'named only in prose');
+        if (u) u.reason = `named only in prose — ordering #${n} after it would form a cycle, so it is not applied`;
       }
+    }
+  }
+  for (const issue of issues) {
+    for (const dep of edges[issue.number]) {
+      const how = listed[issue.number].includes(dep)
+        ? `declares **Depends on:** #${dep}`
+        : hard[issue.number].includes(dep)
+          ? `declares **Depends on:** #${dep} in an unreadable entry`
+          : `names #${dep} in the prose of its **Depends on:** line`;
+      findings.push({
+        dimension: 'ordering',
+        source: 'declared',
+        issues: [dep, issue.number],
+        severity,
+        evidence: `#${issue.number} ${how} — #${dep} should precede #${issue.number}`
+      });
     }
   }
   return { findings, external, unreadable };

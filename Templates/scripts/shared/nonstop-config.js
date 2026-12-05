@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.126.0
+ * @framework-script 0.127.0
  * @description Mechanics for `/nonstop-config` (#4042, #4117): show and set
  *   `framework-config.json` → `nonstopFixes.attempts`, the per-failure fix-attempt
  *   limit `/work --nonstop` uses before it halts (#4035), and

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.126.0
+ * @framework-script 0.127.0
  * workflow-trigger.js
  *
  * UserPromptSubmit hook that:
@@ -511,15 +511,30 @@ function handlePrompt() {
                         contextMessage += `\n[AUTO-TASK: EPIC unavailable — ${unavailable}; /work enumerates the sub-issues itself]\n`;
                     }
                 } else {
-                    // Story/Bug: extract acceptance criteria checkboxes
-                    const checkboxes = body.match(/- \[ \] .+/g) || [];
-                    if (checkboxes.length > 0) {
+                    // Story/Bug: the unchecked acceptance criteria, from the
+                    // section-scoped parser work-preamble.js uses (#4299). An
+                    // unanchored match over the whole body listed a checkbox
+                    // from any section, or one quoted mid-line.
+                    //
+                    // Loaded here, guarded, like hook-heartbeat.js: a load
+                    // failure costs only this list, reported in a notice, and
+                    // the prompt still routes to /work, whose preamble reads
+                    // the criteria itself.
+                    let extractAcceptanceCriteria = null;
+                    try {
+                        ({ extractAcceptanceCriteria } = require('../scripts/shared/lib/checkbox-scan.js'));
+                    } catch (_loadError) {
+                        contextMessage += `\n[AUTO-TASK: ACCEPTANCE CRITERIA unavailable — checkbox-scan.js failed to load; /work's preamble reads the criteria itself]\n`;
+                    }
+                    // A blank `- [ ]` has no text; the old regex never listed it.
+                    const unchecked = extractAcceptanceCriteria
+                        ? extractAcceptanceCriteria(body).items.filter(i => !i.checked && i.text.trim())
+                        : [];
+                    if (unchecked.length > 0) {
                         contextMessage += `\n[AUTO-TASK: ACCEPTANCE CRITERIA]\n`;
                         contextMessage += `Create a task list from these acceptance criteria:\n`;
-                        checkboxes.forEach(cb => {
-                            // Clean up the checkbox format for task
-                            const item = cb.replace(/^- \[ \] /, '').trim();
-                            contextMessage += `- ${item}\n`;
+                        unchecked.forEach(({ text }) => {
+                            contextMessage += `- ${text.trim()}\n`;
                         });
                     }
                 }

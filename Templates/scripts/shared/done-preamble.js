@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.126.0
+ * @framework-script 0.127.0
  * @description Consolidate deterministic validation and status transitions for the /done command into a single script invocation. Replaces 6-8 sequential tool round-trips. Validates issue state, checks acceptance criteria, detects epic membership, and returns structured JSON envelope for LLM continuation.
  *
  * Epic guard (#2367): the conditional auto-move-to-done is skipped when the
@@ -127,6 +127,9 @@ function parseArgs(args) {
   // carried when given, so existing envelopes are unchanged.
   const releaseHandoff = args.includes('--release-handoff');
   const hasAll = args.includes('--all');
+  // --check (#4295): the read-only set gate over --issue/--issues. It applies
+  // no consent, so --force-move, --yes and --release-handoff are not carried.
+  const check = args.includes('--check');
 
   // --all conflicts with --issue/--issues
   if (hasAll) {
@@ -149,6 +152,7 @@ function parseArgs(args) {
     if (isNaN(num) || num <= 0 || String(num) !== cleaned) {
       return { error: { code: 'INVALID_ARGUMENT', message: `Invalid issue number: "${raw}". Must be a positive integer.` } };
     }
+    if (check) return { mode: 'check', issues: [num] };
     const result = { mode: 'single', issues: [num], forceMove };
     if (releaseHandoff) result.releaseHandoff = true;
     if (yes) result.yes = true;
@@ -168,6 +172,7 @@ function parseArgs(args) {
     if (nums.some((n, i) => isNaN(n) || n <= 0 || String(n) !== tokens[i])) {
       return { error: { code: 'INVALID_ARGUMENT', message: `Invalid issue numbers in: "${raw}".` } };
     }
+    if (check) return { mode: 'check', issues: nums };
     const result = { mode: 'batch', issues: nums, forceMove };
     if (releaseHandoff) result.releaseHandoff = true;
     if (yes) result.yes = true;
@@ -192,7 +197,7 @@ function parseArgs(args) {
  */
 async function gatherAllData(issueNum) {
   const result = await execJSON(
-    `gh pmu view ${issueNum} --json=number,title,labels,body,state,status,parentIssue`,
+    `gh pmu view ${issueNum} --json=number,title,labels,body,state,status,parentIssue,subIssues`,
     'NOT_FOUND',
     `Issue #${issueNum} not found`
   );
@@ -214,7 +219,9 @@ async function gatherAllData(issueNum) {
       state: result.data.state
     },
     status: (result.data.status || '').toLowerCase(),
-    parent: result.data.parentIssue || null
+    parent: result.data.parentIssue || null,
+    // #4295: read in the same view, for the sub-issue and QA gates.
+    subIssues: Array.isArray(result.data.subIssues) ? result.data.subIssues : []
   };
 }
 
@@ -294,6 +301,19 @@ async function resolveEpicContinuation(issueNum, parentRef, execJSONFn = execJSO
  */
 function hasPrdLabel(labels) {
   return labelNames(labels).includes('prd');
+}
+
+/** Labels whose issues ride along in a /done push without closing (#4295). */
+const RIDE_ALONG_LABELS = ['proposal', 'prd'];
+
+/**
+ * The label that makes an issue a ride-along in the set gate, or null.
+ * @param {Array<{ name: string }>} labels
+ * @returns {string|null}
+ */
+function rideAlongLabel(labels) {
+  const names = labelNames(labels);
+  return RIDE_ALONG_LABELS.find((l) => names.includes(l)) || null;
 }
 
 /**
@@ -633,7 +653,8 @@ const BATCH_MOVE_TIMEOUT_CAP_MS = 90000;
 
 /**
  * Budget for a /done --issues run's moves (#4050), measured from the start of
- * the batched move (#4238). #4050 measured it from runBatch's start so the
+ * the batched move (#4238); since #4277 each chunk of MOVE_CHUNK_SIZE members
+ * gets this budget afresh. #4050 measured it from runBatch's start so the
  * whole run fit one foreground Bash call; a 46-issue preparation then left the
  * batched move 4185 ms. /done Step 1 now runs the moving call in the
  * background, so preparation is no longer deducted. The batched call's
@@ -703,6 +724,12 @@ function batchMoveTimeoutMs(count) {
  * call (#4029). The project and field metadata every move fetches — most of
  * its time — is then paid once per batch instead of once per issue.
  *
+ * A selection of more than MOVE_CHUNK_SIZE issues moves in sequential chunks
+ * of that size (#4277): one batched call per chunk, each chunk with its own
+ * MOVE_BUDGET_MS, board reads and fallbacks, until every chunk has run. The
+ * chunks' results, move calls and fallbacks merge into one return value. All
+ * that follows describes one chunk.
+ *
  * Each issue's outcome is still its own. The multi-issue form validates every
  * member's checkboxes before it changes anything, and refuses the whole batch
  * when one member fails; it prints `Updating #N... done` for each member it
@@ -736,17 +763,21 @@ function batchMoveTimeoutMs(count) {
  *   fallback that fails is checked against the board once more, bounded by
  *   what is left of the move budget (at most MOVE_VERIFY_RESERVE_MS), and not
  *   at all once the budget is spent: it then keeps the fallback's error (#4174).
- * - **Attempted, not moved:** the batched call returned or failed on its own.
- *   The member falls back to moveToDone when the budget fits; otherwise it is
- *   MOVE_FAILED saying the batched call did not move it and no fallback fit.
+ * - **Attempted, not confirmed:** the batched call returned or failed on its
+ *   own. Its board status is read all the same (#4277): gh-pmu can print
+ *   `failed` for a member GitHub applied. Done reports it moved, through the
+ *   same post-move close-state check; otherwise it falls back to moveToDone
+ *   when the budget fits, and is MOVE_FAILED saying the batched call did not
+ *   report it done and no fallback fit when it does not.
  * - **Not attempted:** no call ran for it — a single issue, or a batch whose
  *   budget was spent before the batched call could start. MOVE_FAILED with
  *   "not attempted — the … move budget was spent".
  *
  * @param {number[]} issueNums
  * @param {{ moveOne?: Function, exec?: Function, readStatus?: Function, now?: Function, wait?: Function, start?: number, budgetMs?: number }} [deps] -
- *   `start` is when the budget began, this call's own start by default (runBatch
- *   never passes one, so preparation time does not count — #4238);
+ *   `start` is when the first chunk's budget began, this call's own start by
+ *   default (runBatch never passes one, so preparation time does not count —
+ *   #4238); every later chunk's budget starts when that chunk does;
  *   `readStatus(n, timeoutMs)` resolves an issue's
  *   board status name; the rest are injectable for tests
  * @returns {Promise<{ results: Map<number, object>, calls: number, fallback: number[] }>}
@@ -756,6 +787,38 @@ function batchMoveTimeoutMs(count) {
  *   counts move spawns only, not status reads.
  */
 async function moveManyToDone(issueNums, deps = {}) {
+  const now = deps.now || Date.now;
+  const nums = [...new Set(issueNums)];
+  const results = new Map();
+  let calls = 0;
+  const fallback = [];
+  // One chunk at a time (#4277), each with a fresh move budget measured from
+  // its own start; a chunk's failure never stops the chunks after it. The
+  // caller's `start`, when given, applies to the first chunk only.
+  for (let i = 0; i < nums.length || i === 0; i += MOVE_CHUNK_SIZE) {
+    const chunk = await moveChunkToDone(nums.slice(i, i + MOVE_CHUNK_SIZE), { ...deps, now, start: i === 0 ? deps.start : undefined });
+    for (const [n, r] of chunk.results) results.set(n, r);
+    calls += chunk.calls;
+    fallback.push(...chunk.fallback);
+  }
+  return { results, calls, fallback };
+}
+
+/**
+ * Members moved by one batched `gh pmu move` (#4277). The 45-member /done
+ * --all that #4277 reports put every member in one call and one move budget:
+ * a call that ran past most of the budget left no fallback for any member.
+ */
+const MOVE_CHUNK_SIZE = 10;
+
+/**
+ * moveManyToDone for one chunk of at most MOVE_CHUNK_SIZE members, under its
+ * own move budget: the batched move, the board reads and the fallbacks.
+ * @param {number[]} nums - distinct issue numbers
+ * @param {object} deps - as moveManyToDone's
+ * @returns {Promise<{ results: Map<number, object>, calls: number, fallback: number[] }>}
+ */
+async function moveChunkToDone(nums, deps) {
   const moveOne = deps.moveOne || moveToDone;
   const exec = deps.exec || execAsync;
   const readStatus = deps.readStatus || readBoardStatus;
@@ -783,7 +846,6 @@ async function moveManyToDone(issueNums, deps = {}) {
       message: `Failed to move #${n} to done: the batched move attempted it and was cut off by its ${cutAfterMs} ms timeout; its outcome is unknown (board status ${status == null ? 'unreadable' : `"${status}"`}, and a gh process the kill did not reach may still move it), and no fallback move fit the ${budgetMs} ms move budget`,
     },
   });
-  const nums = [...new Set(issueNums)];
   const results = new Map();
   if (nums.length === 0) return { results, calls: 0, fallback: [] };
   if (nums.length === 1) {
@@ -813,10 +875,16 @@ async function moveManyToDone(issueNums, deps = {}) {
     }
   }
   const moved = new Set([...String(stdout || '').matchAll(/Updating #(\d+)\.\.\. done\b/g)].map((m) => Number(m[1])));
-  // After a cut-off, every unconfirmed member's board status is read, side by
-  // side, within the reserve the batched spawn left unused (#4092).
+  // Whenever the batched call ran and its stdout confirms fewer than every
+  // member, each unconfirmed member's board status is read, side by side,
+  // within the reserve the batched spawn left unused (#4092). Not only after
+  // a cut-off (#4277): gh-pmu applies every member's mutation in one GraphQL
+  // request before it prints any `Updating #N...` line, and prints `failed`
+  // for a member whose alias came back with an error, which GitHub may still
+  // have applied; a 45-member /done --all exited on its own with 3 `done`
+  // lines while 35 members had reached Done.
   const boardStatus = new Map();
-  if (cutOff) {
+  if (calls === 1 && moved.size < nums.length) {
     const unconfirmed = nums.filter((n) => !moved.has(n));
     const read = await Promise.all(unconfirmed.map(async (n) => {
       try { return await readStatus(n, MOVE_VERIFY_RESERVE_MS); } catch (_e) { return null; }
@@ -1380,6 +1448,7 @@ function readReleaseGates(issueNum, body, markersPath) {
   } catch (e) {
     return {
       gates: { eligible: false, gated: [], pointed: [] },
+      unreadable: (e && e.message) || String(e),
       warning: { code: 'RELEASE_GATE_MARKERS_UNREADABLE', message: `Release-gate markers could not be read, so no post-release hand-off was offered for #${issueNum}: ${(e && e.message) || e}` },
     };
   }
@@ -1441,7 +1510,7 @@ async function defaultWriteBody(issueNum, body) {
  * A body write that fails returns `BODY_WRITE_FAILED` with `handedOff`, so
  * the numbers of the issues already filed are never lost (#3465).
  */
-async function runReleaseHandoff(issueNum, { issue, fileQaFn, writeBodyFn = defaultWriteBody, markersPath } = {}) {
+async function runReleaseHandoff(issueNum, { issue, fileQaFn, writeBodyFn = defaultWriteBody, markersPath, rereadFn } = {}) {
   const classified = classifyReleaseGates(issue.body, markersPath);
   if (!classified.eligible) {
     return {
@@ -1476,9 +1545,46 @@ async function runReleaseHandoff(issueNum, { issue, fileQaFn, writeBodyFn = defa
   }
   let body = issue.body;
   if (lines.length) {
+    let base = issue.body;
+    let pointed = classified.pointed;
+    if (rereadFn) {
+      // Filing is a network round trip per box, so the held write reads the
+      // body once more after it (#4296, #4297): the write transforms the body as
+      // it is now, keeping an edit made during filing. A changed box set is
+      // not written; the issues already filed are returned, never lost.
+      const filed = handedOff.map((h) => `#${h.qaNumber}`).join(', ');
+      const unwritten = (code, why) => ({
+        ok: false,
+        handedOff,
+        error: {
+          code,
+          message: `QA issue${handedOff.length === 1 ? '' : 's'} ${filed} filed, but the body of #${issueNum} was not rewritten: ${why}. `
+            + `Check each handed-off box by hand and append its "→ QA: #N" pointer; do not re-run --release-handoff, which would file duplicates.`
+            + (failure ? ` Also: ${failure.message}` : ''),
+        },
+      });
+      let raw;
+      try {
+        raw = await rereadFn(issueNum);
+      } catch (e) {
+        return unwritten('BODY_READ_FAILED', `it could not be read again before the write: ${(e && e.message) || e}`);
+      }
+      const fresh = normalizeBody(raw);
+      if (fresh !== normalizeBody(issue.body)) {
+        if (heldBoxSignature(fresh, markersPath) !== heldBoxSignature(issue.body, markersPath)) {
+          return unwritten('BODY_CHANGED', 'its checkboxes changed while the QA issues were filed');
+        }
+        // Same boxes in the same order: re-point each filed line at its index in the fresh body.
+        const again = classifyReleaseGates(fresh, markersPath);
+        const at = new Map(classified.gated.map((g, i) => [g.index, again.gated[i].index]));
+        for (const l of lines) l.index = at.get(l.index);
+        base = fresh;
+        pointed = again.pointed;
+      }
+    }
     // A box already pointing at its post-release QA issue is checked in the
     // same write (#3817), so the move that follows sees no unchecked box.
-    body = checkPointedBoxes(applyReleaseHandoff(issue.body, lines), classified.pointed);
+    body = checkPointedBoxes(applyReleaseHandoff(base, lines), pointed);
     try {
       await writeBodyFn(issueNum, body);
     } catch (e) {
@@ -1500,6 +1606,86 @@ async function runReleaseHandoff(issueNum, { issue, fileQaFn, writeBodyFn = defa
   return failure ? { ok: false, handedOff, body, error: failure } : { ok: true, handedOff, body };
 }
 
+// ─── The sub-issue and QA gates (#4295) ───
+//
+// An issue whose own sub-issues are still being worked is not done, and an
+// open `qa-required` issue filed under it is a gate on its closure. Neither was
+// checked before #4295: a sub-issue left In progress, or a QA sub-issue whose
+// box had been checked by hand, let the parent close.
+
+/**
+ * The QA numbers the body's post-release pointer boxes name, checked or not
+ * (#3817): such a QA issue carries its check past the release by design, so
+ * an open one never blocks the parent. Unreadable markers name none.
+ * @param {string} body
+ * @param {string} [markersPath]
+ * @returns {Set<number>}
+ */
+function postReleaseQaNumbers(body, markersPath = GATE_MARKERS_PATH) {
+  const numbers = new Set();
+  let patterns;
+  try {
+    patterns = gatePatterns(markersPath);
+  } catch {
+    return numbers;
+  }
+  const { scanCheckboxes } = require('./lib/checkbox-scan.js');
+  for (const box of scanCheckboxes(String(body || '').replace(/\r\n/g, '\n'))) {
+    const pointer = readPostReleasePointer(box.text, patterns.release, patterns.qa);
+    if (pointer) numbers.add(pointer.qaNumber);
+  }
+  return numbers;
+}
+
+/**
+ * The gate failures an issue's open sub-issues cause (#4295). An open
+ * `qa-required` sub-issue fails with QA_OPEN whatever its status, and whether
+ * or not a `→ QA: #N` box points at it, unless the body's box for it is a
+ * post-release pointer. Any other open sub-issue fails with SUB_ISSUE_OPEN
+ * unless it is In review or Done.
+ * @param {{ issueNum: number, children: Array<{ number: number, status?: string, labels?: Array }>,
+ *   body?: string, markersPath?: string }} input - `children` are the OPEN sub-issues
+ * @returns {Array<{ code: string, message: string }>}
+ */
+function classifyChildGates({ issueNum, children, body, markersPath } = {}) {
+  const failures = [];
+  const postRelease = postReleaseQaNumbers(body, markersPath);
+  for (const c of children || []) {
+    const status = String(c.status || 'no status');
+    if (labelNames(c.labels).includes('qa-required')) {
+      if (postRelease.has(c.number)) continue;
+      failures.push({ code: 'QA_OPEN', message: `#${issueNum} has an open qa-required issue, #${c.number} (${status}): run /qa #${c.number} first.` });
+    } else if (!PROCESSED_STATUSES.has(status.toLowerCase())) {
+      failures.push({ code: 'SUB_ISSUE_OPEN', message: `#${issueNum} has an open sub-issue, #${c.number} is ${status} — neither In review nor Done.` });
+    }
+  }
+  return failures;
+}
+
+/**
+ * Read the open sub-issues' status and labels in one call and classify them.
+ * A failed read fails closed (SUB_ISSUES_UNREADABLE): a gate that could not
+ * be evaluated is never a pass.
+ * @param {number} issueNum
+ * @param {Array<{ number: number, state?: string }>} subIssues - from the issue view
+ * @param {string} body
+ * @param {{ execJSONFn?: Function, markersPath?: string }} [deps]
+ * @returns {Promise<{ failures: Array<{ code: string, message: string }>, calls: number }>}
+ */
+async function readChildGates(issueNum, subIssues, body, deps = {}) {
+  const open = (subIssues || [])
+    .filter((s) => s && String(s.state || '').toUpperCase() === 'OPEN')
+    .map((s) => s.number);
+  if (open.length === 0) return { failures: [], calls: 0 };
+  const run = deps.execJSONFn || execJSON;
+  const r = await run(`gh pmu view ${open.join(' ')} --json=number,status,labels`, 'NOT_FOUND', 'Sub-issues not found');
+  if (r.error) {
+    return { failures: [{ code: 'SUB_ISSUES_UNREADABLE', message: `#${issueNum}'s open sub-issues (${open.map((n) => `#${n}`).join(', ')}) could not be read, so the sub-issue and QA gates fail closed: ${r.error.message}` }], calls: 1 };
+  }
+  const children = Array.isArray(r.data) ? r.data : [r.data];
+  return { failures: classifyChildGates({ issueNum, children, body, markersPath: deps.markersPath }), calls: 1 };
+}
+
 // ─── Single Issue Flow ───
 
 /**
@@ -1515,7 +1701,8 @@ async function runReleaseHandoff(issueNum, { issue, fileQaFn, writeBodyFn = defa
  *   a requiresConfirmation would ask about, and the release hand-off. Unlike
  *   forceMove, diff verification still runs, so its warnings stay in the envelope.
  * @param {object} [options.deps] - Injected collaborators for tests: `fileQaFn`
- *   `writeBodyFn` and `gateMarkersPath` (release hand-off), `resolvePrdTracker`, `checkLifecycleBox`
+ *   `writeBodyFn` and `gateMarkersPath` (release hand-off), `readBodyFn` (the
+ *   re-read before a held write, #4296, #4297), `resolvePrdTracker`, `checkLifecycleBox`
  *   and `load` (the PRD tracker lifecycle box, see applyTestPlanApprovedBox),
  *   `moveOne` (the move to Done) and `closeCheck` (confirmClosed's deps, #4070).
  * @param {object} [options.batch] - Set by runBatch (#4029): the batch-invariant
@@ -1554,11 +1741,19 @@ function trackerFor(batch) {
 
 /**
  * Everything runSingleIssue does before the move to Done: data gathering,
- * diff verification, the PRD redirect, status validation, the epic
- * continuation, and the release hand-off and post-release pointers (steps
- * 1–6b). runBatch calls it for every issue before it moves any of them.
+ * diff verification, the PRD redirect, the gates, the epic continuation, and
+ * the release hand-off and post-release pointers (steps 1–6b). runBatch calls
+ * it for every issue before it moves any of them.
+ *
+ * The gates (#4295) are evaluated together and every failing one is reported
+ * in one error envelope: the board status, the sub-issue and QA gates
+ * (classifyChildGates) and the unchecked boxes no gate marker accounts for.
+ * Nothing is written before they pass.
  * @param {number} issueNum
- * @param {object} options - as runSingleIssue
+ * @param {object} options - as runSingleIssue, plus `defer` (#4295): the
+ *   hand-off and the pointer-box write are recorded in `state.pending`
+ *   instead of performed, so runBatch writes nothing until every member has
+ *   passed its gates. applyIssueWrites performs them.
  * @returns {Promise<{ envelope: object } | { state: object }>} a finished
  *   envelope when the run ends before the move; otherwise the state finishIssue
  *   needs, with `wantsMove` saying whether a move to Done is due.
@@ -1571,6 +1766,7 @@ async function prepareIssue(issueNum, options = {}) {
   // still runs under --yes, so its warnings stay in the envelope for audit.
   const consentMove = Boolean(options.forceMove || options.yes);
   const consentHandoff = Boolean(options.releaseHandoff || options.yes);
+  const deps = options.deps || {};
 
   // 1. Parallel: gather all data (single API call) + diff verification
   //    These are independent — diff verification only needs issueNum.
@@ -1587,6 +1783,14 @@ async function prepareIssue(issueNum, options = {}) {
     return { envelope: buildErrorEnvelope([dataResult.error]) };
   }
 
+  // 3a. The set gate (#4295): a proposal or PRD issue whose commits ride in the
+  // push closes through its own command (/create-prd, /complete-prd), never
+  // /done, so it is listed beside the branch tracker rather than gated.
+  if (options.setCheck) {
+    const label = rideAlongLabel(dataResult.issue.labels);
+    if (label) return { rideAlong: { reason: label, title: dataResult.issue.title || null } };
+  }
+
   // 3. Check for PRD label (redirect)
   if (hasPrdLabel(dataResult.issue.labels)) {
     return { envelope: buildErrorEnvelope([{
@@ -1596,14 +1800,46 @@ async function prepareIssue(issueNum, options = {}) {
     }]) };
   }
 
-  // 4. Check status (must be in_review) — status from consolidated call
-  const statusValidation = validateStatus(dataResult.status, issueNum);
-  if (statusValidation.error) {
-    return { envelope: buildErrorEnvelope([statusValidation.error]) };
-  }
-
   // Computed once (#3667): gates the release hand-off (6a) and the move (7).
   const isEpic = hasEpicLabel(dataResult.issue.labels);
+
+  // 4. The gates (#4295), every one evaluated and every failure reported:
+  // the board status (must be in_review), the sub-issue and QA gates, and the
+  // unchecked boxes. An epic's boxes are not read: it is never auto-moved.
+  const gateErrors = [];
+  const statusValidation = validateStatus(dataResult.status, issueNum);
+  if (statusValidation.error) gateErrors.push(statusValidation.error);
+  const childGates = await readChildGates(issueNum, dataResult.subIssues, dataResult.issue.body, { execJSONFn: deps.execJSONFn, markersPath: deps.gateMarkersPath });
+  roundTrips += childGates.calls;
+  gateErrors.push(...childGates.failures);
+  let gates0 = { eligible: false, gated: [], pointed: [] };
+  if (!isEpic) {
+    const releaseGates = readReleaseGates(issueNum, dataResult.issue.body, deps.gateMarkersPath);
+    gates0 = releaseGates.gates;
+    if (releaseGates.warning) warnings.push(releaseGates.warning);
+    // Fail closed (#4295 review): with the markers unreadable no unchecked box
+    // can be told apart from a gate, so an issue that has one fails here
+    // rather than at the batched move, after other members have moved.
+    const { scanCheckboxes } = require('./lib/checkbox-scan.js');
+    if (releaseGates.unreadable && scanCheckboxes(String(dataResult.issue.body || '').replace(/\r\n/g, '\n')).some((c) => !c.checked)) {
+      gateErrors.push({
+        code: 'GATE_MARKERS_UNREADABLE',
+        message: `#${issueNum} has unchecked boxes, and the gate markers could not be read to tell a post-release gate from unfinished work: ${releaseGates.unreadable}. Nothing was moved; fix .claude/metadata/ac-gate-markers.json and re-run /done.`,
+      });
+    }
+  }
+  if ((gates0.blocking || []).length) {
+    gateErrors.push({
+      code: 'UNCHECKED_CRITERIA',
+      message: `#${issueNum} has ${gates0.blocking.length} unchecked criteri${gates0.blocking.length === 1 ? 'on' : 'a'} that no post-release gate accounts for: ${gates0.blocking.join('; ')}`,
+    });
+  }
+  if (gateErrors.length) {
+    const envelope = buildErrorEnvelope(gateErrors);
+    envelope.context = { issue: { number: issueNum, title: dataResult.issue.title } };
+    envelope.roundTrips = roundTrips;
+    return { envelope };
+  }
 
   // 5. Approval-gate guidance. Built from the body here; rebuilt after 7a
   // once the lifecycle-box lookup has resolved a path-cited tracker (#3641).
@@ -1633,14 +1869,6 @@ async function prepareIssue(issueNum, options = {}) {
   // 6a. Post-release gate hand-off (#3453), before any move. Offered by
   // default; performed with --release-handoff, after which the rewritten body
   // has no unchecked box and the move below proceeds.
-  let releaseHandoff = null;
-  const deps = options.deps || {};
-  let gates0 = { eligible: false, gated: [] };
-  if (!isEpic) {
-    const releaseGates = readReleaseGates(issueNum, dataResult.issue.body, deps.gateMarkersPath);
-    gates0 = releaseGates.gates;
-    if (releaseGates.warning) warnings.push(releaseGates.warning);
-  }
   // The hand-off files issues and rewrites the body, so it is performed only
   // when the move that follows it will run (#3470). Consent to hand off on an
   // unconfirmed diff is refused back to the offer — nothing filed, written or
@@ -1656,52 +1884,136 @@ async function prepareIssue(issueNum, options = {}) {
     envelope.roundTrips = roundTrips;
     return { envelope };
   }
-  if (performHandoff) {
-    const handoff = await runReleaseHandoff(issueNum, { issue: dataResult.issue, fileQaFn: deps.fileQaFn, writeBodyFn: deps.writeBodyFn, markersPath: deps.gateMarkersPath });
-    roundTrips += handoff.handedOff.length + (handoff.handedOff.length ? 1 : 0);
-    if (!handoff.ok) {
-      return { envelope: buildErrorEnvelope([{ ...handoff.error, handedOff: handoff.handedOff }]) };
-    }
-    dataResult.issue.body = handoff.body;
-    releaseHandoff = { offered: false, handedOff: handoff.handedOff };
-  }
 
   // 6b. Post-release QA pointers (#3817). A box already pointing at its
   // post-release QA issue owns no open work here: when it is the only kind
   // of unchecked box left and the move will run, it is checked in place —
-  // nothing is filed — so the move sees none. A blocking box beside it leaves
-  // everything as found; the move refuses that issue as before.
+  // nothing is filed — so the move sees none. The hand-off (6a) checks them
+  // in its own write.
   let postReleaseQa = null;
   const pointed = gates0.pointed || [];
-  if (pointed.length) postReleaseQa = { checked: pointed.map(({ criterion, qaNumber }) => ({ criterion, qaNumber })) };
-  if (pointed.length && !performHandoff) {
-    const clear = (gates0.blocking || []).length === 0 && gates0.gated.length === 0;
-    if (!clear || !moveEligible) {
-      postReleaseQa = null;
-    } else {
-      const body = checkPointedBoxes(dataResult.issue.body, pointed);
-      try {
-        await (deps.writeBodyFn || defaultWriteBody)(issueNum, body);
-      } catch (e) {
-        return { envelope: buildErrorEnvelope([{ code: 'BODY_WRITE_FAILED', message: `The post-release QA pointer box${pointed.length === 1 ? '' : 'es'} of #${issueNum} could not be checked: ${(e && e.message) || e}. Nothing was moved.` }]) };
-      }
-      roundTrips++;
-      dataResult.issue.body = body;
-    }
+  if (pointed.length && (performHandoff || (gates0.gated.length === 0 && moveEligible))) {
+    postReleaseQa = { checked: pointed.map(({ criterion, qaNumber }) => ({ criterion, qaNumber })) };
   }
+  const pending = {
+    handoff: performHandoff,
+    pointed: !performHandoff && postReleaseQa ? pointed : [],
+  };
 
   // 7. The move to done is due unless the epic guard (#2367) holds it: an
   // issue with the `epic` label is never auto-moved, so the /done command
   // spec's epic flow can process sub-issues first, then close the epic
   // explicitly. The end state (epic reaches Done only after sub-issues)
   // otherwise gets inverted and has to be recovered in a follow-up batch.
-  return {
-    state: {
-      issueNum, options, warnings, roundTrips, dataResult, approvalInput, continuation,
-      nextSteps, diffVerification, consentMove, releaseHandoff, postReleaseQa,
-      wantsMove: !isEpic && moveEligible,
-    }
+  const state = {
+    issueNum, options, warnings, roundTrips, dataResult, approvalInput, continuation,
+    nextSteps, diffVerification, consentMove, releaseHandoff: null, postReleaseQa,
+    isEpic, pending, wantsMove: !isEpic && moveEligible,
   };
+  return options.defer ? { state } : applyIssueWrites(state);
+}
+
+async function defaultReadBody(issueNum) {
+  const { stdout } = await execAsync(`gh pmu view ${issueNum} --body-stdout`, EXEC_OPTS);
+  return stdout;
+}
+
+/** A body as compared and rewritten: LF line ends, no trailing newline. */
+function normalizeBody(body) {
+  return String(body || '').replace(/\r\n/g, '\n').replace(/\n+$/, '');
+}
+
+/**
+ * The boxes a held write touches or is gated on, by line text: the gated
+ * boxes a hand-off files, the pointer boxes it checks, and the blocking ones,
+ * whose absence the gate passed on. Line indexes are left out, so a line added
+ * above them does not count as a change to them.
+ */
+function heldBoxSignature(body, markersPath) {
+  const c = classifyReleaseGates(body, markersPath);
+  const text = (boxes) => boxes.map((b) => b.line.trim());
+  return JSON.stringify({ gated: text(c.gated), pointed: text(c.pointed), blocking: c.blocking });
+}
+
+/**
+ * Re-read an issue's body just before its held write (#4296, #4297). A batch
+ * writes only after every member has been prepared, and a single issue only
+ * after its gates' network reads, so the body read at gather time can be
+ * stale by then: writing a transform of it would overwrite a peer's or the
+ * user's edit. A body unchanged since then is
+ * written as prepared. A body changed elsewhere — every box the write touches
+ * or was gated on the same — becomes the body the write transforms, so the
+ * concurrent edit survives. A changed box set, or a read that fails, is an
+ * error with nothing filed or written; runBatch holds the batch on it, and a
+ * single issue returns it as its error envelope.
+ * @param {object} state - prepareIssue's state; its body and
+ *   `pending.pointed` are replaced by the fresh body's
+ * @param {object} deps - `readBodyFn` (default `gh pmu view <N> --body-stdout`), `gateMarkersPath`
+ * @returns {Promise<{ error?: {code: string, message: string} }>}
+ */
+async function refreshHeldBody(state, deps) {
+  const { issueNum, dataResult, pending } = state;
+  let raw;
+  try {
+    raw = await (deps.readBodyFn || defaultReadBody)(issueNum);
+  } catch (e) {
+    return { error: { code: 'BODY_READ_FAILED', message: `The body of #${issueNum} could not be read again before its held write: ${(e && e.message) || e}. Nothing was filed, written or moved.` } };
+  }
+  state.roundTrips++;
+  const fresh = normalizeBody(raw);
+  if (fresh === normalizeBody(dataResult.issue.body)) return {};
+  if (heldBoxSignature(fresh, deps.gateMarkersPath) !== heldBoxSignature(dataResult.issue.body, deps.gateMarkersPath)) {
+    return { error: { code: 'BODY_CHANGED', message: `The checkboxes of #${issueNum} changed after its gates were read, so its held write was not made. Nothing was filed, written or moved; re-run /done to gate the current body.` } };
+  }
+  dataResult.issue.body = fresh;
+  if (pending.pointed.length) pending.pointed = classifyReleaseGates(fresh, deps.gateMarkersPath).pointed;
+  return {};
+}
+
+/**
+ * The writes prepareIssue holds until its gates pass (#4295): the release
+ * hand-off (#3453), which files QA issues and rewrites the body, or the
+ * post-release pointer boxes checked in place (#3817). runBatch calls it for
+ * every member only once every member has passed. Every write first re-reads
+ * the body it rewrites (refreshHeldBody, #4296), and a hand-off reads it once
+ * more after filing: a batch member's write follows every member's
+ * preparation, and a single issue's follows network awaits of its own (the
+ * child gates, the epic continuation, one QA filing per gated box), so on
+ * both paths the body read at gather time can be stale by then (#4297).
+ * @param {object} state - prepareIssue's state, with `pending`
+ * @returns {Promise<{ envelope: object } | { state: object }>}
+ */
+async function applyIssueWrites(state) {
+  const { issueNum, dataResult, pending } = state;
+  const deps = state.options.deps || {};
+  if (pending && (pending.handoff || pending.pointed.length)) {
+    const fresh = await refreshHeldBody(state, deps);
+    if (fresh.error) return { envelope: buildErrorEnvelope([fresh.error]) };
+  }
+  if (pending && pending.handoff) {
+    const handoff = await runReleaseHandoff(issueNum, {
+      issue: dataResult.issue, fileQaFn: deps.fileQaFn, writeBodyFn: deps.writeBodyFn, markersPath: deps.gateMarkersPath,
+      rereadFn: deps.readBodyFn || defaultReadBody,
+    });
+    if (handoff.handedOff.length) state.roundTrips++;
+    state.roundTrips += handoff.handedOff.length + (handoff.handedOff.length ? 1 : 0);
+    if (!handoff.ok) {
+      return { envelope: buildErrorEnvelope([{ ...handoff.error, handedOff: handoff.handedOff }]) };
+    }
+    dataResult.issue.body = handoff.body;
+    state.releaseHandoff = { offered: false, handedOff: handoff.handedOff };
+  } else if (pending && pending.pointed.length) {
+    const body = checkPointedBoxes(dataResult.issue.body, pending.pointed);
+    try {
+      await (deps.writeBodyFn || defaultWriteBody)(issueNum, body);
+    } catch (e) {
+      return { envelope: buildErrorEnvelope([{ code: 'BODY_WRITE_FAILED', message: `The post-release QA pointer box${pending.pointed.length === 1 ? '' : 'es'} of #${issueNum} could not be checked: ${(e && e.message) || e}. Nothing was moved.` }]) };
+    }
+    state.roundTrips++;
+    dataResult.issue.body = body;
+  }
+  state.pending = null;
+  return { state };
 }
 
 /**
@@ -1821,18 +2133,109 @@ async function finishIssue(state, moveResult) {
   return envelope;
 }
 
+// ─── The all-or-nothing set gate (#4295) ───
+//
+// `/done`'s push is all or nothing: closing one issue publishes every unpushed
+// commit on the branch. So the gate is too. Every member of the set is gated
+// before any is moved, and one failure anywhere moves none.
+
+/** An issue already closed or Done has nothing left to gate: settled, not failed. */
+const SETTLED_CODES = new Set(['CLOSED', 'ALREADY_DONE']);
+
+/** The diff-verification confirmation, as the lines the user is asked about. */
+function diffConfirmationLines(issueNum, diffVerification) {
+  const lines = (diffVerification.warnings || []).map(String);
+  if (lines.length) return lines;
+  if (diffVerification.error) return [diffVerification.error.message || String(diffVerification.error)];
+  return [`No commit is attributed to #${issueNum}`];
+}
+
 /**
- * The --issues run (#4029). Every issue goes through prepareIssue first, in
- * argument order; then the issues whose move is due move to Done in one
- * moveManyToDone call; then each is finished, in argument order. Every
- * per-issue gate — AC verification, the epic guard, the release hand-off —
- * runs in prepareIssue exactly as for one issue; only the moves, the branch
- * tracker and shared parent views are batched.
+ * One member's gate verdict, read from what prepareIssue returned.
+ * `failures` are the gates it failed; `confirmations` are what is still to
+ * be asked — the diff verification and the release hand-off — which a
+ * consent answers and nothing else does.
+ * @param {number} issueNum
+ * @param {{ envelope?: object, state?: object }} prepared
+ * @param {boolean} consentMove - --force-move or --yes was given
+ * @returns {{ issue: number, title: string|null, epic: boolean, settled: boolean,
+ *   failures: Array<{code, message}>, confirmations: { diffVerification?: string[], releaseHandoff?: string[] } }}
+ */
+function assessPrepared(issueNum, prepared, consentMove) {
+  const env = prepared.envelope;
+  const st = prepared.state;
+  const title = env
+    ? (env.context && env.context.issue && env.context.issue.title) || null
+    : (st && st.dataResult && st.dataResult.issue.title) || null;
+  const out = { issue: issueNum, title, epic: Boolean(st && st.isEpic), settled: false, failures: [], confirmations: {} };
+  if (env && !env.ok) {
+    out.failures = env.errors.map((e) => ({ code: e.code, message: e.message }));
+    // A member already closed or Done is settled whatever else it would fail:
+    // the other gates decide a move it will never get (#4295 review).
+    out.settled = out.failures.some((f) => SETTLED_CODES.has(f.code));
+    return out;
+  }
+  const dv = env ? env.diffVerification : st && st.diffVerification;
+  if (dv && !isMoveEligible(consentMove, dv)) out.confirmations.diffVerification = diffConfirmationLines(issueNum, dv);
+  const offer = env && env.gates && env.gates.releaseHandoff;
+  if (offer && offer.offered) out.confirmations.releaseHandoff = offer.criteria;
+  return out;
+}
+
+/** A confirmation no consent answered, as a gate failure of a move run. */
+function unconfirmedFailures(a) {
+  const out = [];
+  const { diffVerification, releaseHandoff } = a.confirmations;
+  if (diffVerification) out.push({ code: 'DIFF_UNCONFIRMED', message: `#${a.issue}'s diff verification asks for confirmation: ${diffVerification.join('; ')}.` });
+  if (releaseHandoff) out.push({ code: 'RELEASE_HANDOFF_UNCONFIRMED', message: `#${a.issue} has post-release gates to hand off: ${releaseHandoff.join('; ')}.` });
+  return out;
+}
+
+/**
+ * The result of a member a held batch did not move. A member whose held
+ * writes were already applied before a later member's write failed (#4295
+ * review) keeps them in its gates — the QA issues its hand-off filed and the
+ * pointer boxes it checked — so the run reports every side effect it left.
+ */
+function heldEnvelope(state) {
+  const issue = state.dataResult ? state.dataResult.issue : { number: state.issueNum };
+  const context = { issue, status: state.dataResult ? state.dataResult.status : null };
+  const gates = { movedToDone: false, held: true };
+  if (state.releaseHandoff && (state.releaseHandoff.handedOff || []).length) gates.releaseHandoff = state.releaseHandoff;
+  // Its pointer boxes are reported checked only once their write was made: a
+  // held member's writes are still pending in state.pending (#4295 review).
+  const unwritten = state.pending && (state.pending.handoff || (state.pending.pointed || []).length);
+  if (state.postReleaseQa && !unwritten) gates.postReleaseQa = state.postReleaseQa;
+  const envelope = attachDiffVerification(buildSuccessEnvelope(context, gates, state.warnings || []), state.diffVerification || null);
+  envelope.roundTrips = state.roundTrips || 0;
+  return envelope;
+}
+
+/** The SET_GATE_FAILED error: every failing gate, grouped by issue. */
+function setGateError(failing) {
+  return {
+    code: 'SET_GATE_FAILED',
+    message: `No issue was moved: ${failing.map((f) => `#${f.issue}`).join(', ')} did not pass every gate, and the push publishes the whole set, so /done moves all of it or none of it.`,
+    failures: failing,
+  };
+}
+
+/**
+ * The --issues run (#4029), all or nothing (#4295). Every issue goes through
+ * prepareIssue first, in argument order, with its writes held (`defer`). When
+ * any member fails a gate — or still needs a confirmation its consent did not
+ * give — no member is written or moved: the envelope is `ok: false` with one
+ * SET_GATE_FAILED error naming every failing gate by issue. Otherwise each
+ * member's held writes (the release hand-off, the pointer boxes) are made,
+ * the members whose move is due move to Done in one moveManyToDone call, and
+ * each is finished, in argument order. The epic guard still holds an epic
+ * back from the move; the epic flow closes it.
  *
- * A member that throws, in preparation or when it is finished, gets its own
- * UNEXPECTED error envelope and the batch goes on. Members prepared before it
- * may already have filed QA issues or rewritten their bodies, so they are
- * still moved and reported, never abandoned.
+ * A member that throws in preparation is a failed gate (UNEXPECTED), so it
+ * holds every member. A write that fails while applying moves none; the
+ * members written before it keep their QA issues and rewritten boxes, which a
+ * re-run reads as already handed off. A member that throws when it is
+ * finished gets its own UNEXPECTED envelope; the others are still finished.
  * @param {number[]} issues
  * @param {object} options - as runSingleIssue, applied to every issue
  * @param {{ moveOne?: Function, prepare?: Function, finish?: Function, now?: Function, closeCheck?: object }} [batchDeps] -
@@ -1854,7 +2257,7 @@ async function runBatch(issues, options = {}, batchDeps = {}) {
   const unique = [...new Set(issues)];
   const repeated = [...new Set(issues.filter((n, i) => issues.indexOf(n) !== i))];
   const batch = { parentViews: new Map() };
-  const memberOptions = { ...options, batch };
+  const memberOptions = { ...options, batch, defer: true };
   const prepared = [];
   for (const num of unique) {
     try {
@@ -1863,6 +2266,49 @@ async function runBatch(issues, options = {}, batchDeps = {}) {
       prepared.push(thrown(num, e));
     }
   }
+  const withWarnings = (envelope) => {
+    if (repeated.length) {
+      const duplicateWarning = { code: 'DUPLICATE_ISSUES', message: `Repeated in --issues and processed once: ${repeated.map((n) => `#${n}`).join(', ')}.` };
+      envelope.warnings.push(duplicateWarning);
+    }
+    return envelope;
+  };
+  const held = (failing) => {
+    const envelope = buildBatchEnvelope(unique, prepared.map((p) => p.envelope || heldEnvelope(p.state)), 0);
+    envelope.ok = false;
+    envelope.errors = [setGateError(failing)];
+    envelope.moveBatch = { issues: [], calls: 0, fallback: [] };
+    envelope.notClosed = [];
+    return withWarnings(envelope);
+  };
+
+  // #4295: every member's gates, before any member is written or moved.
+  const consentMove = Boolean(options.forceMove || options.yes);
+  const failing = unique
+    .map((num, i) => {
+      const a = assessPrepared(num, prepared[i], consentMove);
+      return { issue: a.issue, title: a.title, gates: [...a.failures, ...unconfirmedFailures(a)] };
+    })
+    .filter((f) => f.gates.length);
+  if (failing.length) return held(failing);
+
+  // Every member passed: its held writes, then the move.
+  for (let i = 0; i < prepared.length; i++) {
+    const { state } = prepared[i];
+    if (!state || !state.pending) continue;
+    let written;
+    try {
+      written = await applyIssueWrites(state);
+    } catch (e) {
+      written = thrown(unique[i], e);
+    }
+    if (written.envelope) {
+      prepared[i] = written;
+      const title = state.dataResult ? state.dataResult.issue.title : null;
+      return held([{ issue: unique[i], title, gates: written.envelope.errors.map((e) => ({ code: e.code, message: e.message })) }]);
+    }
+  }
+
   const movers = prepared.filter((p) => p.state && p.state.wantsMove).map((p) => p.state.issueNum);
   // The move budget starts at the batched move, not at this run's start, so
   // preparing the members never starves the move (#4238; #4050 had started
@@ -1872,21 +2318,13 @@ async function runBatch(issues, options = {}, batchDeps = {}) {
   const stateReads = await checkMovedClosed(moves.results, batchDeps.closeCheck);
   const results = [];
   for (const p of prepared) {
-    if (p.envelope) {
-      results.push(p.envelope);
-    } else {
-      try {
-        results.push(await finish(p.state, p.state.wantsMove ? moves.results.get(p.state.issueNum) : null));
-      } catch (e) {
-        results.push(thrown(p.state.issueNum, e).envelope);
-      }
+    try {
+      results.push(await finish(p.state, p.state.wantsMove ? moves.results.get(p.state.issueNum) : null));
+    } catch (e) {
+      results.push(thrown(p.state.issueNum, e).envelope);
     }
   }
-  const envelope = buildBatchEnvelope(unique, results, moves.calls + stateReads);
-  if (repeated.length) {
-    const duplicateWarning = { code: 'DUPLICATE_ISSUES', message: `Repeated in --issues and processed once: ${repeated.map((n) => `#${n}`).join(', ')}.` };
-    envelope.warnings.push(duplicateWarning);
-  }
+  const envelope = withWarnings(buildBatchEnvelope(unique, results, moves.calls + stateReads));
   envelope.moveBatch = { issues: movers, calls: moves.calls, fallback: moves.fallback };
   // #4070: every member the batch moved to Done that did not close, by number.
   envelope.notClosed = movers.filter((n) => {
@@ -1898,6 +2336,81 @@ async function runBatch(issues, options = {}, batchDeps = {}) {
     envelope.warnings.push(notClosedBatchWarning);
   }
   return envelope;
+}
+
+/**
+ * The --check run (#4295): every gate for every member of the set, and
+ * nothing written or moved — no consent is applied, no hand-off performed, no
+ * box checked. /done Step 0 runs it over the set the push publishes
+ * (`push-ride-alongs.js` `set`) before it asks anything.
+ *
+ * `setGate.pass` is false when any member failed a gate; the envelope is then
+ * `ok: false` with one SET_GATE_FAILED error, and /done moves nothing and
+ * pushes nothing. `confirmations` are what the one set-level decision asks
+ * about — each member's diff-verification concerns and release hand-off
+ * criteria — never failures. A member already closed or Done is `settled`
+ * (its commit can be a fix that followed its close), and the branch tracker
+ * is `excluded`: /done never completes it. So is an issue labeled `proposal`
+ * or `prd` (reason: the label): its commits ride in the push, but it closes
+ * through its own command, never /done. `moveSet` is what the move call
+ * that follows passes as --issues.
+ * @param {number[]} issues
+ * @param {{ deps?: object }} [options] - `deps` as runSingleIssue's
+ * @param {{ prepare?: Function, tracker?: Function }} [checkDeps] - injectable for tests
+ * @returns {Promise<object>} the check envelope
+ */
+async function runSetCheck(issues, options = {}, checkDeps = {}) {
+  const prepare = checkDeps.prepare || prepareIssue;
+  const unique = [...new Set(issues)];
+  const batch = { parentViews: new Map() };
+  if (checkDeps.tracker) batch.tracker = checkDeps.tracker();
+  const tracker = trackerFor(batch);
+  let roundTrips = 1;
+  const members = [];
+  const excluded = [];
+  const warnings = [];
+  for (const num of unique) {
+    if (tracker && num === tracker) {
+      excluded.push({ issue: num, reason: 'branch-tracker' });
+      continue;
+    }
+    let p;
+    try {
+      p = await prepare(num, { deps: options.deps, batch, defer: true, setCheck: true });
+    } catch (e) {
+      p = { envelope: buildErrorEnvelope([{ code: 'UNEXPECTED', message: `#${num}: ${(e && e.message) || e}` }]) };
+    }
+    if (p.rideAlong) {
+      roundTrips += 1;
+      excluded.push({ issue: num, ...p.rideAlong });
+      continue;
+    }
+    const source = p.envelope || p.state;
+    roundTrips += source.roundTrips || 0;
+    for (const w of source.warnings || []) warnings.push({ ...w, issue: num });
+    members.push(assessPrepared(num, p, false));
+  }
+  const failures = members.filter((m) => !m.settled && m.failures.length)
+    .map((m) => ({ issue: m.issue, title: m.title, gates: m.failures }));
+  const confirmations = members.filter((m) => Object.keys(m.confirmations).length)
+    .map((m) => ({ issue: m.issue, title: m.title, ...m.confirmations }));
+  const pass = failures.length === 0;
+  return {
+    ok: pass,
+    version: SCHEMA_VERSION,
+    setGate: {
+      pass,
+      members: members.map(({ issue, title, epic, settled }) => ({ issue, title, epic, settled })),
+      moveSet: members.filter((m) => !m.settled).map((m) => m.issue),
+      settled: members.filter((m) => m.settled).map((m) => m.issue),
+      excluded,
+      failures,
+      confirmations,
+    },
+    errors: pass ? [] : [setGateError(failures)],
+    warnings,
+    roundTrips,
+  };
 }
 
 /**
@@ -2046,6 +2559,14 @@ async function main() {
     return;
   }
 
+  if (parsed.mode === 'check') {
+    // #4295: every gate for every member of the set; nothing moved or written.
+    const envelope = await runSetCheck(parsed.issues);
+    process.stdout.write(JSON.stringify(envelope, null, 2) + '\n');
+    process.exit(envelope.ok ? 0 : 1);
+    return;
+  }
+
   if (parsed.mode === 'single') {
     const result = await runSingleIssue(parsed.issues[0], issueOptions(parsed));
     if (parsed.yes) result.yes = true;
@@ -2111,6 +2632,7 @@ module.exports = {
   BATCH_MOVE_TIMEOUT_CAP_MS,
   PER_MEMBER_MOVE_MS,
   MOVE_BUDGET_MS,
+  MOVE_CHUNK_SIZE,
   MOVE_VERIFY_RESERVE_MS,
   readBoardStatus,
   readIssueState,
@@ -2125,8 +2647,12 @@ module.exports = {
   setBoardDone,
   boardProject,
   prepareIssue,
+  applyIssueWrites,
   finishIssue,
   runBatch,
+  runSetCheck,
+  classifyChildGates,
+  readChildGates,
   gatherCiData,
   resolveTracker,
   linkToTracker,

@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.126.0
+ * @framework-script 0.127.0
  * topo-order.js — Processing order as a topological sort of the
  * `**Depends on:**` graph (#3128, PRD Concurrent-Work Story 1.11)
  *
@@ -16,8 +16,12 @@
  *   - BLOCKED (a skipped `qa-required` member): this run never works it, so
  *     the dependency cannot be met here; the dependent is named in `blockedBy`
  *     and the caller decides (tail in default mode, halt under `--nonstop`);
- *   - unreadable (`depends-on.js` rejects it): no edge, a warning, and the
- *     member is reported in `invalid` — never treated as satisfied.
+ *   - unreadable (`depends-on.js` rejects it): a warning, and the member is
+ *     reported in `invalid` — never treated as satisfied. No edge, except
+ *     that an entry led by a member's number (`#12 whose …`) counts as one
+ *     for ordering and blockedBy (depends-on.js orderingEdges, #4278), and
+ *     an issue named only in the prose after the list counts too, unless
+ *     the edge would close a cycle (proseEdges, addSoftEdges).
  *
  * A cycle has no valid order. It is returned, named, with `ok: false` so the
  * preamble can halt before any worktree is created or any member moved.
@@ -25,7 +29,7 @@
  * Pure over its inputs: no gh, no disk.
  */
 
-const { parseDependsOn } = require('./depends-on.js');
+const { parseDependsOn, orderingEdges, proseEdges, addSoftEdges } = require('./depends-on.js');
 
 /**
  * @param {{members?: Array<{number: number, body?: string}>, tiebreak?: number[],
@@ -56,14 +60,27 @@ function topoOrder({ members = [], tiebreak = [], satisfied = [], blocked = [] }
     edges: {}, blockedBy: {}, invalid: {}, warnings: [],
   };
 
+  const soft = [];
   for (const m of members) {
     const parsed = parseDependsOn(m.body, { self: m.number, members: universe });
     result.warnings.push(...parsed.warnings);
     if (parsed.invalid.length > 0) result.invalid[m.number] = parsed.invalid;
-    result.edges[m.number] = parsed.edges.filter((n) => active.has(n) && !satisfiedSet.has(n));
-    const blockers = parsed.edges.filter((n) => blockedSet.has(n));
+    // #4278: an unreadable entry led by a member's number (`#12 whose marker
+    // changes`) still orders and blocks. It stays in `invalid`, so the member
+    // is never treated as satisfied, but it never runs ahead of the member
+    // its entry names, and a blocked one is named in blockedBy.
+    // An issue named only in the prose after the list orders softly: added
+    // below unless it would close a cycle, since prose does not say which
+    // way the dependency runs.
+    const ordering = orderingEdges(parsed, m.number);
+    const prose = proseEdges(parsed);
+    const isActive = (n) => active.has(n) && !satisfiedSet.has(n);
+    result.edges[m.number] = ordering.filter(isActive);
+    soft.push([m.number, prose.filter(isActive)]);
+    const blockers = [...new Set([...ordering, ...prose])].filter((n) => blockedSet.has(n));
     if (blockers.length > 0) result.blockedBy[m.number] = blockers;
   }
+  result.warnings.push(...addSoftEdges(result.edges, soft));
 
   const waiting = new Map(numbers.map((n) => [n, new Set(result.edges[n])]));
   while (waiting.size > 0) {

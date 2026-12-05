@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.126.0
+ * @framework-script 0.127.0
  * test-runner.js — suite resolution, scoped routing, sweep sets, run
  * classification (#2852).
  *
@@ -53,6 +53,31 @@ const SCOPING_MODES = Object.freeze(['path', 'package', 'none', 'custom']);
 
 /** The mode an unrecognized or absent declaration falls back to. */
 const DEFAULT_SCOPING_MODE = 'none';
+
+/**
+ * A scoped run whose selector answered `mode: full` (#4270): built over the
+ * touched tree, never labeled as the full suite. Its report is finished by
+ * `selectorFullReport` once the run's command is known.
+ */
+const SELECTOR_FULL_NARROWED = 'selector-full-narrowed';
+
+/**
+ * A selector-full-narrowed fallback's report finished to say what the run
+ * does (#4270), so the report and the command agree: a narrowed run names its
+ * files and leaves the full suite to the Step 4f sweep; a run that cannot
+ * narrow says it is the suite's full command; `files` null (nothing ran)
+ * names the narrowing alone. `tier` names the run: `scoped` a per-AC run,
+ * `sweep` the Merge-Back Review Gate's Tier 1. Any other fallback unchanged.
+ */
+function selectorFullReport(fallback, tier, files, narrowed) {
+  if (fallback.fallback !== SELECTOR_FULL_NARROWED) return fallback;
+  const run = tier === 'sweep' ? 'Tier 1 run' : 'per-AC run';
+  let tail;
+  if (!files) tail = `this ${run} narrows to the changed files this suite matches, and the full suite is left to the Step 4f sweep`;
+  else if (narrowed) tail = `this ${run} narrows to the changed files it names (${files.join(', ')}), and the full suite is left to the Step 4f sweep`;
+  else tail = `this suite's command has no placeholder to narrow with, so this ${run} runs the full suite`;
+  return { ...fallback, report: `${fallback.report}; ${tail}` };
+}
 
 /**
  * Vendored glob matcher, derived from the one `scope-drift-check.js` carries
@@ -617,7 +642,7 @@ function scopedInvocations({ suites = [], changedFiles = [], inWorktree = false,
       // no touched tree to fall back to — so nothing ran. Named, since every
       // fallback is reported; a suite with no selector was simply not reached.
       if (fallback && declaresSelector(suite, selectionTier) && changedFiles.length > 0) {
-        const reason = `${fallback.report}, and none of the changed files match this suite`;
+        const reason = `${selectorFullReport(fallback, selectionTier, null).report}, and none of the changed files match this suite`;
         // `selectorFallback` (#3880): the suite was reached only through its
         // selector — a gate may treat this as advisory, since without the
         // selector it was never reached at all.
@@ -682,7 +707,7 @@ function scopedInvocations({ suites = [], changedFiles = [], inWorktree = false,
       const command = excludeWorktrees && !narrowed ? withWorktreeExclude(suite, chunk.command) : chunk.command;
       const run = { suiteId: suite.id, mode, command, narrowed, files: chunk.files, cwd: suiteCwd(suite), kind: suite.kind };
       if (chunks.length > 1) run.chunk = { index: i + 1, of: chunks.length };
-      if (fallback) run.selection = fallback;
+      if (fallback) run.selection = partSelection(selectorFullReport(fallback, selectionTier, chunk.files, narrowed), i, chunks.length);
       runs.push(run);
     });
   }
@@ -789,6 +814,23 @@ function selectedTemplate(suite, files) {
 }
 
 /**
+ * One part's selection: a run split into `of` parts (#3778) names its part in
+ * `report` — `selected 202 of 607 (part 1 of 2)` — so a printed report never
+ * reads one split run as the same selection run twice (#4298). Every other
+ * field, `mode` and counts included, is untouched; an unsplit run's selection
+ * is returned as is.
+ *
+ * @param {{report: string}} selection
+ * @param {number} index - zero-based part index
+ * @param {number} of - number of parts
+ * @returns {object}
+ */
+function partSelection(selection, index, of) {
+  if (of <= 1) return selection;
+  return { ...selection, report: `${selection.report} (part ${index + 1} of ${of})` };
+}
+
+/**
  * One suite's per-AC run as its selector decides it (#3318).
  *
  * Mirrors the Step 4f sweep's use of `resolveSelection`, with one difference:
@@ -797,7 +839,8 @@ function selectedTemplate(suite, files) {
  * Step 4f still sweeps in full. Every fallback is reported, never silent.
  *
  * A selection longer than the platform's command line is split into several
- * runs, each carrying the same suite id and selection plus its `chunk` (#3778).
+ * runs, each carrying the same suite id and selection plus its `chunk` (#3778),
+ * the selection's `report` naming the part (`partSelection`, #4298).
  *
  * @returns {{runs?: object[], none?: object, fallback?: object}} exactly one key
  */
@@ -812,6 +855,18 @@ function selectedRun(suite, result, changedFiles, platform, tier = 'scoped') {
   const selection = resolveSelection(suite, result, changedFiles, tier);
   if (selection.mode === 'none') {
     return { none: { suiteId: suite.id, report: selection.report, reason: selection.reason, verdict: 'selected none — ran nothing, not a pass' } };
+  }
+  if (selection.fallback === 'selector-full') {
+    // #4270: a deliberate full answer is no selector failure. The run still
+    // falls back to the touched tree (#4164 leaves the fan-in to Step 4f), so
+    // its report never says "the selector chose the full suite";
+    // scopedInvocations finishes it once the command is known
+    // (selectorFullReport).
+    const why = selection.report.replace(/^full — the selector chose the full suite/, '');
+    return touched({
+      fallback: SELECTOR_FULL_NARROWED,
+      report: `the selector answered full${why}`,
+    });
   }
   if (selection.mode !== 'selected') return touched(selection);
 
@@ -840,7 +895,7 @@ function selectedRun(suite, result, changedFiles, platform, tier = 'scoped') {
       files: chunk.files,
       cwd: suiteCwd(suite),
       kind: suite.kind,
-      selection: reported,
+      selection: partSelection(reported, i, chunks.length),
       ...(chunks.length > 1 ? { chunk: { index: i + 1, of: chunks.length } } : {}),
     })),
   };
@@ -1243,10 +1298,18 @@ function declaresSelector(suite, tier = 'sweep') {
  * carries `builtin: "paired"` and no command to spawn — scopedPlan answers it
  * with pairedSelection().
  *
- * @returns {{runs: Array<{suiteId: string, command: string, cwd: string|null, selector?: string, builtin?: string}>,
+ * `platform` (#4271): a selector command over the platform's command-line
+ * budget is split with `expandChunked`, as a run command is (#3778) — cmd.exe
+ * refuses an over-limit line with exit 1 before the selector starts. A split
+ * suite has one run per part, each carrying its `files` and
+ * `chunk: {index, of}`; `collectSelections` merges their answers into one
+ * per suite. An unsplit run carries no `chunk`.
+ *
+ * @returns {{runs: Array<{suiteId: string, command: string, cwd: string|null, files?: string[],
+ *            chunk?: {index: number, of: number}, selector?: string, builtin?: string}>,
  *            notRun: {suiteId: string, reason: string}[]}}
  */
-function selectorInvocations({ suites = [], sweepScope = 'all', changedFiles = [], tier = 'sweep' } = {}) {
+function selectorInvocations({ suites = [], sweepScope = 'all', changedFiles = [], tier = 'sweep', platform = process.platform } = {}) {
   const runs = [];
   const notRun = [];
   // Validated before the empty-input return, so a misspelled tier is caught
@@ -1267,15 +1330,84 @@ function selectorInvocations({ suites = [], sweepScope = 'all', changedFiles = [
       continue;
     }
     try {
-      const run = { suiteId: suite.id, command: expandPlaceholders(suite[key], changedFiles), cwd: suiteCwd(suite) };
-      // The per-AC tier names which selector it ran, since it has two.
-      if (tier === 'scoped') run.selector = key;
-      runs.push(run);
+      const parts = expandChunked(suite[key], changedFiles, platform);
+      parts.forEach((part, i) => {
+        const run = { suiteId: suite.id, command: part.command, cwd: suiteCwd(suite) };
+        if (parts.length > 1) {
+          run.files = part.files;
+          run.chunk = { index: i + 1, of: parts.length };
+        }
+        // The per-AC tier names which selector it ran, since it has two.
+        if (tier === 'scoped') run.selector = key;
+        runs.push(run);
+      });
     } catch (err) {
       notRun.push({ suiteId: suite.id, reason: err.message });
     }
   }
   return { runs, notRun };
+}
+
+/**
+ * Run every selector run through `answer` and merge a split suite's parts
+ * into the one result per suite that `resolveSelection` reads (#4271).
+ *
+ * An unsplit run's result is passed through unchanged. A split suite's parts
+ * merge by one rule: a part that could not be spawned, exited non-zero, gave
+ * output that is not a recognized JSON document, or answered `full` makes the
+ * suite that part's answer — so the suite runs full and the report names why;
+ * otherwise the suite selects the union of the parts' tests (a test related
+ * to any changed file is related to the change set), and answers `none` only
+ * when every part did. `total` is taken from the parts.
+ *
+ * @param {Array<{suiteId: string, chunk?: {index: number, of: number}}>} runs - from selectorInvocations
+ * @param {(run: object) => {exitCode: number|null, stdout: string, spawnError?: string}} answer
+ * @returns {{selections: Object<string, object>, results: Array<{run: object, result: object}>}}
+ */
+function collectSelections(runs, answer) {
+  const results = runs.map((run) => ({ run, result: answer(run) || {} }));
+  const bySuite = new Map();
+  for (const entry of results) {
+    if (!bySuite.has(entry.run.suiteId)) bySuite.set(entry.run.suiteId, []);
+    bySuite.get(entry.run.suiteId).push(entry.result);
+  }
+  const selections = {};
+  for (const [suiteId, parts] of bySuite) selections[suiteId] = parts.length === 1 ? parts[0] : mergeSelectorParts(parts);
+  return { selections, results };
+}
+
+/** The one result a split suite's part results stand for (#4271): see collectSelections. */
+function mergeSelectorParts(parts) {
+  const tests = [];
+  let total;
+  let selected = false;
+  const reasons = [];
+  for (const part of parts) {
+    if (part.builtinFallback || part.spawnError || part.exitCode !== 0) return part;
+    let out;
+    try {
+      out = JSON.parse(String(part.stdout || ''));
+    } catch {
+      return part;
+    }
+    if (!out || !['selected', 'none'].includes(out.mode)) return part;
+    if (Number.isInteger(out.total)) total = Math.max(total || 0, out.total);
+    // Only a string reason, as resolveSelection keeps one unsplit.
+    if (typeof out.reason === 'string' && out.reason !== '') reasons.push(out.reason);
+    if (out.mode !== 'selected') continue;
+    // A part answering `selected` with no valid test contradicts itself:
+    // unsplit, resolveSelection runs it full (#3216), so here too it decides
+    // the suite rather than being swallowed by another part's tests.
+    const named = Array.isArray(out.tests) ? out.tests.filter((t) => typeof t === 'string' && t !== '') : [];
+    if (named.length === 0) return part;
+    selected = true;
+    for (const t of named) if (!tests.includes(t)) tests.push(t);
+  }
+  const reason = `${parts.length} selector parts${reasons.length > 0 ? `: ${[...new Set(reasons)].join('; ')}` : ''}`;
+  const doc = selected
+    ? { mode: 'selected', tests, ...(total !== undefined ? { total } : {}), reason }
+    : { mode: 'none', tests: [], ...(total !== undefined ? { total } : {}), reason };
+  return { exitCode: 0, stdout: JSON.stringify(doc) };
 }
 
 /**
@@ -1420,7 +1552,8 @@ function sweepInvocations({ suites = [], sweepScope = 'all', changedFiles = [], 
     const { tests, ...reported } = selection;
 
     // #3778: a selection split to fit the command line is one run per part,
-    // each carrying the suite id and selection. `prepare` belongs to the first
+    // each carrying the suite id and selection, its report naming the part
+    // (#4298). `prepare` belongs to the first
     // part only — it builds the tree once — so a failed prepare means no part
     // of this suite runs, exactly as for an unsplit run.
     commands.forEach((command, i) => {
@@ -1429,7 +1562,7 @@ function sweepInvocations({ suites = [], sweepScope = 'all', changedFiles = [], 
         phases.push({ phase: 'prepare', command: suite.prepare });
       }
       phases.push({ phase: 'full', command });
-      const run = { suiteId: suite.id, phases, cwd: suiteCwd(suite), kind: suite.kind, selection: reported };
+      const run = { suiteId: suite.id, phases, cwd: suiteCwd(suite), kind: suite.kind, selection: partSelection(reported, i, commands.length) };
       if (commands.length > 1) run.chunk = { index: i + 1, of: commands.length };
       runs.push(run);
     });
@@ -1532,21 +1665,18 @@ function scopedPlan({ root = process.cwd(), changedFiles = [], runSelector, plat
     return { ok: false, tier: 'scoped', source: resolved.source, error: `framework-config.json could not be read: ${resolved.error}` };
   }
   const files = changedFiles.map((f) => String(f).replace(/\\/g, '/'));
-  const selectorSet = selectorInvocations({ suites: resolved.suites, changedFiles: files, tier: 'scoped' });
-  const selections = {};
-  const selectors = [];
-  for (const run of selectorSet.runs) {
-    // #4164: the built-in paired selector is answered here, never spawned.
-    const result = run.builtin === PAIRED_SELECTOR
-      ? pairedSelection({ root, suite: resolved.suites.find((s) => s.id === run.suiteId), changedFiles: files })
-      : runSelector(run) || {};
-    selections[run.suiteId] = result;
-    selectors.push({
-      suiteId: run.suiteId, selector: run.selector, command: run.command, exitCode: result.exitCode,
-      ...(run.builtin ? { builtin: run.builtin } : {}),
-      ...(result.spawnError ? { spawnError: result.spawnError } : {}),
-    });
-  }
+  const selectorSet = selectorInvocations({ suites: resolved.suites, changedFiles: files, tier: 'scoped', platform });
+  // #4164: the built-in paired selector is answered here, never spawned.
+  // #4271: a split selector's parts are merged into one result per suite.
+  const { selections, results } = collectSelections(selectorSet.runs, (run) => (run.builtin === PAIRED_SELECTOR
+    ? pairedSelection({ root, suite: resolved.suites.find((s) => s.id === run.suiteId), changedFiles: files })
+    : runSelector(run)));
+  const selectors = results.map(({ run, result }) => ({
+    suiteId: run.suiteId, selector: run.selector, command: run.command, exitCode: result.exitCode,
+    ...(run.chunk ? { chunk: run.chunk } : {}),
+    ...(run.builtin ? { builtin: run.builtin } : {}),
+    ...(result.spawnError ? { spawnError: result.spawnError } : {}),
+  }));
   // #4034: a changed file absent from the root was deleted by the change.
   const fs = require('fs');
   const path = require('path');
@@ -1638,17 +1768,14 @@ function sweepReport({ root = process.cwd(), changedFiles = [], runSelector, run
     };
   }
 
-  const selectorSet = selectorInvocations({ suites: resolved.suites, sweepScope: resolved.sweepScope, changedFiles: files, tier: 'sweep' });
-  const selections = {};
-  const selectors = [];
-  for (const run of selectorSet.runs) {
-    const result = runSelector(run) || {};
-    selections[run.suiteId] = result;
-    selectors.push({
-      suiteId: run.suiteId, command: run.command, exitCode: result.exitCode,
-      ...(result.spawnError ? { spawnError: result.spawnError } : {}),
-    });
-  }
+  const selectorSet = selectorInvocations({ suites: resolved.suites, sweepScope: resolved.sweepScope, changedFiles: files, tier: 'sweep', platform });
+  // #4271: a split selector's parts are merged into one result per suite.
+  const { selections, results } = collectSelections(selectorSet.runs, runSelector);
+  const selectors = results.map(({ run, result }) => ({
+    suiteId: run.suiteId, command: run.command, exitCode: result.exitCode,
+    ...(run.chunk ? { chunk: run.chunk } : {}),
+    ...(result.spawnError ? { spawnError: result.spawnError } : {}),
+  }));
   // #4114: launched from the project root, a full run carries its suite's
   // worktreeExclude; launched inside a .tmp-wt-* worktree it is untouched.
   const path = require('path');
@@ -1729,9 +1856,9 @@ function tier1Report({ root = process.cwd(), changedFiles = [], runSelector, run
     return { ok: false, tier: 'tier1', source: resolved.source, changedFiles: files, error: `framework-config.json could not be read: ${resolved.error}`, runs: [], deferred: [], blocksReview: true };
   }
   const suites = resolved.suites;
-  const selectorSet = selectorInvocations({ suites, changedFiles: files });
-  const selections = {};
-  for (const run of selectorSet.runs) selections[run.suiteId] = runSelector(run) || {};
+  const selectorSet = selectorInvocations({ suites, changedFiles: files, platform });
+  // #4271: a split selector's parts are merged into one result per suite.
+  const { selections } = collectSelections(selectorSet.runs, runSelector);
   const fs = require('fs');
   const path = require('path');
   // A changed file absent from the worktree was deleted by the change (#4034).
@@ -2000,6 +2127,7 @@ module.exports = {
   scopedInvocations,
   sweepInvocations,
   selectorInvocations,
+  collectSelections,
   resolveConcurrency,
   isWholeRepo,
   deferredInvocations,

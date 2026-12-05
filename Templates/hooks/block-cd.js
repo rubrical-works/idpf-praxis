@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.126.0
+ * @framework-script 0.127.0
  * block-cd.js
  *
  * PreToolUse hook that blocks working-directory changes in the Bash and
@@ -31,6 +31,39 @@ const DENY_REASON =
   'Use absolute paths instead (e.g., `ls /full/path/to/dir`), or pass the directory to the command directly (e.g., `git -C /path log`).';
 
 const SEPARATORS = ['&&', '||', ';', '|', '&', '(', ')', '\n'];
+
+/**
+ * The index after the quoted text that opens at `q` (a `'` or `"`), never
+ * past `limit`. In double quotes a `\` escapes the next character.
+ * @param {string} s
+ * @param {number} q
+ * @param {number} limit
+ * @returns {number}
+ */
+function skipQuoted(s, q, limit) {
+  let j = q + 1;
+  while (j < limit && s[j] !== s[q]) j += (s[q] === '"' && s[j] === '\\') ? 2 : 1;
+  return Math.min(j + 1, limit);
+}
+
+/**
+ * The index after the `)` matching the `(` at `open`, read before `limit`
+ * with quoted text skipped (#4276), or -1 when it is not closed there.
+ * @param {string} s
+ * @param {number} open
+ * @param {number} limit
+ * @returns {number}
+ */
+function closeParen(s, open, limit) {
+  let depth = 0;
+  for (let j = open; j < limit;) {
+    if (s[j] === "'" || s[j] === '"') { j = skipQuoted(s, j, limit); continue; }
+    if (s[j] === '(') depth++;
+    else if (s[j] === ')' && --depth === 0) return j + 1;
+    j++;
+  }
+  return -1;
+}
 
 /**
  * Split a command line into the raw text of each command segment (#4119):
@@ -78,17 +111,44 @@ function splitSegments(command, shell) {
       continue;
     }
     // Arithmetic `$(( … ))` / `(( … ))` is one word: its `<<` is a shift, never a heredoc.
+    // As in gh.js `splitShell` (#4276), `((` is arithmetic only when the `)` matching its
+    // second `(` is directly followed by `)`. Otherwise (`((cd x) )`, `$((cd x) )`) bash
+    // runs nested subshells, so the form falls through to the `(` separator.
     if (bash && (s.startsWith('$((', i) || (s.startsWith('((', i) && atWordStart()))) {
-      let j = i + (c === '$' ? 1 : 0);
-      let depth = 0;
-      do {
-        if (s[j] === '(') depth++;
-        else if (s[j] === ')') depth--;
-        j++;
-      } while (j < s.length && depth > 0);
-      current += s.slice(i, j);
-      i = j;
-      continue;
+      const second = i + (c === '$' ? 2 : 1);
+      const j = closeParen(s, second, s.length);
+      if (j !== -1 && s[j] === ')') {
+        // Bash still runs a `$( … )` or backtick substitution inside the
+        // arithmetic, as gh.js reads it: its commands are segments of their own.
+        // Bash expands both inside double quotes, so only single-quoted text
+        // is skipped; a `'` inside double quotes is literal.
+        let inDouble = false;
+        for (let k = second + 1; k < j - 1; k++) {
+          if (s[k] === '\\') { k++; continue; }
+          if (s[k] === '"') { inDouble = !inDouble; continue; }
+          if (s[k] === "'" && !inDouble) {
+            k = skipQuoted(s, k, j - 1) - 1;
+            continue;
+          }
+          if (s[k] === '`') {
+            const close = s.indexOf('`', k + 1);
+            const end = close === -1 || close > j - 1 ? j - 1 : close;
+            segments.push(...splitSegments(s.slice(k + 1, end), shell));
+            k = end;
+            continue;
+          }
+          if (s[k] !== '$' || s[k + 1] !== '(') continue;
+          // The whole `$(…)` is split again, so a nested `$(( … ))` stays
+          // arithmetic and a `$( … )` yields the commands it runs.
+          const close = closeParen(s, k + 1, j - 1);
+          const end = close === -1 ? j - 1 : close;
+          segments.push(...splitSegments(s.slice(k, end), shell));
+          k = end - 1;
+        }
+        current += s.slice(i, j + 1);
+        i = j + 1;
+        continue;
+      }
     }
     // A `<<<` here-string is one operator: never let its last two `<` read as a heredoc.
     if (bash && s.startsWith('<<<', i)) { current += '<<<'; i += 3; continue; }

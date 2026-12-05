@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.126.0
+ * @framework-script 0.127.0
  * concurrency-plan.js — Disjointness over declared scope, and the
  * `--concurrent` grouping plan (#3126, PRD Concurrent-Work Story 1.9)
  *
@@ -605,6 +605,32 @@ function scheduleLayers(eligibleInOrder, dependsOn) {
 }
 
 /**
+ * The tail members in the order they run (#4278): each after every tail
+ * member it depends on, Processing Order breaking ties. Processing Order is
+ * user-editable and not assumed topological (#3238), and the tail runs one
+ * member at a time with no STOP under --nonstop, so a dependent listed first
+ * would be worked before what it needs. Members on a cycle keep Processing
+ * Order: no order satisfies them, and the cycle is named in their reason.
+ *
+ * @param {object[]} tailInfos - classified infos, in Processing Order
+ * @param {Object<number, number[]>} edges
+ * @returns {object[]}
+ */
+function tailInDependencyOrder(tailInfos, edges) {
+  const inTail = new Set(tailInfos.map((c) => c.number));
+  const waiting = new Map(tailInfos.map((c) => [c.number, new Set((edges[c.number] || []).filter((d) => inTail.has(d) && d !== c.number))]));
+  const out = [];
+  while (waiting.size > 0) {
+    const next = tailInfos.find((c) => waiting.has(c.number) && waiting.get(c.number).size === 0)
+      || tailInfos.find((c) => waiting.has(c.number));
+    out.push(next);
+    waiting.delete(next.number);
+    for (const deps of waiting.values()) deps.delete(next.number);
+  }
+  return out;
+}
+
+/**
  * Build the concurrency plan for a set of active members.
  *
  * @param {{members?: object[], processingOrder?: number[], maxAgents?: number,
@@ -626,8 +652,9 @@ function scheduleLayers(eligibleInOrder, dependsOn) {
  *   Groups are dependency layers, in layer order, each packed greedily by the
  *   cap and by disjointness in Processing Order — which is also the
  *   merge-back order within a group.
- *   The tail follows Processing Order; members absent from it are appended
- *   in input order. `noGroupReason` is set only when there is no group, and
+ *   The tail follows Processing Order, except that a member never precedes
+ *   a tail member it depends on (#4278); members absent from Processing
+ *   Order are appended in input order. `noGroupReason` is set only when there is no group, and
  *   says why.
  */
 function buildPlan({ members: allMembers = [], processingOrder = [], maxAgents, source, protectedPatterns, dependencies, worktreeHookRegistered, exists, resume } = {}) {
@@ -687,15 +714,14 @@ function buildPlan({ members: allMembers = [], processingOrder = [], maxAgents, 
     if (behind.length > 0) deferred.push({ number: c.number, behind });
   }
   const layers = scheduleLayers(eligibleInfos.map((c) => c.number), dependsOn);
-  const tail = ordered
-    .filter((c) => c.disposition === 'tail')
+  const tail = tailInDependencyOrder(ordered.filter((c) => c.disposition === 'tail'), edges)
     .map((c) => ({ number: c.number, cause: c.cause, reason: c.reason }));
 
   // #3224: without the WorktreeCreate hook a member's worktree would start
   // from the remote default branch, so nothing may run concurrently. Only an
   // explicit false triggers this; omitted means the caller did not resolve it.
   if (worktreeHookRegistered === false && members.length > 0) {
-    const fallback = ordered.map((c) => (c.disposition === 'tail'
+    const fallback = tailInDependencyOrder(ordered, edges).map((c) => (c.disposition === 'tail'
       ? { number: c.number, cause: c.cause, reason: c.reason }
       : { number: c.number, cause: WORKTREE_HOOK_MISSING, reason: WORKTREE_HOOK_MISSING_REASON }));
     return { maxAgents: cap, source: capSource, groups: [], layers: [], dependsOn: {}, deferred: [], tail: fallback, members: ordered, finishOnly, held, heldBehind, noGroupReason: WORKTREE_HOOK_MISSING_REASON };

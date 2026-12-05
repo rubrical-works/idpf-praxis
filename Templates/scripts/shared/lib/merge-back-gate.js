@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.126.0
+ * @framework-script 0.127.0
  * merge-back-gate.js — The Merge-Back Review Gate for concurrent `/work`
  * (#3130, PRD Concurrent-Work Story 1.13)
  *
@@ -63,7 +63,7 @@ const path = require('path');
 const scopeDrift = require('../scope-drift-check.js');
 const logChangedFiles = require('../log-changed-files.js');
 const { extractAcceptanceCriteria } = require('./checkbox-scan.js');
-const { scopedInvocations, selectorInvocations, classifyRunResult } = require('./test-runner.js');
+const { scopedInvocations, selectorInvocations, collectSelections, classifyRunResult } = require('./test-runner.js');
 // A path as git wrote it, unquoted (#3377); shared since #3382.
 const { unquoteGitPath } = require('./git-path.js');
 
@@ -267,13 +267,12 @@ function selectedNoneDeferrals({ suites, changedFiles, selectedNone = [], exists
  *     {exitCode: number|null, stdout: string, spawnError?: string}}} input
  * @returns {object|undefined} selector results keyed by suite id
  */
-function selectorSelections({ suites, changedFiles, root, runSelector }) {
+function selectorSelections({ suites, changedFiles, root, runSelector, platform = process.platform }) {
   if (typeof runSelector !== 'function') return undefined;
-  const selections = {};
-  for (const run of selectorInvocations({ suites, changedFiles }).runs) {
-    selections[run.suiteId] = runSelector(run, { root });
-  }
-  return selections;
+  // #4271: a selector over the command-line budget is split into parts, and
+  // collectSelections merges their answers into one result per suite.
+  const { runs } = selectorInvocations({ suites, changedFiles, platform });
+  return collectSelections(runs, (run) => runSelector(run, { root })).selections;
 }
 
 // #4014: the repo-state staleness test, and the check it makes.
@@ -1081,14 +1080,24 @@ const isMinimizeRecord = (file) => typeof file === 'string' && file.replace(/\\/
 const RESTAMP_NOTE = `Only the parent can clear these: run \`node .claude/scripts/framework/minimize-helper.js record\` on the tracker after merge-back, as \`record\` refuses in a worktree (#3999). They were not sent to a fix cycle.`;
 
 /**
+ * Whether a review's minimize-record findings are the parent's restamp
+ * (#4243): only when the review carries the plan's `restamp` note — a
+ * member-touched minimized source whose record the reviewer was told not to
+ * expect. Without it the member edited the record itself, and a finding on
+ * that edit is the member's to fix.
+ */
+const recordIsParents = (tier3) => !!(tier3 && tier3.restamp);
+
+/**
  * A `fail` review with its minimize-record findings taken out (#4233): the
  * warn path's split (correctnessDisposition) made on the fail path too. The
  * record findings go to `restamp`; the verdict is re-derived from the rest —
  * fail while a fail-status finding remains, else warn or pass — and the
- * reviewer's own is kept as `reviewerVerdict`. Any other review is unchanged.
+ * reviewer's own is kept as `reviewerVerdict`. Any other review, or one with
+ * no `restamp` note (#4243), is unchanged.
  */
 function splitRecordFailFindings(tier3) {
-  if (!tier3 || tier3.skipped || tier3.ok === false || tier3.verdict !== 'fail' || !Array.isArray(tier3.findings)) return { tier3, restamp: [] };
+  if (!tier3 || tier3.skipped || tier3.ok === false || tier3.verdict !== 'fail' || !Array.isArray(tier3.findings) || !recordIsParents(tier3)) return { tier3, restamp: [] };
   const records = tier3.findings.filter((f) => f && f.status !== 'pass' && isMinimizeRecord(f.file));
   if (!records.length) return { tier3, restamp: [] };
   const rest = tier3.findings.filter((f) => !records.includes(f));
@@ -1138,6 +1147,29 @@ function derivedOutputSources({ files = [], root = process.cwd() } = {}) {
     for (const p of named) if (!outputs.includes(p)) outputs.push(p);
   }
   return { sources, outputs };
+}
+
+/**
+ * The Tier 3 plan's restamp note (#4233), or null: the non-command sources
+ * among `sources` (derivedOutputSources), whose record only the parent stamps.
+ */
+function restampOf(sources) {
+  const restampSources = sources.filter((s) => !isCommandSource(s));
+  return restampSources.length
+    ? { sources: restampSources, note: `Tier 3 told the reviewer the minimize record is not this change's to stamp: ${restampReason(restampSources)}. Run it after merge-back, before the post-merge pass.` }
+    : null;
+}
+
+/**
+ * The restamp note for a review the CLI read from the reviewer's document
+ * (#4243): derived again from the files the plan derived it from, so the
+ * record split excuses exactly what the plan excused. `files` is the plan's
+ * input — the member's touched paths, else its declared ones.
+ */
+function withPlanRestamp(tier3, { files = [], root = process.cwd() } = {}) {
+  if (!tier3 || tier3.skipped) return tier3;
+  const restamp = restampOf(derivedOutputSources({ files, root }).sources);
+  return restamp ? { ...tier3, restamp } : tier3;
 }
 
 /**
@@ -1220,14 +1252,14 @@ function planTier3({ issue, acceptanceCriteria = [], filesToModify = [], expande
 
   // #4233: the parent is told to restamp, as Tier 1's staleness deferral does —
   // the reviewer was told the record is not this change's to stamp.
-  const restampSources = derived.sources.filter((s) => !isCommandSource(s));
+  const restamp = restampOf(derived.sources);
 
   return {
     tier: 3,
     skipped: false,
     outputPath,
     treeBeforePath,
-    ...(restampSources.length ? { restamp: { sources: restampSources, note: `Tier 3 told the reviewer the minimize record is not this change's to stamp: ${restampReason(restampSources)}. Run it after merge-back, before the post-merge pass.` } } : {}),
+    ...(restamp ? { restamp } : {}),
     // A typed request carries the parent's fallback step (#3500).
     // idpf-diff-reviewer since #3507's comparison passed (Construction/Design-
     // Decisions/2026-11-01-diff-reviewer-comparison.md); Step 4g and Tier 3 share it.
@@ -1959,8 +1991,37 @@ function findingImpact(finding, { rule, fileLines } = {}) {
  * A line that only closes a block: brackets and separators (`}`, `});`, `]`,
  * `),`), a shell or Ruby keyword closer (`fi`, `done`, `esac`, `end`), or a
  * markup closing tag (`</div>`). A comment before one documents nothing.
+ * Tested after `stripTrailingComment`, so a closer may carry a trailing
+ * comment in its file's own syntax (#4275).
  */
 const CLOSING_ONLY = /^(?:[)\]}]+|fi|done|esac|end|<\/[\w:.-]+>)[;,]?$/;
+
+/**
+ * `text` without a trailing comment in `ext`'s own syntax (#4275), trimmed:
+ * a line comment (`} // end if`, `fi  # end`, honoring its notPrefix) or a
+ * same-line block comment (`});  /* done *\/`, `</div> <!-- x -->`) with
+ * nothing but another comment after it. A block comment followed by code, or
+ * a comment syntax the extension does not use (`} # x` in `.js`), is left in
+ * place, so the line is not read as only a closer. Used for the closer test
+ * alone: a code line with a trailing comment stays code.
+ */
+function stripTrailingComment(text, ext, rule) {
+  const lineComments = rule.lineComments.filter((x) => x.extensions.includes(ext));
+  const blocks = rule.blockComments.filter((x) => x.extensions.includes(ext));
+  // `s` with its comment tail, found at or after `from`, removed.
+  const strip = (s, from) => {
+    for (let i = from; i < s.length; i += 1) {
+      if (lineComments.some((c) => s.startsWith(c.prefix, i) && !(c.notPrefix && s.startsWith(c.notPrefix, i)))) return s.slice(0, i).trim();
+      const b = blocks.find((x) => s.startsWith(x.open, i));
+      if (!b) continue;
+      const end = s.indexOf(b.close, i + b.open.length);
+      const rest = end === -1 ? '' : s.slice(end + b.close.length).trim();
+      return rest === '' || strip(rest, 0) === '' ? s.slice(0, i).trim() : s;
+    }
+    return s;
+  };
+  return strip(String(text).trim(), 1);
+}
 
 /**
  * Whether the comment block holding line `n` immediately precedes the code it
@@ -1975,7 +2036,7 @@ function documentsCode(lines, n, ext, rule) {
   while (next <= lines.length && isCommentLine(lines, next, ext, rule)) next += 1;
   if (next > lines.length) return false;
   const text = lines[next - 1].trim();
-  return text !== '' && !CLOSING_ONLY.test(text);
+  return text !== '' && !CLOSING_ONLY.test(stripTrailingComment(text, ext, rule));
 }
 
 /**
@@ -2023,7 +2084,9 @@ const nextFailNote = (cycle, limit, last) => (cycle < limit ? 'a further fail bu
  * only; it changes no severity and no verdict.
  * A normal finding on `minimize-records.json` (#4233), under any criterion,
  * is listed in `restamp`: only the parent's `record` stamp after merge-back
- * can clear it (#3999), so it is never fixed and never filed.
+ * can clear it (#3999), so it is never fixed and never filed — when the
+ * review carries the plan's `restamp` note (#4243); without one it is
+ * dispositioned like any other finding.
  * Low-impact findings never trigger the cycle and are never filed. The order
  * is fixed — no prompt chooses between fix and file.
  *
@@ -2041,8 +2104,10 @@ function correctnessDisposition({ tier3, classes, fixCycles = 0, reviewCycles = 
   const notFiled = weighed.filter((w) => w.impact === 'low').map(({ finding, source, why }) => ({ finding, source, ...(why ? { why } : {}) }));
   // #4233: a normal finding on the minimize record only the parent's restamp
   // after merge-back can clear — never fixed, never filed, under any criterion.
-  const restamp = weighed.filter((w) => w.impact !== 'low' && isMinimizeRecord(w.finding.file)).map(({ finding }) => ({ finding, note: RESTAMP_NOTE }));
-  const allNormal = weighed.filter((w) => w.impact !== 'low' && !isMinimizeRecord(w.finding.file)).map((w) => w.finding);
+  // #4243: only when the review carries the plan's restamp note.
+  const isParentsRecord = (f) => recordIsParents(tier3) && isMinimizeRecord(f.file);
+  const restamp = weighed.filter((w) => w.impact !== 'low' && isParentsRecord(w.finding)).map(({ finding }) => ({ finding, note: RESTAMP_NOTE }));
+  const allNormal = weighed.filter((w) => w.impact !== 'low' && !isParentsRecord(w.finding)).map((w) => w.finding);
   // #4157: outside the ACs (the reviewer's flag) is filed, never fixed.
   const outsideAcs = allNormal.filter((f) => f.outsideScope === true).map((finding) => ({ finding, reason: FILE_REASONS.outsideAcs }));
   const normal = allNormal.filter((f) => f.outsideScope !== true);
@@ -4085,6 +4150,9 @@ function runCli(argv, seams = {}) {
         ...(scopesRead === 1 + siblings.length ? { runPaths } : {}),
       });
       if (ledger.error) tier3 = { ...tier3, ledgerError: ledger.error };
+      // #4243: the plan's restamp note, from the files tier3-plan read — touched, else declared.
+      const t1scope = tier1.scope || {};
+      tier3 = withPlanRestamp(tier3, { files: Array.isArray(t1scope.touched) && t1scope.touched.length ? t1scope.touched : (t1scope.declaredScope || []), root });
     }
     const reviewCycles = reviewCycleLimitOf(opts, root);
     const decided = {
@@ -4158,11 +4226,12 @@ function runCli(argv, seams = {}) {
     // The issue's declared scope is the run (#3263): another session's write
     // outside it during the review is reported, never failed.
     const runPaths = scopeDrift.parseDeclaredScope(bodyOf(issue, bodyFileMap(opts['--body-file'], issue))).paths;
-    const tier3 = evaluateTier3({
+    // #4243: the plan's restamp note, from the declared scope review-plan read.
+    const tier3 = withPlanRestamp(evaluateTier3({
       issue, outputPath: rootRelative(root, opts['--tier3']), exists, text: exists ? fs.readFileSync(out, 'utf8') : '',
       treeBefore, treeBeforeIntact: sha256(treeBefore) === String(opts['--tree-before-sha']).toLowerCase(),
       treeAfter: git(TREE_STATUS_ARGS), root, ...(runPaths.length ? { runPaths } : {}),
-    });
+    }), { files: runPaths, root });
     // #4035: a review over --nonstop post-review fix commits has no fix cycle
     // left — the member's own review spent it — so a fail halts at once.
     const postReviewFix = !!opts['--post-review-fix'];
@@ -4509,6 +4578,7 @@ module.exports = {
   stalenessDeferrals,
   settleEnvironment,
   runTier1,
+  selectorSelections,
   defaultStaleMirrors,
   reusableRun,
   memberBase,

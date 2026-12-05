@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.126.0
+ * @framework-script 0.127.0
  *
  * The pre-push test run (#3973): the tests covering every file a push would
  * publish, run locally before the push. One implementation for `/done` Step 0
@@ -192,11 +192,11 @@ function runPrePushTests({
 
   // Selectors run through runner-probe.js runSelectorCommand — the runner the
   // per-AC plan uses — which contains the suite cwd and bounds the run.
-  const selections = {};
-  const sel = testRunner.selectorInvocations({ suites: resolved.suites, sweepScope: resolved.sweepScope, changedFiles: files });
-  for (const s of sel.runs) {
-    selections[s.suiteId] = runSelectorCommand({ command: s.command, cwd: s.cwd }, { root, exec: throwingExec(exec) });
-  }
+  // #4271: a selector over the command-line budget is split into parts, and
+  // collectSelections merges their answers into one result per suite.
+  const sel = testRunner.selectorInvocations({ suites: resolved.suites, sweepScope: resolved.sweepScope, changedFiles: files, platform });
+  const { selections } = testRunner.collectSelections(sel.runs,
+    (s) => runSelectorCommand({ command: s.command, cwd: s.cwd }, { root, exec: throwingExec(exec) }));
 
   const plan = testRunner.sweepInvocations({
     suites: resolved.suites, sweepScope: resolved.sweepScope, changedFiles: files, selections, source: resolved.source, platform,

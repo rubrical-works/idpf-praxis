@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.126.0
+ * @framework-script 0.127.0
  * @description Interactive issue-to-branch assignment. Lists unassigned issues and open branches, supports direct assignment via arguments, and --add-ready flag for bulk-assigning all unassigned 'ready' status issues to the current branch. Used by /assign-branch command.
  * @checksum sha256:placeholder
  *
@@ -56,7 +56,7 @@ const PARALLEL_THRESHOLD = 3;          // Use parallel assignment above this cou
 const PER_ISSUE_MOVE_MS = 3000;        // Added to the batched move's budget per issue (#3525)
 const BATCH_MOVE_TIMEOUT_CAP_MS = 90000; // Ceiling on that budget, below the 120000 ms Bash call limit (#4050)
 const MOVE_BUDGET_MS = 90000;          // Shared by the batched move and its per-issue fallbacks (#4091), as done-preamble.js MOVE_BUDGET_MS
-const MOVE_VERIFY_RESERVE_MS = 10000;  // Part of MOVE_BUDGET_MS the batched spawn leaves for the Branch reads after a cut-off, as done-preamble.js (#4091)
+const MOVE_VERIFY_RESERVE_MS = 10000;  // Part of MOVE_BUDGET_MS the batched spawn leaves for the Branch reads after a failed batched move, as done-preamble.js (#4091, #4283)
 const RUN_BUDGET_MS = 110000;         // Ends the link phase too, 10 s below the 120000 ms Bash call limit (#4091)
 const LABEL_BATCH_CAP = 50;            // Issues per batched GraphQL label query (#3724)
 
@@ -668,8 +668,9 @@ async function assignToBranch(issueNumber, branch, useCurrent = false) {
  * clipped to what is left of it less MOVE_VERIFY_RESERVE_MS, and a fallback —
  * bounded by DEFAULT_TIMEOUT_MS — starts only while that bound still fits. A
  * parallel group's members start together, so the group is checked once,
- * before it starts. After a batched move cut off by its timeout, each
- * member's Branch field is read within the reserve: a member already on the
+ * before it starts. After a batched move that did not succeed — cut off by its
+ * timeout or failed on its own (#4283) — each member's Branch field is read
+ * within the reserve: a member already on the
  * branch is assigned (and so linked), the rest fall back while the budget
  * fits. A member left without a fallback is reported as attempted by the
  * batched move; "not attempted — move budget spent" is only for a batch whose
@@ -699,8 +700,8 @@ async function assignIssuesToBranch(issueNumbers, branch, useCurrent = false, de
     // bulk update of N issues") before updating anything.
     const confirm = issueNumbers.length > 1 ? ['--yes'] : [];
     // The batched spawn leaves MOVE_VERIFY_RESERVE_MS of the budget unused, so
-    // a board read still fits after a cut-off. execFile reads a timeout of 0
-    // as "none", so a budget that leaves nothing skips the spawn.
+    // a board read still fits after a cut-off or a failure. execFile reads a
+    // timeout of 0 as "none", so a budget that leaves nothing skips the spawn.
     const timeout = Math.min(batchMoveTimeoutMs(issueNumbers.length), remaining() - MOVE_VERIFY_RESERVE_MS);
     if (timeout <= 0) {
         for (const num of issueNumbers) notAttempted(num);
@@ -717,35 +718,34 @@ async function assignIssuesToBranch(issueNumbers, branch, useCurrent = false, de
 
     console.log(`  ⚠ Batched move failed (${describeExecFailure(batched)}) — assigning one issue at a time to find the failures`);
     const done = new Set();
-    // A batched move cut off by its timeout may have set some members' Branch
-    // before it died. Each member's Branch field is read, side by side, within
-    // the reserve the spawn left unused; a member already on the branch is
-    // assigned, so it is linked to the tracker like any other (as
-    // done-preamble.js moveManyToDone reads board status after a cut-off, #4092).
+    // Whenever the batched move ran and did not succeed, each member's Branch
+    // field is read, side by side, within the reserve the spawn left unused
+    // (#4092); a member already on the branch is assigned, so it is linked to
+    // the tracker like any other, and is not moved again. Not only after a
+    // cut-off (#4277, #4283): a cut-off call may have set some members' Branch
+    // before it died, and gh-pmu prints `failed` — and exits non-zero — for a
+    // member whose alias came back with an error, a mutation GitHub may still
+    // have applied. done-preamble.js moveManyToDone reads board status the same way.
     const boardBranch = new Map();
-    if (batched.timedOut) {
-        const readBranch = deps.readBranch || readIssueBranch;
-        const read = await Promise.all(issueNumbers.map(async (num) => {
-            try { return await readBranch(num, MOVE_VERIFY_RESERVE_MS); } catch (_e) { return null; }
-        }));
-        issueNumbers.forEach((num, i) => {
-            boardBranch.set(num, read[i]);
-            if (read[i] === branch) {
-                done.add(num);
-                console.log(`  → Assigned #${num} to ${displayBranch} (confirmed on the board after the batched move was cut off)`);
-            }
-        });
-    }
-    // A member the batched call attempted but did not confirm, with no fallback
-    // left in the budget: said so, never "not attempted".
-    const noFallback = (num) => {
-        if (batched.timedOut) {
-            const seen = boardBranch.get(num);
-            console.log(`    ⚠ #${num} not assigned: the batched move attempted it and was cut off by its ${timeout} ms timeout ` +
-                `(Branch field ${seen == null ? 'unreadable' : `"${seen}"`}), and no fallback fit the ${budgetMs} ms move budget`);
-        } else {
-            console.log(`    ⚠ #${num} not assigned: the batched move did not assign it, and no fallback fit the ${budgetMs} ms move budget`);
+    const readBranch = deps.readBranch || readIssueBranch;
+    const read = await Promise.all(issueNumbers.map(async (num) => {
+        try { return await readBranch(num, MOVE_VERIFY_RESERVE_MS); } catch (_e) { return null; }
+    }));
+    const how = batched.timedOut ? 'the batched move was cut off' : 'the batched move reported failure';
+    issueNumbers.forEach((num, i) => {
+        boardBranch.set(num, read[i]);
+        if (read[i] === branch) {
+            done.add(num);
+            console.log(`  → Assigned #${num} to ${displayBranch} (confirmed on the board after ${how})`);
         }
+    });
+    // A member the batched call attempted but did not confirm, with no fallback
+    // left in the budget: said so, with the Branch value read, never "not attempted".
+    const noFallback = (num) => {
+        const seen = boardBranch.get(num);
+        const outcome = batched.timedOut ? `was cut off by its ${timeout} ms timeout` : 'failed';
+        console.log(`    ⚠ #${num} not assigned: the batched move attempted it and ${outcome} ` +
+            `(Branch field ${seen == null ? 'unreadable' : `"${seen}"`}), and no fallback fit the ${budgetMs} ms move budget`);
     };
     const pending = issueNumbers.filter(num => !done.has(num));
     const fits = () => remaining() >= DEFAULT_TIMEOUT_MS;
