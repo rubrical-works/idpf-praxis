@@ -206,7 +206,7 @@ Where `#42` is the proposal's tracking issue number.
    - **Ready with minor revisions** — Small issues, non-blocking
    - **Needs revision** — Significant concerns to address first
    - **Needs major rework** — Fundamental issues
-5. Updates the proposal file (increments `Reviews` count, appends to Review Log)
+5. Updates the proposal file (increments `Reviews` count, appends to Review Log) and commits that file alone, referencing the proposal issue
 6. Posts a review comment on the GitHub issue
 
 **If revisions are needed:**
@@ -394,6 +394,8 @@ Review the **PRD before the test plan**. The test plan is derived from the PRD's
 /create-backlog #55          ← Blocked until "PRD reviewed" is checked and #56 is closed
 ```
 
+Like `/review-proposal`, `/review-prd` and `/review-test-plan` commit the document they reviewed (its review count, Review Log row and any approval checklist boxes written) — that file alone, referencing the reviewed issue.
+
 The **test plan approval issue** (labeled `test-plan` + `approval-required`) is the final gate — `/create-backlog` will not proceed until it is closed. This is an approval gate issue, not a work item: close it by checking its checklist boxes and moving it to `done` directly (no `/work` needed).
 
 When the review is approvable, `/review-test-plan` offers to check the gates its findings support — asking first, by default. A project can set `testPlanGateConfirmation: "when-blocked"` in `framework-config.json` to have passing auto-checkable gates written without that prompt; they are recorded as decided by the setting, and any gate that needs a human or is blocked is still asked about. Closing the approval issue stays with you.
@@ -420,7 +422,8 @@ Where `#55` is the PRD tracking issue.
 4. Creates epic issues (labeled `epic`) with sub-issue story links
 5. Creates story issues (labeled `story`) with TDD test skeletons embedded in the body
 6. All issues start in `backlog` status
-7. Optionally suggests relevant skills to install based on story content
+7. Sets the PRD document's status to `Backlog Created` and commits it, naming the epics and stories created
+8. Optionally suggests relevant skills to install based on story content
 
 **What it creates:**
 - Epic issues: `Epic: Theme Management`, `Epic: User Preferences`
@@ -534,7 +537,7 @@ Each acceptance criterion goes through this cycle. You'll see progress as it wor
 
 **Three ways to run an epic.** The default above is one story at a time with a STOP after each. `--nonstop` removes the STOPs and runs every story to `in_review` before stopping once. `--concurrent` keeps the one-at-a-time safety where it matters and adds parallelism where it is provably safe: stories whose declared files do not overlap and whose `**Depends on:**` lines are satisfied run at once, each in its own worktree with its own agent, and are merged back through a review gate. It runs every group in one go — no STOP per group — and **STOPs once, at the end**, with a report naming every group and each story's status; stories the plan cannot prove safe run one at a time after the last group. Anything that needs you (a merge conflict, a failed gate, unresolved review findings, a failing test sweep) halts the run with every worktree kept. Add `--nonstop` for the rolling schedule: a story starts as soon as a slot frees rather than when its whole group has finished.
 
-**Under `--nonstop`, recoverable failures are fixed before the run halts.** A test that fails after the GREEN step, or a failing end-of-run test sweep (attributed to the one story that owns it), gets a bounded number of automatic fix attempts — 2 per failure unless you change it with `/nonstop-config --attempts N` (1 to 5). A review that fails gets a bounded number of fix cycles too — 2 unless you change it with `/nonstop-config --review-cycles N` (1 to 5); without `--nonstop` a failed review always gets exactly one. A failed `gh pmu` call is retried once. The run still halts when a fix limit is reached, when a sweep failure cannot be traced to a single story, when a review still fails after its last fix cycle, on unresolved review findings, or on a merge conflict; the halt report lists every fix attempt made.
+**Under `--nonstop`, recoverable failures are fixed before the run halts.** A test that fails after the GREEN step, or a failing end-of-run test sweep (attributed to the one story that owns it), gets a bounded number of automatic fix attempts — 2 per failure unless you change it with `/nonstop-config --attempts N` (1 to 5). A review that fails gets a bounded number of fix cycles too — 2 unless you change it with `/nonstop-config --review-cycles N` (1 to 5), the same with or without `--nonstop`. A failed `gh pmu` call is retried once. The run still halts when a fix limit is reached, when a sweep failure cannot be traced to a single story, when a review still fails after its last fix cycle, on unresolved review findings, or on a merge conflict; the halt report lists every fix attempt made.
 
 | Choose | When |
 |---|---|
@@ -577,7 +580,7 @@ All three levels of review are valid. The depth of your review is a quality mult
 
 **What happens:**
 1. Validates the issue is in `in_review` status
-2. Runs your declared test suites over the files changed in the unpushed commits (whenever a push will follow). A failing test stops `/done` with nothing closed or pushed; files no suite tested are named and never counted as a pass
+2. Runs your declared test suites over the files changed in the unpushed commits (whenever a push will follow). A failing test stops `/done` with nothing closed or pushed; files no suite tested are named and never counted as a pass. When a `/work --nonstop` end-of-run sweep already passed over the same tree for every issue being completed, a suite it ran in full with the same command is not run again; `/done` names each such suite as skipped — trusted, not verified — never as passed
 3. Moves to `done`; the board's **Auto-close issue** workflow then closes the issue (see [Kanban Template Setup, step 5](06-Kanban-Template-Setup.md#5-confirm-the-auto-close-issue-workflow)). That close happens asynchronously and not always, so `/done` reads each moved issue's GitHub state afterward: an issue that is Done on the board but still open is reported as **NOT closed**, by number, never as a plain `→ Done`
 4. Offers to document design decisions in `Construction/Design-Decisions/`
 5. Commits and pushes changes. If someone else pushed to the branch in the meantime, your commits are rebased onto theirs before the push, and the tests run again on the rebased commits — `/done` only pushes a head it tested. A conflict stops the push with the tree unchanged; `/sync-branch` then shows what diverged and resolves it.
@@ -623,6 +626,7 @@ All three levels of review are valid. The depth of your review is a quality mult
 - Shows the PR's checks: CI is gated on the PR, not on the push
 - You approve and merge the PR — the merge retries transient GitHub failures and falls back to the REST API; a real refusal (conflict, required check) stops the release
 - Shows the close preview again (work may have moved since the start), then closes the branch tracker issue
+- Moves local `main` to the merged commit only when it fast-forwards to `origin/main`; otherwise the release stops before tagging, with any uncommitted changes kept in a stash and `main` left where it was
 - Tags the release on `main` (e.g., `v1.0.0`)
 - Pushes the tag
 - Updates GitHub Release notes

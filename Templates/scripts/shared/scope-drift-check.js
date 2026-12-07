@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
+ * @framework-script 0.128.0
  * @description Step 4c state-drift gate (#2404). Compares the files touched by
  * the current sub-issue's commits against a declared scope parsed from the
  * issue body, and against an always-protected paths list from
@@ -37,6 +37,9 @@ const { issueRefGrepPattern, collectTouchedPaths } = require('./lib/issue-ref-ma
 // here is what let five other scripts stop being fence-blind.
 const { extractSection, hasHeader } = require('./lib/checkbox-scan.js');
 const { validateIssueNumber } = require('./lib/input-validation.js');
+// #4256: the `[...]` and `{a,b}` readers live in lib/glob-grammar.js, which
+// worktree-links.js globReaches reads too — one grammar, never a mirrored copy.
+const { findClassEnd, findBraceGroup, classToRegex } = require('./lib/glob-grammar.js');
 
 // Vendored glob matcher (#2418). The framework root ships without a populated
 // node_modules in deployed projects, so external `require()` calls crash
@@ -60,64 +63,6 @@ function globToRegex(pattern) {
 
 function escapeRegexChar(c) {
   return '.+^$()|{}[]\\?*'.includes(c) ? '\\' + c : c;
-}
-
-// Index of the `]` closing a class opened at `start`, or -1. A `]` right after
-// the opener (or after its `!`/`^`) is a member, not the closer.
-function findClassEnd(pattern, start) {
-  let j = start + 1;
-  if (pattern[j] === '!' || pattern[j] === '^') j++;
-  if (pattern[j] === ']') j++;
-  while (j < pattern.length && pattern[j] !== ']') {
-    if (pattern[j] === '/') return -1;
-    j++;
-  }
-  return j < pattern.length ? j : -1;
-}
-
-// For a `{` at `start`: { end, alternatives } split on top-level commas, or
-// null when it is unclosed or has no top-level comma (then it is literal).
-function findBraceGroup(pattern, start) {
-  let depth = 0;
-  const alternatives = [];
-  let from = start + 1;
-  for (let j = start; j < pattern.length; j++) {
-    const c = pattern[j];
-    if (c === '[') {
-      const end = findClassEnd(pattern, j);
-      if (end !== -1) { j = end; continue; }
-    } else if (c === '{') {
-      depth++;
-    } else if (c === '}') {
-      depth--;
-      if (depth === 0) {
-        if (alternatives.length === 0) return null;
-        alternatives.push(pattern.slice(from, j));
-        return { end: j, alternatives };
-      }
-    } else if (c === ',' && depth === 1) {
-      alternatives.push(pattern.slice(from, j));
-      from = j + 1;
-    }
-  }
-  return null;
-}
-
-// A `[...]` body as a regex class, or null when the regex engine rejects it
-// (a reversed range such as `[z-a]`). Null makes the `[` literal: one bad
-// authored declaration must never throw out of matchesAny and break the scope
-// check for every file — before #3613 `[` was always escaped and could not.
-function classToRegex(body) {
-  let negate = false;
-  if (body[0] === '!' || body[0] === '^') { negate = true; body = body.slice(1); }
-  body = body.replace(/[\\\]^]/g, (m) => '\\' + m);
-  const cls = negate ? `(?!/)[^${body}]` : `[${body}]`;
-  try {
-    new RegExp(cls);
-  } catch {
-    return null;
-  }
-  return cls;
 }
 
 function globBodyToRegex(pattern) {
@@ -426,6 +371,202 @@ function derivedOutputPaths(touched) {
  */
 function hasMinimizeChain(root = process.cwd()) {
   return fs.existsSync(path.join(root, '.claude', 'scripts', 'framework', 'minimize-config.json'));
+}
+
+// The minimize-config.json `includedDirectories` entries that put commands in
+// the minimize scope: Stage 1's source and Stage 2's source.
+const COMMAND_SCOPE_DIRECTORIES = ['CommandsSrc', '.claude/commands'];
+
+const toPosix = (p) => p.replace(/\\/g, '/');
+const outside = (rel, pathApi = path) => rel === '..' || rel.startsWith('../') || pathApi.isAbsolute(rel);
+// `rel`, a descending relative path that may be case-folded, in the case of
+// `abs`, the absolute path it ends: as many of abs's last segments (#4337).
+const ownCase = (abs, rel) => (rel === ''
+  ? ''
+  : toPosix(abs).split('/').filter(Boolean).slice(-rel.split('/').length).join('/'));
+
+/**
+ * The `includedDirectories` entries as minimize-helper.js getFilesInScope
+ * uses them (#4329): it walks path.join(ROOT, entry) and names each file
+ * path.join(entry, file). Each entry is `{ cover, helperPath }`: `cover` is
+ * the root-relative forward-slash directory it walks within this root (`''`
+ * for the whole root — the root itself or an ancestor of it), and
+ * `helperPath(p)` the path the helper builds for root-relative file `p` under
+ * that cover — a leading separator, `..` steps, surrounding whitespace and
+ * the entry's own case kept.
+ * An entry resolving outside the root, to no ancestor of it, covers nothing
+ * here and is dropped. A non-array is empty.
+ * `caseInsensitive` folds case in that ancestor and outside-root decision
+ * (#4337): path.relative ignores case on win32 only, and a case-insensitive
+ * POSIX file system (default macOS APFS) walks `../Repo` as root `/x/repo`.
+ * Folding never changes case in the result: the cover keeps the walked
+ * path's case (the root's on-disk case, then the entry's own), and an
+ * ancestor entry's helper path names the root in its on-disk case.
+ * `pathApi` is the path module whose rules apply throughout (join, relative,
+ * isAbsolute, Windows trailing-space trimming): `path.posix` or `path.win32`
+ * in tests.
+ */
+function includedEntries(root, value, { caseInsensitive = false, pathApi = path } = {}) {
+  const absRoot = pathApi.resolve(root);
+  const relative = caseInsensitive
+    ? (from, to) => pathApi.relative(from.toLowerCase(), to.toLowerCase())
+    : (from, to) => pathApi.relative(from, to);
+  return (Array.isArray(value) ? value : [])
+    .filter((d) => typeof d === 'string')
+    .flatMap((entry) => {
+      // Untrimmed, as the helper uses it. The directory walked is the one the
+      // OS opens: Windows drops each segment's trailing spaces and dots.
+      const opened = pathApi.sep === '\\'
+        ? entry.split(/[\\/]/).map((s) => (s === '.' || s === '..' ? s : s.replace(/[. ]+$/, '') || s)).join('/')
+        : entry;
+      const walked = pathApi.join(absRoot, opened);
+      const base = toPosix(pathApi.join(entry, '.'));
+      const join = (...parts) => toPosix(pathApi.join(base, ...parts));
+      const isOutside = (rel) => outside(rel, pathApi);
+      const toRoot = toPosix(relative(walked, absRoot));
+      if (!isOutside(toRoot)) return [{ cover: '', helperPath: (p) => join(ownCase(absRoot, toRoot), p) }];
+      const within = toPosix(relative(absRoot, walked));
+      if (isOutside(within)) return [];
+      const cover = ownCase(walked, within);
+      return [{ cover, helperPath: (p) => join(p.slice(cover.length + 1)) }];
+    });
+}
+const isOrHolds = (dir, target) => target === dir || target.startsWith(`${dir}/`);
+
+/**
+ * Whether the file system under `root` ignores letter case (#4329): the
+ * minimize config, which hasMinimizeChain found, is probed upper-cased.
+ */
+function caseInsensitiveRoot(root) {
+  return fs.existsSync(path.join(root, '.CLAUDE', 'SCRIPTS', 'FRAMEWORK', 'MINIMIZE-CONFIG.JSON'));
+}
+const stringList = (value) => (Array.isArray(value) ? value : []).filter((v) => typeof v === 'string');
+
+// The most files one command directory is walked for before the answer is
+// "unknown": the walk runs inside the gate, so it is bounded.
+const COMMAND_SCOPE_WALK_LIMIT = 2000;
+const WHOLE_FILE_FRAMEWORK_ONLY = /<!--\s*FRAMEWORK-ONLY\s*-->/;
+
+/**
+ * The markdown files under `root/<dir>`, as forward-slash paths from `root`,
+ * the way minimize-helper.js getMarkdownFiles walks them. Null when there are
+ * more than COMMAND_SCOPE_WALK_LIMIT or a directory cannot be read; an absent
+ * directory holds none.
+ */
+function commandMarkdownFiles(root, dir) {
+  const files = [];
+  const pending = [dir];
+  while (pending.length > 0) {
+    const rel = pending.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(path.join(root, rel), { withFileTypes: true });
+    } catch (e) {
+      if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) continue;
+      return null;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory()) pending.push(`${rel}/${entry.name}`);
+      else if (entry.isFile() && entry.name.endsWith('.md')) files.push(`${rel}/${entry.name}`);
+      if (files.length + pending.length > COMMAND_SCOPE_WALK_LIMIT) return null;
+    }
+  }
+  return files;
+}
+
+/**
+ * Whether the first 4000 characters of `file` hold the whole-file
+ * FRAMEWORK-ONLY marker, the span minimize-helper.js isExcluded reads;
+ * unreadable is no marker. 4000 UTF-16 units are at most 12000 UTF-8 bytes.
+ */
+function hasWholeFileMarker(file) {
+  let fd = null;
+  try {
+    fd = fs.openSync(file, 'r');
+    const buffer = Buffer.alloc(12000);
+    const read = fs.readSync(fd, buffer, 0, 12000, 0);
+    return WHOLE_FILE_FRAMEWORK_ONLY.test(buffer.toString('utf8', 0, read).slice(0, 4000));
+  } catch (_e) {
+    return false;
+  } finally {
+    if (fd !== null) fs.closeSync(fd);
+  }
+}
+
+/**
+ * Whether commands are minimized in this project (#4327): the command chain
+ * the derived-output check guards. hasMinimizeChain alone is not that — a
+ * project that minimizes only skills has a minimize-config.json and writes
+ * its `.claude/commands/*.md` by hand, with no `CommandsSrc/` source and no
+ * Step 4d to regenerate them. True when the minimize chain exists and either
+ * `CommandsSrc/` is a directory under `root` or the config's
+ * minimize scope holds a command file, decided per file as
+ * minimize-helper.js getFilesInScope and isExcluded decide it: a markdown
+ * file under a command directory that an `includedDirectories` entry covers
+ * (the entry is the file's directory or an ancestor — the helper walks each
+ * included directory recursively; `.` or an ancestor of the root covers the
+ * whole root; an entry resolving elsewhere outside it covers nothing; a
+ * leading separator and `..` segments resolve as path.join resolves them, and
+ * letter case is ignored where the file system ignores it) and that nothing
+ * excludes — `excludedFiles`, `excludedCommands`, an `excludedDirectories`
+ * entry at or above it (compared as written, never normalized), an `excludedPatterns` entry (a case-insensitive
+ * regular expression over the path) or the whole-file FRAMEWORK-ONLY marker.
+ * A command directory that holds no markdown file yet is judged by its own
+ * path, so a new command there gets the answer its directory gives. Where
+ * the scope cannot be known — a config that cannot be read or parsed, an
+ * invalid pattern, a directory that cannot be walked or is over the walk
+ * limit — the check stays on.
+ */
+function hasCommandMinimizeChain(root = process.cwd()) {
+  if (!hasMinimizeChain(root)) return false;
+  try {
+    if (fs.statSync(path.join(root, 'CommandsSrc')).isDirectory()) return true;
+  } catch (_e) {
+    // No CommandsSrc/ here: the config's scope decides.
+  }
+  let config;
+  try {
+    config = JSON.parse(fs.readFileSync(path.join(root, '.claude', 'scripts', 'framework', 'minimize-config.json'), 'utf8'));
+  } catch (_e) {
+    return true;
+  }
+  // The helper walks an entry differing only in case wherever the file
+  // system ignores case, so included entries match case-insensitively there.
+  const caseInsensitive = caseInsensitiveRoot(root);
+  const included = includedEntries(root, config && config.includedDirectories, { caseInsensitive });
+  const fold = caseInsensitive ? (p) => p.toLowerCase() : (p) => p;
+  // excludedDirectories entries are compared raw, as isExcluded compares them:
+  // one written with a trailing slash, a backslash or a leading `./` excludes
+  // nothing there, so nothing here. An included `.` (or an empty entry) is the
+  // project root, which the helper reaches through path.join.
+  const excluded = stringList(config && config.excludedDirectories);
+  const excludedFiles = new Set([...stringList(config && config.excludedFiles), ...stringList(config && config.excludedCommands)]);
+  let patterns;
+  try {
+    // Every entry, as the helper builds them: a non-string entry is coerced.
+    const listed = config && Array.isArray(config.excludedPatterns) ? config.excludedPatterns : [];
+    patterns = listed.map((p) => new RegExp(p, 'i'));
+  } catch (_e) {
+    return true;
+  }
+  // The path the helper builds for on-disk path `p` through each included
+  // entry covering it: path.join(entry, file) keeps the entry's own case, a
+  // leading separator and its `..` steps, and the exclusions below compare
+  // that path, as isExcluded does.
+  const helperPaths = (p) => included
+    .filter((e) => e.cover === '' || isOrHolds(fold(e.cover), fold(p)))
+    .map((e) => e.helperPath(p));
+  const isExcludedPath = (h, probe) => excluded.some((d) => isOrHolds(d, h))
+    || excludedFiles.has(h)
+    || patterns.some((re) => re.test(probe ? `${h}/` : h))
+    || (!probe && hasWholeFileMarker(path.join(root, h)));
+  const inScope = (p, probe) => helperPaths(p).some((h) => !isExcludedPath(h, probe));
+  for (const target of COMMAND_SCOPE_DIRECTORIES) {
+    const files = commandMarkdownFiles(root, target);
+    if (files === null) return true;
+    if (files.length === 0 ? inScope(target, true) : files.some((f) => inScope(f, false))) return true;
+  }
+  return false;
 }
 
 // Step 4d's own commit (rule 08 item 3): `Refs #N — minimize <file>.md`,
@@ -795,7 +936,7 @@ function run({ issue, body, gitLog, latestCommitMessage, comments, protectedPath
   // violation halts like an always-protected one and replaces any other
   // violation on the same path. `Scope-Override:` still clears it — the
   // spelling-only `spell-carry` edit is the known legitimate case.
-  // `derivedOutputs` false (main(): no minimize chain, a user project) skips it.
+  // `derivedOutputs` false (main(): no command minimize chain — a user project, or one that minimizes only skills, #4327) skips it.
   let { violations, mode, ok } = drift;
   if (derivedOutputs && typeof commitLog === 'string') {
     const derived = derivedOutputViolations(parseCommitLog(commitLog));
@@ -934,7 +1075,7 @@ function main() {
     body: readIssueBody(args.issue),
     gitLog: readGitLogForIssue(args.issue, args.sinceCommit, runBase.base),
     commitLog: readCommitLogForIssue(args.issue, args.sinceCommit, runBase.base),
-    derivedOutputs: hasMinimizeChain(),
+    derivedOutputs: hasCommandMinimizeChain(),
     latestCommitMessage: readLatestCommitMessage(args.issue, runBase.base),
     comments: readIssueComments(args.issue),
     protectedPaths,
@@ -959,6 +1100,8 @@ module.exports = {
   derivedOutputPaths,
   derivedOutputViolations,
   hasMinimizeChain,
+  hasCommandMinimizeChain,
+  includedEntries,
   STEP_4D_SUBJECT,
   step4dFile,
   parseCommitLog,

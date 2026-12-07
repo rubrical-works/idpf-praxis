@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
- * @description Mechanics for `/nonstop-config` (#4042, #4117): show and set
- *   `framework-config.json` → `nonstopFixes.attempts`, the per-failure fix-attempt
- *   limit `/work --nonstop` uses before it halts (#4035), and
- *   `nonstopFixes.reviewCycles`, the review fix-cycle limit under `--nonstop`.
+ * @framework-script 0.128.0
+ * @description Mechanics for `/nonstop-config` (#4042, #4117, #4340): show and
+ *   set `framework-config.json` → `nonstopFixes.attempts`, the per-failure
+ *   fix-attempt limit `/work --nonstop` uses before it halts (#4035), and the
+ *   top-level `reviewCycles`, the review fix-cycle limit every /work mode reads.
  * @checksum sha256:placeholder
  *
  * This script is provided by the framework and may be updated.
@@ -14,11 +14,16 @@
  * Usage: node .claude/scripts/shared/nonstop-config.js [--attempts N] [--review-cycles N] | [--reset] [--help]
  *
  * READ THROUGH THE RESOLVER, WRITE THROUGH THE HELPER. The values reported are
- * always `resolveNonstopFixes()`'s and `resolveNonstopReviewCycles()`'s, so
- * this command and `/work --nonstop` can never disagree about what a stored
- * value means; every write goes through `framework-config.js` `write()`, which
- * validates the whole config against the schema and leaves every other key as
- * it found it.
+ * always `resolveNonstopFixes()`'s and `resolveReviewCycles()`'s, so this
+ * command and `/work` can never disagree about what a stored value means;
+ * every write goes through `framework-config.js` `write()`, which validates
+ * the whole config against the schema and leaves every other key as it found
+ * it.
+ *
+ * THE RETIRED KEY (#4340). `nonstopFixes.reviewCycles` is never written. A
+ * config that still carries it has it moved out on any write — its value
+ * carried to the top-level `reviewCycles` when that is absent — because the
+ * schema no longer admits it, so write() would refuse the whole config.
  *
  * TWO LIMITS, KEPT DISTINCT. `attempts` counts Step 4f sweep fix attempts;
  * `reviewCycles` counts review fix cycles (Step 4g and the Merge-Back Review
@@ -46,10 +51,14 @@ const { helpEnvelope } = require('./lib/command-args.js');
 const COMMAND = 'nonstop-config';
 const CONFIG_FILE = 'framework-config.json';
 
-/** The settable keys: flag, `nonstopFixes` key and bounds (#4117). */
+/**
+ * The settable keys (#4117, #4340): flag, key, where it lives — `attempts`
+ * inside `nonstopFixes`, `reviewCycles` at the top level — and its name in a
+ * commit message.
+ */
 const KEYS = Object.freeze([
-  Object.freeze({ flag: '--attempts', key: 'attempts', bounds: () => cfgHelper.NONSTOP_FIX_ATTEMPT_BOUNDS }),
-  Object.freeze({ flag: '--review-cycles', key: 'reviewCycles', bounds: () => cfgHelper.NONSTOP_REVIEW_CYCLE_BOUNDS }),
+  Object.freeze({ flag: '--attempts', key: 'attempts', block: 'nonstopFixes', name: 'nonstopFixes.attempts' }),
+  Object.freeze({ flag: '--review-cycles', key: 'reviewCycles', block: null, name: 'reviewCycles' }),
 ]);
 
 /**
@@ -129,13 +138,13 @@ function validateAttempts(raw) {
 }
 
 /**
- * Validate a `--review-cycles` value against the schema bounds (#4117).
+ * Validate a `--review-cycles` value against the schema bounds (#4117, #4340).
  *
  * @param {string} raw
  * @returns {{ok: true, value: number} | {ok: false, error: string}}
  */
 function validateReviewCycles(raw) {
-  return validateBounded(raw, '--review-cycles', cfgHelper.NONSTOP_REVIEW_CYCLE_BOUNDS);
+  return validateBounded(raw, '--review-cycles', cfgHelper.REVIEW_CYCLE_BOUNDS);
 }
 
 /**
@@ -217,6 +226,47 @@ function storedBlock(config) {
   return b && typeof b === 'object' && !Array.isArray(b) ? b : null;
 }
 
+const has = (obj, key) => !!obj && Object.prototype.hasOwnProperty.call(obj, key);
+
+/** `config` with `nonstopFixes` set to `block`, or without it when `block` is empty. */
+function withBlock(config, block) {
+  const next = { ...config };
+  if (block && Object.keys(block).length) next.nonstopFixes = block;
+  else delete next.nonstopFixes;
+  return next;
+}
+
+/** The stored value of a KEYS entry, undefined when absent. */
+function storedValue(config, spec) {
+  if (spec.block === null) return config[spec.key];
+  const block = storedBlock(config);
+  return block ? block[spec.key] : undefined;
+}
+
+/**
+ * `config` without the retired `nonstopFixes.reviewCycles` (#4340), its
+ * in-bounds value carried to the top-level `reviewCycles` when that is
+ * absent — so a write never drops a limit the resolver was honoring.
+ * `retired` says whether there was one.
+ */
+function withoutRetired(config) {
+  const block = storedBlock(config);
+  if (!has(block, 'reviewCycles')) return { config, retired: false };
+  const { reviewCycles: legacy, ...rest } = block;
+  const next = withBlock(config, rest);
+  const { minimum, maximum } = cfgHelper.REVIEW_CYCLE_BOUNDS;
+  if (next.reviewCycles === undefined && Number.isInteger(legacy) && legacy >= minimum && legacy <= maximum) next.reviewCycles = legacy;
+  return { config: next, retired: true };
+}
+
+/** `config` with one KEYS entry set to `value`. */
+function withValue(config, spec, value) {
+  if (spec.block === null) return { ...config, [spec.key]: value };
+  return withBlock(config, { ...(storedBlock(config) || {}), [spec.key]: value });
+}
+
+const RETIRED_MOVED = 'moved the retired nonstopFixes.reviewCycles to the top-level reviewCycles';
+
 /**
  * Set every given key in one validated write. Every value is validated
  * before the file is read, so a refused value writes nothing at all.
@@ -236,37 +286,42 @@ function setLimits(cwd, raw) {
     if (v.ok) wanted.reviewCycles = v.value; else errors.push(v.error);
   }
   if (errors.length) return { errors };
-  const { config, error } = readForWrite(cwd);
+  const { config: stored, error } = readForWrite(cwd);
   if (error) return { errors: [error] };
-  const block = storedBlock(config);
-  const changedKeys = Object.keys(wanted).filter((k) => !block || block[k] !== wanted[k]);
-  if (!changedKeys.length) return { changed: false };
-  const next = { ...config, nonstopFixes: { ...(block || {}), ...wanted } };
+  const { config: migrated, retired } = withoutRetired(stored);
+  const changed = KEYS.filter((s) => has(wanted, s.key) && storedValue(migrated, s) !== wanted[s.key]);
+  if (!changed.length && !retired) return { changed: false };
+  const next = changed.reduce((c, s) => withValue(c, s, wanted[s.key]), migrated);
   const refused = writeConfig(cwd, next);
   if (refused) return { errors: [refused] };
-  return { changed: true, message: `Set ${changedKeys.map((k) => `nonstopFixes.${k} to ${wanted[k]}`).join(' and ')}` };
+  const set = changed.length ? `Set ${changed.map((s) => `${s.name} to ${wanted[s.key]}`).join(' and ')}` : '';
+  const message = set && retired ? `${set}; ${RETIRED_MOVED}` : set || `${RETIRED_MOVED.charAt(0).toUpperCase()}${RETIRED_MOVED.slice(1)}`;
+  return { changed: true, message };
 }
 
 /**
- * Remove `nonstopFixes.attempts` and `nonstopFixes.reviewCycles`. An emptied
- * block is removed with them, so a reset leaves the config as it was before
- * the first set; a block still carrying another nonstop-fix setting keeps it.
+ * Remove `nonstopFixes.attempts` and the top-level `reviewCycles` — and the
+ * retired `nonstopFixes.reviewCycles` when a config still carries it
+ * (#4340). An emptied block is removed with them, so a reset leaves the
+ * config as it was before the first set; a block still carrying another
+ * nonstop-fix setting keeps it.
  */
 function resetLimits(cwd) {
   const { config, error } = readForWrite(cwd);
   if (error) return { errors: [error] };
   const block = storedBlock(config);
-  const present = block ? KEYS.map((k) => k.key).filter((k) => Object.prototype.hasOwnProperty.call(block, k)) : [];
-  if (!present.length) return { changed: false };
-  const restBlock = { ...block };
-  for (const k of present) delete restBlock[k];
-  const next = { ...config };
-  if (Object.keys(restBlock).length) next.nonstopFixes = restBlock;
-  else delete next.nonstopFixes;
+  const present = KEYS.filter((s) => (s.block === null ? has(config, s.key) : has(block, s.key)));
+  const retired = has(block, 'reviewCycles');
+  if (!present.length && !retired) return { changed: false };
+  const restBlock = { ...(block || {}) };
+  delete restBlock.attempts;
+  delete restBlock.reviewCycles;
+  const next = withBlock(config, restBlock);
+  delete next.reviewCycles;
   const refused = writeConfig(cwd, next);
   if (refused) return { errors: [refused] };
-  const names = present.map((k) => `nonstopFixes.${k}`).join(' and ');
-  return { changed: true, message: `Reset ${names} to the default${present.length > 1 ? 's' : ''}` };
+  const names = [...present.map((s) => s.name), ...(retired ? ['the retired nonstopFixes.reviewCycles'] : [])];
+  return { changed: true, message: `Reset ${names.join(' and ')} to the default${names.length > 1 ? 's' : ''}` };
 }
 
 /** The resolved values, in the envelope's shape: each with its own source. */
@@ -274,7 +329,7 @@ function resolved(cwd) {
   const r = cfgHelper.resolveNonstopFixes(cwd);
   const out = { attempts: r.attempts, source: r.source };
   if (r.warning) out.warning = r.warning;
-  const c = cfgHelper.resolveNonstopReviewCycles(cwd);
+  const c = cfgHelper.resolveReviewCycles(cwd);
   out.reviewCycles = c.reviewCycles;
   out.reviewCyclesSource = c.source;
   if (c.warning) out.reviewCyclesWarning = c.warning;

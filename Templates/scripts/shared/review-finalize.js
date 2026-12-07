@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
+ * @framework-script 0.128.0
  * @description Consolidate all review cleanup into a single script call. Updates issue body metadata (review count, reviewed-by), formats and posts the review comment with findings, and assigns labels (reviewed/pending) to the reviewed issue only — never to its sub-issues (#2869).
  * @checksum sha256:placeholder
  *
@@ -32,6 +32,9 @@ const { EMOJI, SECTION_HEADERS, REVIEW_TYPES, REVIEWS_MARKER_PATTERN, criterionN
 // gate that consumes the declaration will read (#2891). No second parser.
 const { parseDeclaredScope } = require('./scope-drift-check.js');
 const { extractAcceptanceCriteria } = require('./lib/checkbox-scan.js');
+// The issue-argument parser review-preamble.js and resolve-preamble.js use
+// (#3600, #4217), so both halves of one review cycle read $ISSUE identically (#4263).
+const { parseIssueArgument, companionIssueError } = require('./lib/issue-ref-match.js');
 const { computeReviewHash, writeReviewHash } = require('./lib/review-body-hash.js');
 // The reviewer labels the closing roster prints (#3807) — one table, so the
 // comment and the roster name a reviewer identically.
@@ -90,11 +93,17 @@ function parseArgs(args) {
       }
       i += 2;
     } else {
-      const cleaned = arg.replace(/^#/, '');
-      const num = parseInt(cleaned, 10);
-      if (!isNaN(num) && num > 0 && String(num) === cleaned) {
-        issue = num;
+      // An issue number, or owner/repo#N or an issue URL naming this
+      // repository; one naming another repository is a companion issue,
+      // refused as the preambles refuse it (#4263).
+      const parsed = parseIssueArgument(arg);
+      if (parsed && parsed.companion) {
+        return { error: companionIssueError(parsed.companion, 'review-finalize.js') };
       }
+      if (!parsed) {
+        return { error: { code: 'INVALID_ARGUMENT', message: `Invalid issue number: "${arg}". Must be a positive integer, owner/repo#N or an issue URL naming this repository.` } };
+      }
+      issue = parsed.issue;
       i += 1;
     }
   }

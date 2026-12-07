@@ -145,7 +145,7 @@
       "subject": "Step 4g: Independent Review",
       "condition": "always (a skip — --no-review, workReview, no commits, skill absent — is reported, never a pass)",
       "scope": "per-sub-issue",
-      "description": "An unanchored diff-review of the issue's own Refs #N commits through merge-back-gate.js review-plan/review-outcome, before the in_review move (#3457). Runs once per sub-issue, under --nonstop too; a first fail buys one fix cycle, a second halts before Step 5."
+      "description": "An unanchored diff-review of the issue's own Refs #N commits through merge-back-gate.js review-plan/review-outcome, before the in_review move (#3457). Runs once per sub-issue, under --nonstop too; a fail buys the top-level reviewCycles fix cycles (default 2), the same in every /work mode, and a fail after the last halts before Step 5 (#4340)."
     },
     {
       "order": 23,

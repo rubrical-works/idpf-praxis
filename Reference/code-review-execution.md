@@ -1,5 +1,5 @@
 # /code-review Execution Reference
-**Version:** v0.127.0
+**Version:** v0.128.0
 **Source:** Reference/code-review-execution.md
 `/code-review` Workflow (Steps 2–12), hoisted out of the shell (#3230) on the `/work` (#2368) / `/review-issue` (#2737) shell + execution-reference pattern. The shell `CommandsSrc/code-review.md` keeps Prerequisites, Arguments, Step 1 parsing, Error Handling and closing cleanup.
 **Why a file, not a command call.** Skill does not return; a file is executed inline in the same turn and the caller continues — so `/prepare-release` and `/prepare-beta` run the diff review from their Branch Diff Review Gate (§ Release Review Gate) instead of asking for a second command.
@@ -89,11 +89,12 @@ Read each queued file; record per finding:
 | File path | Relative |
 | Line range | Start-end |
 | Category | correctness/security/maintainability/naming/error-handling/documentation/domain |
-| Severity | `high`/`medium`/`low`/`info` |
+| Class | `id` of the matched `.claude/metadata/priority-rubric.json` class |
+| Severity | The class's `severity`: `high`/`medium`/`low`/`info` |
 | Description | Issue |
 | Recommendation | Fix |
 
-**Severity:** High=security/correctness bug; Medium=maintainability/convention; Low=style/naming; Info=suggestion.
+**Class, priority, severity from the rubric (#4342):** re-read the rubric once per run; match each finding to classes whose `categories` include its category (`--with` domain finding: every class) by `description`/`signals`; record the class `id`; the finding takes its `priority` and `severity`. Several match → earliest priority on the board's scale wins (`resolvePriority`, `.claude/scripts/shared/lib/priority-scale.js`), with that class's severity. None → class `fallback`, `fallback.priority`, severity `medium` (the gate asks), said in the report. Same classes as `/bug` Step 2c.
 `--with`: after standard review apply domain criteria, tag with domain; may escalate, never downgrade.
 **`--diff`:** whole file still read. `classifyFindingRange(ranges, file, startLine, endLine)` from `branch-diff.js`: range **entirely outside** the branch's changed ranges → tag `pre-existing`; inside/overlapping → `introduced`. Tag, never suppress.
 **Inline by default.** Without `--agents`, the main session reads and reviews every queued file itself and spawns no Agent.
@@ -115,21 +116,18 @@ Read each queued file; record per finding:
 | Correctness/security defect | `bug` |
 | Missing error handling, refactoring, convention | `enhancement` |
 
-| Severity | `priority` |
-|----------|-----------|
-| high | `p1` |
-| medium, low | `p2` |
+**Priority is the class's (#4342):** each entry's `priority` is its finding's Step 6 class `priority`; a group takes the earliest on the board's scale (`resolvePriority`). No severity-to-priority table: severity drives the release gate, priority orders the board, both from the class. `file-issue.js` refuses a priority off the board's scale.
 
 1. Present findings summary
 2. Group findings sharing a root cause into one entry
-3. **Duplicate check (#3516):** write candidate entries — `{type, title, priority, fields, labels, source: {file, lines, severity, diffTag, category}}` (`category` = the finding's Step 5 category) — to `.tmp-code-review-entries-{random}.json` (suffix shelled out); run `node .claude/scripts/shared/file-issue.js --check-duplicates <that file> --manifest .code-review-manifest.json`. It runs `.claude/scripts/shared/lib/issue-duplicates.js` (read-only search of open `bug`/`enhancement` issues, scored on file path, the file's `issueRefs`, title terms) — the script decides, never inline judgment. Results: `new`, `duplicate`, `related`, `already-filed`, `unchecked`, with reasons. **`already-filed` (#3907):** an open bug a per-issue review gate (`/work` Step 4g, Merge-Back Review Gate) filed when its fix cycle could not resolve the finding — its `review-finding` marker names the same file, a criterion matching this category (via `.claude/metadata/review-criterion-classes.json`, or the criterion id) and a line range overlapping this one — or either side names no line, when file and criterion alone decide; unreadable lines never match. Reported `already filed #N` in Step 9; **not** offered in item 4, **not** filed. **Failed search** (exit 1): report `searchError`; every entry `unchecked`, filed normally — never treated as `new`. Closed issues not searched.
+3. **Duplicate check (#3516):** write candidate entries — `{type, title, priority, fields, labels, source: {file, lines, severity, diffTag, category, class}}` (`category` = the finding's Step 5 category, `class` its Step 6 rubric class `id`) — to `.tmp-code-review-entries-{random}.json` (suffix shelled out); run `node .claude/scripts/shared/file-issue.js --check-duplicates <that file> --manifest .code-review-manifest.json`. It runs `.claude/scripts/shared/lib/issue-duplicates.js` (read-only search of open `bug`/`enhancement` issues, scored on file path, the file's `issueRefs`, title terms) — the script decides, never inline judgment. Results: `new`, `duplicate`, `related`, `already-filed`, `unchecked`, with reasons. **`already-filed` (#3907):** an open bug a per-issue review gate (`/work` Step 4g, Merge-Back Review Gate) filed when its fix cycle could not resolve the finding — its `review-finding` marker names the same file, a criterion matching this category (via `.claude/metadata/review-criterion-classes.json`, or the criterion id) and a line range overlapping this one — or either side names no line, when file and criterion alone decide; unreadable lines never match. Reported `already filed #N` in Step 9; **not** offered in item 4, **not** filed. **Failed search** (exit 1): report `searchError`; every entry `unchecked`, filed normally — never treated as `new`. Closed issues not searched.
 4. `AskUserQuestion`: per finding, per group, or skip — each entry shown as `new`, `duplicate-of #N`, `related-to #N` or `unchecked` with reasons, **before anything is filed or edited**; the user confirms or overrides. A confirmed duplicate widening the matched issue's scope: show the `Files to modify:` paths and ACs to add; add only those confirmed.
 5. Write approved entries — `fields` from the finding (description, actual behavior, proposed fix/solution, acceptance criteria) — to `.tmp-code-review-queue-{random}.json` (`05-windows-shell.md`). Confirmed duplicate: `duplicateOf: {issue: N, files?, acceptanceCriteria?}` + `review: {date, baseSha}`; related: `relatedTo: N`. **Enqueue**: `node .claude/scripts/shared/file-issue.js --manifest .code-review-manifest.json --enqueue <that file>`; `rm` both
 6. **File the queue** same turn: `node .claude/scripts/shared/file-issue.js --manifest .code-review-manifest.json` — files every unfiled entry, rewrites the manifest after each, appends each number to its `source.file`'s `issueRefs`. `duplicateOf` **files no issue**: comments file, line range, severity, diff tag, review date and base SHA on the matched issue; confirmed scope additions edit its body via the body-file flow (`gh pmu view --body-stdout` → `gh pmu edit -F`); marked `updated`, number into `issueRefs`. `relatedTo` files with a `Related to #N` line
 7. Report each result (number + priority, `updated #N`, or error). Relay `gatesNotApplied` once — `verificationGate`/`phaseFeasibility` are judged by `/bug`/`/enhancement`; `/review-issue` a filing to apply them
 Exit 1 = an entry failed: stays `failed`, re-offered by the next Step 2; never re-file a `filed` entry by hand. **A partial failure does not end the review:** reported, left `failed`; Steps 9–10 still run, the record written with only filed numbers in `issues`.
 **Skipping every filing is a complete answer:** `issues` is `[]`; severity counts still come from Step 6's tags — the gate reads counts, not filings.
-**Info-level findings** reported but not offered as issues.
+**Info-level findings** (an `info` class, e.g. `refactoring-opportunity`) reported, not offered as issues; their priority is still defined: the class's `priority`, used if the user files one with `/enhancement`.
 ### Step 8b: Security Finding Label
 `--with security`/`--with all` and any security finding ⚠️/❌ → label each issue from security findings:
 ```bash
@@ -226,7 +224,7 @@ Refuses a release or beta whose branch carries an unreviewed change or an introd
 **Freshness rule — decided by `reviewRecordFreshness({ cwd, record })` from `.claude/scripts/shared/lib/branch-diff.js` (#3183); never re-derive it.** Current when `headSha` = `git rev-parse HEAD`, or every commit since `headSha` changes only review output (`.code-review-manifest.json`, `Construction/Code-Reviews/**` — so Step 10a does not stale it); **and** no uncommitted change outside review output, or `workingTreeIncluded` is `true`. Otherwise stale; the helper's `reason` and `offending` paths say why. Reviewed uncommitted source goes stale once committed — deliberate: paths, not content.
 **Why inline, with no `Skill` call.** Skill does not return, so the gate would never reach its re-check (why #3115's gate could only STOP). It executes § `/code-review` — Workflow of this file in the same turn and continues.
 **First, resolve base + changed-file set** with `changedFilesSinceBase({ cwd })` from `.claude/scripts/shared/lib/branch-diff.js` (it calls `resolveBranchBase`): nearest merge-base with the default branch (release or beta feature branch alike). Decides empty diff and unresolvable base without a record and fixes the inline review's base, so the two cannot disagree on the branch.
-**Severity policy (unchanged).** `findings.introduced.high` > 0 blocks; `findings.introduced.medium` > 0 with `high` at 0 asks; `low`/`info` reported, never stop; `findings.preExisting` never blocks at any severity (inherited debt).
+**Severity policy (unchanged).** Counts are of the findings' class `severity` from Step 6 (#4342). `findings.introduced.high` > 0 blocks; `findings.introduced.medium` > 0 with `high` at 0 asks; `low`/`info` reported, never stop; `findings.preExisting` never blocks at any severity (inherited debt).
 **Outcomes, in order:**
 - `--skip-review` — handled by the calling command before this section is read (reports the skip, continues; nothing below runs). Checked first: with `--dry-run` only the skip is reported — no inline review is described or run.
 - `resolveBranchBase` cannot resolve a base ref, or not a git repository → **STOP** with the helper's `error`, before any inline review is offered — a gate that examines nothing must not pass.

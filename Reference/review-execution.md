@@ -1,5 +1,5 @@
 # Review Execution Rule
-**Version:** v0.127.0
+**Version:** v0.128.0
 **Source:** Reference/review-execution.md
 Auto-loaded execution rule for `/review-issue` and `/resolve-review` (hybrid shell + rule). The shells `.claude/commands/review-issue.md` and `.claude/commands/resolve-review.md` carry arguments, prerequisites and error handling; this rule carries the Workflow for both.
 **Both commands are MANAGED with zero `USER-EXTENSION` blocks.** The three retired points live on in `extension-points.json` `deprecatedExtensionPoints`, beside `/work`'s four from #2368.
@@ -25,7 +25,7 @@ Parse JSON. Branches:
   Labels `proposal`/`prd`/`test-plan` → `Skill("review-proposal"|"review-prd"|"review-test-plan", args: "#$ISSUE [--with ...] [--mode ...] [--force] [--prior-art]")`, name derived from `context.redirect`. → **STOP** — in a batch this ends that member's turn, not the batch. **`--prior-art` must survive the redirect:** `/review-proposal` carries its own 2a-iv; `/review-prd` and `/review-test-plan` report it inapplicable rather than swallowing it.
 - `context.issue.state === "closed"` → ask user to confirm before proceeding
 - `earlyExit: true` (has `reviewed` label, no `--force`) → report review count → **STOP**
-Extract: `context`, `criteria` (common from `.claude/metadata/review-mode-criteria.json`, typeSpecific from `.claude/metadata/review-criteria.json`), `extensions`, `warnings`. Extension loading is the preamble's, via `.claude/metadata/review-extensions.json`; unknown IDs warn, missing/malformed → standard review only.
+Extract: `context`, `criteria` (common from `.claude/metadata/review-mode-criteria.json`, typeSpecific from `.claude/metadata/review-criteria.json`), `extensions`, `warnings`. **`$N`** ← `context.issue.number`: every `.tmp-` name uses `$N`, never `$ISSUE` (may be `owner/repo#N` or a URL). Extension loading is the preamble's, via `.claude/metadata/review-extensions.json`; unknown IDs warn, missing/malformed → standard review only.
 **Step 1d: Load Conditional Sections.** Trigger: `context.type === "epic"` for a typed issue; or `--prior-art` passed; or a `test-plan`/`prd` label; or two or more issues, typed or `--status`. Read `{frameworkPath}/Reference/review-execution-conditional.md` and hold it for the run. After the preamble confirms the path, before 1c; a sweep due only at 2a-iv (status `fail`) reads it there. No trigger → one-line skip note. Own task entry.
 **Step 1c: Peer Announcement — review started (advisory).** After the preamble confirms the path (no `context.redirect`, no `earlyExit`) and **before** the first criterion. `node .claude/scripts/shared/announce.js --event review-started --issue $ISSUE`, appending `--force` when this review has it; gate and dispatch per § Peer Announcements.
 **Once per issue at its own turn** — never compose one message naming the whole argument list. **On the sequential path, an issue's turn begins after the previous issue's Step 3b verdict has been dispatched** — opener A, verdict A, opener B, verdict B (concurrent path: at dispatch); an expanded epic's `review-started` is sent at its own turn. **Suppressed under `--force` — by the script:** `announce.js --event review-started --issue $ISSUE --force` returns `suppressed: true` and records nothing, so `/resolve-review` Step 4's nested re-review is never announced as fresh.
@@ -52,16 +52,16 @@ node -e "console.log(JSON.stringify(require('./.claude/scripts/shared/lib/prior-
 **Missing config:** `prior-art-sweep.json` missing/unreadable → report criterion, warn, skip sweep. Do not fail the review.
 **2a-v: Branch Auto-Assignment for Test-Plan and PRD Issues** — trigger: a `test-plan` or `prd` label **and** no branch assignment. Body in `{frameworkPath}/Reference/review-execution-conditional.md` § 2a-v (Step 1d): delegate to `.claude/scripts/shared/assign-branch.js`, **reported, not prompted**, **before Step 3 finalize runs** (same race as 2a-ii).
 **2a-vi: Repairs** — a warn/fail `review-repair.js` `classifyRepair` (given `body`) marks repairable is written **before Step 3 finalize** (2a-ii's slot), **unprompted**, into findings `repairs`; re-check `references-valid` and `acVerdicts` on the repaired body — a flagged repair stays a finding. Helpers write, never by hand: `test-ac` `applyTestAcRepair(body, { criterion, ac, files })` with the finding's `files`; `deployment-impact` `applyDeploymentImpactRepair(body, { root, criterion })` — with Pass 2's `replaceDeploymentImpact`, only writers of the `**Deployment Impact:**` line. `applied: false` writes nothing — report `reason`, leave it for Pass 2.
-**2a-vii: Dependency Offer** (bug, enhancement; any mode) — `gh pmu view $ISSUE --body-stdout | node .claude/scripts/shared/lib/depends-on.js commit-edges --issue $ISSUE`: an edge is a `Refs #A` commit outside the default branch that changed a declared path. Non-empty `offer` → print its paths and commits, one `AskUserQuestion` offering `line`; accept → `… depends-on.js apply --add <A,…> > .tmp-$ISSUE.md && gh pmu edit $ISSUE -F .tmp-$ISSUE.md`, `rm` it (`apply` exits 1 on an empty body, so a failed read never wipes it) — before Step 3 finalize; decline → nothing. **Never unprompted:** concurrent → the parent asks before dispatch. `ok: false` → report `error`.
+**2a-vii: Dependency Offer** (bug, enhancement; any mode) — `gh pmu view $ISSUE --body-stdout | node .claude/scripts/shared/lib/depends-on.js commit-edges --issue $ISSUE`: an edge is a `Refs #A` commit outside the default branch on a declared path. Code-complete issues are never offered: report `excluded`. Non-empty `offer` → print paths, commits; one `AskUserQuestion` with `line`; accept → `… depends-on.js apply --add <A,…> > .tmp-$N.md && gh pmu edit $ISSUE -F .tmp-$N.md`, `rm` it (empty body → `apply` exits 1: no wipe) — before Step 3 finalize; decline → nothing. **Never unprompted:** concurrent → the parent asks before dispatch. `ok: false` → report `error`.
 **2b: Ask Subjective Criteria** — for subjective criteria applicable to current reviewMode, use `AskUserQuestion`. Re-read `.claude/metadata/review-mode-criteria.json` from disk for question/options. Solo mode: skip entirely. **Concurrent run: the parent asks before dispatch**, one issue at a time, and passes the answers in.
 **2c: Extension Criteria** (if `--with`) — evaluate domain criteria loaded by preamble.
 **2c-ii: Security Finding Label** — if `--with security`/`--with all` and any security finding ⚠️/❌: `gh issue edit $ISSUE --add-label=security-finding`. All ✅ → no label.
 **2d: Recommendation** — one of: `Ready for work` (no blocking concerns) / `Needs minor revision` (small) / `Needs revision` (must address before starting) / `Needs major rework` (fundamental). An advisory ⚠️ (`advisory: true` in `.claude/metadata/review-criteria.json`) never lowers the recommendation: when only advisory warnings remain, `review-finalize.js` records `Ready for work`.
 ### Step 3: Finalize (Script)
-Write findings JSON to `.tmp-$ISSUE-findings.json`. **Read** `.claude/scripts/shared/lib/findings-schema.json` for the contract. Solo mode: `userEvaluated` always `[]`.
+Write findings JSON to `.tmp-$N-findings.json`. **Read** `.claude/scripts/shared/lib/findings-schema.json` for the contract. Solo mode: `userEvaluated` always `[]`.
 **`type`:** issue type from preamble `context` — `bug`, `enhancement`, `story`, `epic`, or `generic`. Issue-shaped types produce a `## Issue Review #N` header and tick no AC boxes. NEVER write `prd`, `proposal`, or `test-plan` here.
 ```bash
-node ./.claude/scripts/shared/review-finalize.js $ISSUE -F .tmp-$ISSUE-findings.json
+node ./.claude/scripts/shared/review-finalize.js $ISSUE -F .tmp-$N-findings.json
 ```
 Finalize handles: body metadata (`**Reviews:** N` increment), structured comment posting, label assignment (`reviewed`/`pending`) **to the reviewed issue only** — a child's label comes from its own finalize when the epic expands. Clean up temp file. Report summary from output.
 For non-`--with` runs, append the preamble's `criteria.availableTip` **verbatim**; `null` → emit nothing. **Never re-introduce the list, not even as an example** (guarded by `tests/reference/review-extensions-registry.test.js`).
@@ -105,11 +105,12 @@ node ./.claude/scripts/shared/resolve-preamble.js $ISSUE [--accept]
 ```
 Pass `--accept` when given: `context.accept` turns on Pass 2 under `--accept`.
 Parse JSON. `ok: false` → report `errors[0].message` → **STOP**.
+**`$N`** ← the issue number `$ISSUE` names; scratch file names use `$N`.
 `earlyExit: true` (recommendation "Ready for") → "Already ready — no action needed." → **STOP**. `staleReview` set (latest review Ready, body changed since — `reviewed` or pre-#4030 `pending`; `earlyExit` then false) → report `staleReview.message`, naming the re-review `staleReview.reReview` → **STOP**; no findings to resolve.
 **Step 1d: Load Conditional Sections.** Trigger: `context.type === "epic"`. Read `{frameworkPath}/Reference/review-execution-conditional.md` and hold it. After the early-exit check, before 1a. No trigger → one-line skip note. Own task entry.
 **Step 1a: Peer Announcement — review resolved (advisory).** After the early-exit check: no findings means no resolution cycle. `node .claude/scripts/shared/announce.js --event review-resolved --issue $ISSUE`; gate and dispatch per § Peer Announcements. In the multi-issue form, `review-resolved` for the next issue is not sent before the current issue's re-review verdict. **Not terminal.**
 Extract: `context` (reviewType, reviewNumber, recommendation), `findings` (autoFixable, needsUserInput, passed), and `suggestions` — a sibling of `findings`, not a bucket in it.
-Report: `"Resolving N findings from {reviewType} Review #M..."` with auto-fixable/user-input counts. Before the first Pass 1 or Pass 2 edit, save the body: `gh pmu view $ISSUE --body-stdout > .tmp-$ISSUE-before.md`.
+Report: `"Resolving N findings from {reviewType} Review #M..."` with auto-fixable/user-input counts. Before the first Pass 1 or Pass 2 edit, save the body: `gh pmu view $ISSUE --body-stdout > .tmp-$N-before.md`.
 ### Step 1b: AC Feasibility on Authored ACs
 **Before writing any AC text in Step 2 or Step 3, re-read `.claude/metadata/ac-feasibility-prompts.json` from disk** and apply `verificationGate` (no aspirational AC naming a mechanism this repo lacks) and `phaseFeasibility` (`ownedElsewhere` work is **dropped**, not annotated; a load-bearing gate is **annotated** `- [ ] {acText} → GATE: {phase}`, and the AC text must name the event that resolves it). **Warning-only, and it never blocks the resolution cycle.** **Applies to text this command writes, not to ACs already in the body** — the re-review's `ac-phase-feasible` criterion audits those.
 ### Step 2: Pass 1 — Auto-Fix
@@ -122,7 +123,7 @@ Iterate `findings.needsUserInput`. **Print the finding as markdown before each `
 ```javascript
 AskUserQuestion({
   questions: [{
-    question: `For Issue: #${ISSUE} — ${finding.criterion} How should this be resolved?`,
+    question: `For Issue: #${N} — ${finding.criterion} How should this be resolved?`,
     header: "Resolution",
     options: [
       { label: "Accept suggestion", description: "<change-preview.js description>", preview: "<change-preview.js preview>" },
@@ -145,19 +146,19 @@ Use its `preview` and `description` verbatim for `Accept suggestion`; `ok: false
 - **Accept:** apply, `"✓ {change applied}"`
 - **Alternative:** ask conversationally, apply
 - **Skip:** `"⊘ Skipped: {finding}"`
-**Pass 2 under `--accept`** (`context.accept`): before the first prompt, sort every `needsUserInput` finding with `node .claude/scripts/shared/lib/accept-classifier.js --input <session scratchpad>/accept-$ISSUE.json` — the classifier `/review-issue` Step 3c shares. Input `{findings, judgments, runtime, type}`: `findings` = `needsUserInput`, `type` = `context.type`, `judgments` = your holds by criterion id, `{hold: true, reason}` only with a **specific** reason (two plausible fixes with different intent, discarding user-authored text), `runtime` = per id whose suggestion asserts runtime behavior, `{asserts: true, ran, why}` after running it. One decision each, in order: an `alwaysAsk` criterion → **held** with its reason; a runtime assertion that cannot be run → **held**, never auto-accepted as `unverified`; a judgment hold → **held** with its reason; else **accepted**. A hold with no reason is rejected (`HOLD_WITHOUT_REASON`, exit 1); unreadable criteria metadata holds every finding.
+**Pass 2 under `--accept`** (`context.accept`): before the first prompt, sort every `needsUserInput` finding with `node .claude/scripts/shared/lib/accept-classifier.js --input <session scratchpad>/accept-$N.json` — the classifier `/review-issue` Step 3c shares. Input `{findings, judgments, runtime, type}`: `findings` = `needsUserInput`, `type` = `context.type`, `judgments` = your holds by criterion id, `{hold: true, reason}` only with a **specific** reason (two plausible fixes with different intent, discarding user-authored text), `runtime` = per id whose suggestion asserts runtime behavior, `{asserts: true, ran, why}` after running it. One decision each, in order: an `alwaysAsk` criterion → **held** with its reason; a runtime assertion that cannot be run → **held**, never auto-accepted as `unverified`; a judgment hold → **held** with its reason; else **accepted**. A hold with no reason is rejected (`HOLD_WITHOUT_REASON`, exit 1); unreadable criteria metadata holds every finding.
 - **Accepted** → the Accept path, unprompted: `change-preview.js` summary, AFTER, BEFORE, Step 1b on AC text, apply, `"✓ auto-accepted: {change applied}"`.
 - **Held** → asked as above, one `AskUserQuestion` at a time, the hold reason printed beside the finding.
 The closing report lists each auto-accepted finding and each held one with its reason. **Without `--accept`, every `needsUserInput` finding is asked** — nothing applied unprompted.
-**Both prompts name the issue.** The number comes from the command's own `$ISSUE` argument, never a `resolve-preamble.js` context field.
+**Both prompts name the issue.** The number is `$N`, derived from `$ISSUE` at Step 1, never a `resolve-preamble.js` context field.
 **Accepted suggestions that add or reword an AC are authored AC text — apply Step 1b before writing them.**
 **Body-modifying** (`repair` set): `repair.description` shapes the change; its preview and description come from `change-preview.js` as above; an added AC skeleton is authored AC text — apply Step 1b before writing it. `deployment-impact`: `replaceDeploymentImpact()` gives BEFORE/AFTER and the Accept `body`; `applied: false` → `reason`.
-**Title rewording:** Propose new title from content, print both titles as markdown, present "Accept", "Edit", "Skip"; one-line question prefixed `For Issue: #${ISSUE}`, `Accept` `preview` and `description` from `change-preview.js` as above — BEFORE the current title, AFTER the proposed one.
-**Flagged `severity-proportionate`:** re-read `.claude/metadata/bug-priority-rubric.json`, derive the priority as `/bug` Step 2c does and offer it with the matched class id and the board priority; **Accept** or an alternative `p0`–`p2` → `gh pmu move $ISSUE --priority <p>`. **Never auto-fix it** — `priority-set` fills only a *missing* priority.
+**Title rewording:** Propose new title from content, print both titles as markdown, present "Accept", "Edit", "Skip"; one-line question prefixed `For Issue: #${N}`, `Accept` `preview` and `description` from `change-preview.js` as above — BEFORE the current title, AFTER the proposed one.
+**Flagged `severity-proportionate`:** re-read `.claude/metadata/priority-rubric.json`, derive it as `/bug` Step 2c does, offer it with the matched class id and the board priority; **Accept** or an alternative on the board's scale → `gh pmu move $ISSUE --priority <p>`. **Never auto-fix it** — `priority-set` fills only a *missing* priority.
 ### Step 3a: Report Suggestions
 Iterate `suggestions` — free-text findings that are **not** criteria. Report each verbatim as a bullet under `Suggestions from {reviewType} Review #M (not auto-resolved):`, and take no action. Empty array → **report nothing**: no heading, no "none" line.
 ### Step 3b: Pre-Check
-Only when Passes 1–2 applied a body edit (none → skip): after 3a, before Step 4, run `node .claude/scripts/shared/lib/resolve-precheck.js --issue $ISSUE --before-file .tmp-$ISSUE-before.md` on the edited body, then `rm` it (skipped too). Report each hit; fix one with a single obvious repair and re-run; leave the rest to the re-review.
+Only when Passes 1–2 applied a body edit (none → skip): after 3a, before Step 4, run `node .claude/scripts/shared/lib/resolve-precheck.js --issue $ISSUE --before-file .tmp-$N-before.md` on the edited body, then `rm` it (skipped too). Report each hit; fix one with a single obvious repair and re-run; leave the rest to the re-review.
 ### Step 4: Re-Review
 After all findings resolved, mark the outer wrapper task (`Apply body edits and re-review`) `completed` **before** invoking the Skill tool — Skill does not return. Then invoke re-review with `--force`, appending `--prior-art` when it was passed to this command (else omit it; `--force` is unconditional):
 ```
@@ -167,13 +168,13 @@ Skill("review-issue", "#$ISSUE --force --step-wise --prior-art")
 **Pass-through only.** No sweep logic here: no `decideFlagSweep`, no `reviewSweep` read, no `**Prior Art:**` write. `/review-issue` owns that decision at its 2a-iv; under `reviewSweep: off` the nested re-review reports the refusal and continues.
 Report:
 ```
-/resolve-review #$ISSUE complete.
+/resolve-review #$N complete.
 <issue URL>
   Findings resolved: N
   Pre-check: N found, M fixed before re-review
   Re-review: [recommendation from re-review]
 ```
-**Its URL goes on its own line below the first**, never inline or in the question: `https://github.com/<owner/repo>/issues/$ISSUE`, owner/repo from `.gh-pmu.json` `repositories[0]`, never guessed.
+**Its URL goes on its own line below the first**, never inline or in the question: `https://github.com/<owner/repo>/issues/$N`, owner/repo from `.gh-pmu.json` `repositories[0]`, never guessed.
 If user declined all: `"No changes made. Review findings remain unresolved."` → **STOP**
 **Post-Complete Cleanup:** After the closing report, clear BOTH the `/resolve-review` tasks AND the re-review tasks the nested `Skill("review-issue")` call created. The child cleans up after itself; this covers one that exits early, and the `/resolve-review` tasks have no other owner.
 **End of Review Execution Rule**

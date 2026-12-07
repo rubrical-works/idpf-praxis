@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
+ * @framework-script 0.128.0
  * @description File bug and enhancement issues on the local board — one entry
  * or a batch — with the standard template (#3049). The single creation path
  * for `/bug`, `/enhancement` and `/code-review` Step 8.
@@ -18,9 +18,12 @@
  * label, status, assignee, a unique `.tmp-` body file, `gh pmu create`. The
  * JUDGED steps stay with the caller:
  *   - Priority is SUPPLIED, never derived. `/bug` derives it from the rubric
- *     and confirms it, `/enhancement` defaults to P2, `/code-review` maps
- *     finding severity. An entry without one fails rather than getting a
- *     default here — a default in this file would be a fourth priority rule.
+ *     and confirms it, `/enhancement` takes the rubric's `enhancementDefault`,
+ *     `/code-review` takes each finding's rubric class priority (#4342). An
+ *     entry without one fails rather than getting a default here — a default
+ *     in this file would be a second priority rule. What IS checked here is
+ *     membership: the priority must be on the board's scale
+ *     (`lib/priority-scale.js`, `.gh-pmu.json` `fields.priority.values`).
  *   - The AC feasibility gates (`verificationGate`, `phaseFeasibility`) are
  *     judgments over prose. Each result names the ones the caller did NOT
  *     declare applied, so a batch path that skipped them says so instead of
@@ -55,6 +58,8 @@ const crypto = require('crypto');
 const { execFileTimed } = require('./lib/exec.js');
 const { resolveAssignee } = require('./lib/gh-pmu-config.js');
 const { scanCheckboxes } = require('./lib/checkbox-scan.js');
+// #4342: the valid priorities are the board's scale, read from .gh-pmu.json.
+const { readPriorityScale } = require('./lib/priority-scale.js');
 
 /** Gates `/bug` and `/enhancement` Step 2a apply by judgment; never applied here. */
 const JUDGED_GATES = ['verificationGate', 'phaseFeasibility'];
@@ -63,8 +68,6 @@ const TYPES = {
   bug: { label: 'bug', prefix: '[Bug]: ' },
   enhancement: { label: 'enhancement', prefix: '[Enhancement]: ' },
 };
-
-const VALID_PRIORITIES = ['p0', 'p1', 'p2'];
 
 const TBD = 'To be documented';
 
@@ -164,8 +167,25 @@ function buildCreateArgs({ entry, bodyFile }) {
   return args;
 }
 
-/** First problem with an entry, or null. Checked before anything is created. */
-function validateEntry(entry) {
+/**
+ * The board's priority scale for a project, or the reason it cannot be read.
+ * Never throws: a filing reports the reason per entry.
+ * @returns {{scale: string[]}|{error: string}}
+ */
+function boardScale(projectDir) {
+  try {
+    return { scale: readPriorityScale(projectDir) };
+  } catch (err) {
+    return { error: err.message };
+  }
+}
+
+/**
+ * First problem with an entry, or null. Checked before anything is created.
+ * @param {object} entry
+ * @param {{scale?: string[], error?: string}} [board] From boardScale(); defaults to the working directory's board.
+ */
+function validateEntry(entry, board = boardScale(process.cwd())) {
   if (!entry || typeof entry !== 'object') return 'entry is not an object';
   if (!TYPES[entry.type]) return `type must be "bug" or "enhancement" (got "${entry.type}")`;
   if (typeof entry.title !== 'string' || !entry.title.trim()) return 'title is required';
@@ -174,8 +194,9 @@ function validateEntry(entry) {
     const n = entry.duplicateOf && entry.duplicateOf.issue;
     return Number.isInteger(n) && n > 0 ? null : 'duplicateOf.issue must be a positive issue number';
   }
-  if (!VALID_PRIORITIES.includes(entry.priority)) {
-    return `priority is required (${VALID_PRIORITIES.join('|')}, got "${entry.priority}") — `
+  if (board.error) return `priority cannot be checked: ${board.error}`;
+  if (!board.scale.includes(entry.priority)) {
+    return `priority is required (${board.scale.join('|')} — the board's scale, got "${entry.priority}") — `
       + 'the caller supplies it; this script never derives one';
   }
   return null;
@@ -387,7 +408,7 @@ function fileOne(entry, index, d, prior) {
     priority: entry && entry.priority,
     gatesNotApplied: gatesNotApplied(entry),
   };
-  const problem = validateEntry(entry);
+  const problem = validateEntry(entry, d.board);
   if (problem) return { ...result, error: problem };
   if (entry.duplicateOf !== undefined) return updateOne(entry, result, d, prior);
 
@@ -410,6 +431,9 @@ function withDefaults(d) {
   const x = d || {};
   return {
     cwd: x.cwd || process.cwd(),
+    // Where .gh-pmu.json is read (#4342). Not `cwd`, which is only where the
+    // body files go: a caller may keep those in a scratch directory.
+    board: boardScale(x.projectDir || process.cwd()),
     runGh: typeof x.runGh === 'function' ? x.runGh : defaultRunGh,
     writeFile: x.writeFile || ((p, body) => fs.writeFileSync(p, body, 'utf-8')),
     removeFile: x.removeFile || ((p) => fs.unlinkSync(p)),
@@ -569,7 +593,6 @@ if (require.main === module) {
 module.exports = {
   JUDGED_GATES,
   TYPES,
-  VALID_PRIORITIES,
   renderBody,
   buildCreateArgs,
   validateEntry,

@@ -1,5 +1,5 @@
 # /work Execution Rule
-**Version:** v0.127.0
+**Version:** v0.128.0
 **Source:** Reference/work-execution.md
 Auto-loaded execution rule for `/work` — hybrid shell + auto-loaded rule architecture. Shell `.claude/commands/work.md` covers arguments/prereqs/errors; this rule covers the Workflow. Two companions are read on demand, never auto-loaded: `{frameworkPath}/Reference/work-execution-conditional.md` (bodies that fire only for an epic, a branch tracker, `--nonstop`, `--concurrent`, a multi-issue selection or host-process mode — loaded at Step 1d or Step 2a) and `{frameworkPath}/Reference/work-execution-rationale.md` (why each directive is as it is — read when questioning one).
 ## Execution Instructions
@@ -155,7 +155,7 @@ restore this gate.
 ```
 Then continue to Step 5. Why it degrades, not halts, and names no runner: rationale file § Step 4f.
 #### Step 4g: Independent Review
-Before Step 5 (after Step 4f; under `--nonstop`, Step 4c) run `node .claude/scripts/shared/lib/merge-back-gate.js review-plan --issue $ISSUE` (plus `--nonstop`/`--no-review` if set) and act per conditional file § Step 4g — not loaded at Step 1d → `work-conditional-sections.js --section 4g`. A skip is reported, never a pass; a second `fail` halts before Step 5. A correctness-criterion `warn` gets the same fix cycle; what it cannot resolve is filed. `--concurrent` members use the Merge-Back Review Gate.
+Before Step 5 (after Step 4f; under `--nonstop`, Step 4c) run `node .claude/scripts/shared/lib/merge-back-gate.js review-plan --issue $ISSUE` (plus `--no-review` if set) and act per conditional file § Step 4g — not loaded at Step 1d → `work-conditional-sections.js --section 4g`. `workReview` (`always`/`off`) gates it; a skip is never a pass; a `fail` after the last cycle halts. Correctness leftovers are filed at or above the rubric file threshold, the rest logged. `--concurrent`: the Merge-Back Review Gate.
 ### Step 5: Move to in_review
 ```bash
 gh pmu move $ISSUE --status in_review

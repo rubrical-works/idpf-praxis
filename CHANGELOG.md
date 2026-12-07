@@ -8,6 +8,79 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.128.0] - 2026-12-07
+
+Priorities now come from one rubric on a scale your project board declares, so `/bug`, `/enhancement`,
+`/create-prd` and `/create-backlog` file with the same levels the board offers. `/work`'s independent
+review classifies each finding against that rubric: findings at or above the threshold are filed, the
+rest are logged, in every `/work` mode. Commands that write proposal, PRD and test-plan documents now
+commit them, and `/done` reuses a passing `/work --nonstop` end-of-run sweep instead of running the
+same suites twice.
+
+**Upgrade notes:**
+
+- **One priority rubric (#4342).** `bug-priority-rubric.json` is replaced by `priority-rubric.json`.
+  `/enhancement`'s default priority is the rubric's `enhancementDefault` (`p2` as shipped), and an
+  override may name any level on the board's priority scale.
+- **`block-cd.js` is a guard rail, not a sandbox (#4343).** The hook checks each command segment for an
+  accidental `cd`; a command crafted to evade it is out of scope. Some deep-parsing cases fixed earlier
+  in this release were removed with the parsers that handled them.
+
+### Added
+
+- Proposal, PRD and test-plan documents are committed by the commands that write them: `/proposal`,
+  `/review-proposal`, `/review-prd`, `/review-test-plan`, `/create-backlog`, `/complete-prd` (which now
+  sets the PRD's status to `Complete`), with only the named paths committed (#4311)
+- `/done` pre-push test reuses a passing `/work --nonstop` end-of-run sweep over the same tree; a reused
+  suite is reported as trusted, not verified, never as passed (#4316)
+- Lint suite `sweepSelect`, so Step 4f and the `/done` pre-push test lint only the changed files (#4317)
+- Step 4g review findings are classified against the priority rubric: at or above the threshold they
+  are filed, the rest logged, identically in every `/work` mode (#4340)
+- Proposals: Construction Artifact Sweep (#4341) and Invariant-Driven Review (#4344)
+
+### Changed
+
+- One priority rubric for every filing path, on a board-declared priority scale (#4342)
+- Rolling `--nonstop --concurrent`: each batch's post-merge pass defers its suite runs to the end-of-run
+  Step 4f sweep (#4315)
+- `/review-issue` dependency offer never proposes `**Depends on:**` for a code-complete issue (#4326)
+- `block-cd.js` is back to segment-level detection, scoped to an accidental `cd`; the threat model is
+  recorded in a design decision (#4343)
+- Merge-back gate: a reviewer-written finding title replaces the constructed bug title (#4324)
+
+### Fixed
+
+- `/prepare-release` Step 4.4 moves `main` straight to the merge commit or stops with the stash saved,
+  and never deletes or rewrites files through a hub junction (#4302)
+- Review commands build scratch file names from the issue number, so an `owner/repo#N` or URL argument
+  works (#4309, #4325); `/resolve-review` builds its closing link from it (#4335); `review-finalize.js`
+  reads those argument forms (#4263)
+- `block-cd.js` and `gh.js` shell readers: backtick, arithmetic, quoted-paren and PowerShell
+  subexpression and comment handling, and the two counterparts kept in step (#4290, #4292, #4293, #4306,
+  #4307, #4308, #4318, #4321, #4330, #4331, #4332, #4333, #4334, #4338, #4339)
+- `**Depends on:**` handling: soft edges ordered in the right direction (#4285), notes stripped by depth
+  in `story-dependency-inference.js` (#4286), shared minimize byproducts no longer produce noise
+  dependency edges (#4267)
+- Merge-back gate and Tier 1: concurrent `outcome` reads spent fix cycles from the fix record (#4250);
+  record-only fails re-derive the verdict by the shared rule (#4244); `validate-minimized-commands` and
+  `minimize-staleness` defer for an implementer's own sources in both the gate and `test-runner.js`
+  (#4319, #4322, #4336); a skills-only `minimize-config.json` no longer forbids editing hand-written
+  commands (#4327)
+- Implementer gh guard allows a read-only GraphQL search (#4260)
+- `assign-branch.js` single-issue tracker link matches the batch path when sub add reports no outcome
+  (#4240, #4328)
+- `scope-drift-check.js` config directory handling (#4329, #4337); `worktree-links.js` glob directory
+  entries (#4255) and `glob-grammar.js` registration (#4256)
+- Mockups server: listing and file hand-off races closed (#4254, #4314); transitive `mime` and sniffer
+  APIs checked at load (#4313)
+- `jest-temp-root.js` regex and hook detection edge cases (#4261, #4312)
+- `stats-collect.js` time-to-restore no longer reports `NaN` (#4248); `derived-outputs.json` lists
+  `build-implementer-guardrails.js` (#4258)
+- Test hygiene: bounded CLI helper (#4262), CRLF wiring (#4269), JSDoc assertion (#4268), stub gh marker
+  (#4257), stand-in signal handling (#4284), teardown header limits (#4246, #4247)
+
+---
+
 ## [0.127.0] - 2026-12-04
 
 `/done` now checks every issue a push would publish before it closes any of them, and asks a single
@@ -4344,7 +4417,7 @@ else is a fix, a rule correction, or documentation.
 
 ### Fixed
 
-- **Start script version injection** (#1956) — Added `.cmd` and `.sh` to `deploy-dist.yml` version injection step; `v0.127.0` now substituted in start scripts
+- **Start script version injection** (#1956) — Added `.cmd` and `.sh` to `deploy-dist.yml` version injection step; `v0.128.0` now substituted in start scripts
 - **create-backlog priority consistency** (#1962) — Added explicit `--priority` flags to epic and story creation with documented derivation rules
 
 ---
@@ -4637,7 +4710,7 @@ else is a fix, a rule correction, or documentation.
 ### Fixed
 
 - **Test step references** updated after #1729 renumber, new commands registered (#1729)
-- **`code-path-discovery.zip`** — rebuilt with version substitution (was containing `v0.127.0` placeholder)
+- **`code-path-discovery.zip`** — rebuilt with version substitution (was containing `v0.128.0` placeholder)
 - **Orphaned files** — removed 2 orphaned docs files from `.min-mirror/` and temp file from `code-path-discovery/`
 
 ---
@@ -5008,13 +5081,13 @@ else is a fix, a rule correction, or documentation.
 
 ### Fixed
 
-- **framework-manifest.json version placeholder**: Replace hardcoded version with `v0.127.0` placeholder, matching the deployment pattern used by all other framework files (#1479)
-- **generate-test-plan.js**: Handle `v0.127.0` placeholder gracefully by falling through to `vX.Y.Z` default (#1479)
-- **audit.js**: Skip version mismatch check when manifest uses `v0.127.0` placeholder in dev environment (#1479)
+- **framework-manifest.json version placeholder**: Replace hardcoded version with `v0.128.0` placeholder, matching the deployment pattern used by all other framework files (#1479)
+- **generate-test-plan.js**: Handle `v0.128.0` placeholder gracefully by falling through to `vX.Y.Z` default (#1479)
+- **audit.js**: Skip version mismatch check when manifest uses `v0.128.0` placeholder in dev environment (#1479)
 
 ### Added
 
-- Manifest version validation test accepting both semver and `v0.127.0` placeholder (#1479)
+- Manifest version validation test accepting both semver and `v0.128.0` placeholder (#1479)
 
 ---
 
@@ -5712,15 +5785,15 @@ else is a fix, a rule correction, or documentation.
 ## [0.34.2] - 2026-01-29
 
 ### Fixed
-- **#1059** - Skills retain v0.127.0 placeholder after packaging
+- **#1059** - Skills retain v0.128.0 placeholder after packaging
   - Added version substitution to `/minimize-files` Step 5 (sed replacement during packaging)
   - Added MAINTENANCE.md auto-generation to `/minimize-files` Step 6
-  - Added v0.127.0 detection check to `/skill-validate` (Check 2.6)
+  - Added v0.128.0 detection check to `/skill-validate` (Check 2.6)
   - Fixed `validate-helpers.js` to validate against actual directories (removed hardcoded values)
   - All 25 skill packages now contain actual version numbers
 
 - **#1092** - Standardize skill version format to YAML frontmatter
-  - Updated all 25 skill source files to use `version: "v0.127.0"` in YAML frontmatter
+  - Updated all 25 skill source files to use `version: "v0.128.0"` in YAML frontmatter
   - Removed `**Version:**` lines from skill bodies
   - Fixed 2 malformed skills (anti-pattern-analysis, uml-generation) with proper frontmatter structure
   - All skills now have consistent frontmatter: `name`, `description`, `version`, `license`
@@ -5880,7 +5953,7 @@ else is a fix, a rule correction, or documentation.
 
 ### Changed
 - **#1019** - Standardized JS versioning with `@framework-script` tag
-  - All 52 framework JS files now use `@framework-script v0.127.0` pattern
+  - All 52 framework JS files now use `@framework-script v0.128.0` pattern
   - Added regression test to catch future non-compliant JS files
   - Replaces inconsistent `// **Version:** X.X.X` comments
 - Updated skill counts in documentation (22 → 25)
@@ -5988,7 +6061,7 @@ else is a fix, a rule correction, or documentation.
 - Moved CI wait and release notes from user extension to core steps in `/prepare-release`
 
 ### Fixed
-- **#951** - Replace hardcoded versions with `v0.127.0` placeholder
+- **#951** - Replace hardcoded versions with `v0.128.0` placeholder
 - **#956** - Clarify proposal acceptance criteria placement in documentation
 - `gh pmu sub list --json` flag usage (boolean flag, not field selector)
 - Workflow scripts: explicit JSON fields and safe parsing
@@ -6019,8 +6092,8 @@ else is a fix, a rule correction, or documentation.
   - Renamed category in `framework-manifest.json` to match filesystem path
   - Updated `deployment.js` to use consistent category name
   - Fixes "Untracked - File not in manifest" audit errors for lib files
-- **#933** - v0.127.0 tokens in 12 script files
-  - Replaced hardcoded version numbers with `v0.127.0` placeholder
+- **#933** - v0.128.0 tokens in 12 script files
+  - Replaced hardcoded version numbers with `v0.128.0` placeholder
   - Enables automatic version stamping during deployment
   - Affected: analyze-commits.js, recommend-version.js, wait-for-ci.js, and 9 others
 - **#934** - Audit scope detection for non-IDPF projects
@@ -6161,7 +6234,7 @@ else is a fix, a rule correction, or documentation.
 - **#889** - Replaced deprecated `--release` flag with `--branch` in `assign-branch.js`
   - Updated to use current gh-pmu API before deprecation period ends
 - **#900** - Fixed stale `frameworkVersion` in `framework-config.json`
-  - Changed hardcoded version to `v0.127.0` placeholder
+  - Changed hardcoded version to `v0.128.0` placeholder
   - Added self-hosted config update step to `/prepare-release` Phase 3
 - **#899** - Standardized GitHub release page formatting
   - `update-release-notes.js` now transforms CHANGELOG to formatted release pages
@@ -6201,7 +6274,7 @@ else is a fix, a rule correction, or documentation.
 ## [0.26.1] - 2026-01-17
 
 ### Fixed
-- **#887** - `framework-manifest.json` now uses `v0.127.0` placeholder for proper version injection during deployment
+- **#887** - `framework-manifest.json` now uses `v0.128.0` placeholder for proper version injection during deployment
   - Root cause of `fetch-updates.js` version verification failures on Windows
 
 ---
@@ -6278,10 +6351,10 @@ else is a fix, a rule correction, or documentation.
   - Priority distribution validation for generated backlogs
 - **#847** - Tag format standardization
   - Commands now use versionless `<!-- EXTENSIBLE -->` / `<!-- MANAGED -->`
-  - Frontmatter uses `v0.127.0` placeholder instead of hardcoded versions
+  - Frontmatter uses `v0.128.0` placeholder instead of hardcoded versions
   - Installer regex updated for backward compatibility
 - **#840** - PRD directory structure: `PRD/Active/` and `PRD/Implemented/`
-- **#821** - README-DIST.md now uses `v0.127.0` placeholder
+- **#821** - README-DIST.md now uses `v0.128.0` placeholder
 
 ### Removed
 - **#842** - Deprecated IDPF-PRD framework removed
@@ -6398,7 +6471,7 @@ else is a fix, a rule correction, or documentation.
 
 ### Infrastructure
 - **minimize-config.json** - Removed overly broad "Merge" pattern that excluded merge-branch.md
-- **Rules rebuild from minimized sources** - All rules now use v0.127.0 placeholder
+- **Rules rebuild from minimized sources** - All rules now use v0.128.0 placeholder
 
 ---
 
@@ -6446,7 +6519,7 @@ else is a fix, a rule correction, or documentation.
 ### Internal
 - Integrated extensibility.js into deployment workflow
 - Lowered coverage thresholds to match actual coverage
-- Restored v0.127.0 placeholders to 209 framework source files
+- Restored v0.128.0 placeholders to 209 framework source files
 
 ---
 
@@ -6514,12 +6587,12 @@ else is a fix, a rule correction, or documentation.
 ## [0.20.1] - 2026-01-02
 
 ### Fixed
-- **Version placeholder handling** - `parseManifest()` now correctly handles `v0.127.0` placeholder in `Templates/framework-manifest.json`
+- **Version placeholder handling** - `parseManifest()` now correctly handles `v0.128.0` placeholder in `Templates/framework-manifest.json`
 - **Skill count documentation** - Updated skill count from 21 to 22 across all documentation (Framework-Overview.md, Framework-Summary.md, Framework-Skills.md, README.md) to include `promote-to-prd` skill
 
 ### Changed
 - **Installer charter support** - Charter feature files (Charter-Enforcement.md, Runtime-Artifact-Triggers.md) now deployed by installer
-- **Version placeholder standardized** - All version tokens now use `v0.127.0` format for consistent replacement
+- **Version placeholder standardized** - All version tokens now use `v0.128.0` format for consistent replacement
 
 ---
 
@@ -6588,7 +6661,7 @@ else is a fix, a rule correction, or documentation.
 - **`gh pmu --body-file` flags** (#620) - Documented `-F/--body-file` support across `gh pmu create`, `gh pmu view`, and `gh pmu edit` commands
 
 ### Fixed
-- **Template version placeholders** (#627) - Fixed 35+ Template files missing `v0.127.0` placeholder. Commands, scripts, and shell scripts now properly receive version during installation.
+- **Template version placeholders** (#627) - Fixed 35+ Template files missing `v0.128.0` placeholder. Commands, scripts, and shell scripts now properly receive version during installation.
 - **Release branch prefix** (#625) - Fixed `/open-release` incorrectly prefixing branch names with `release/release/`
 
 ---

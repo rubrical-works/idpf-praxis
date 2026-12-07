@@ -91,7 +91,7 @@
         },
         {
           "when": "otherwise",
-          "then": "Hold `context` (`type`, `reviewNumber`, `issue.body`, `issue.createdAt`, `issue.labels`), `criteria.common`, `criteria.typeSpecific`, `extensions` and `warnings` for the steps below. Relay each warning (`CREATED_AT_UNAVAILABLE`, `ACCEPT_NO_EFFECT`, `unrecognizedFlags`) where a later step names it."
+          "then": "Hold `context` (`type`, `reviewNumber`, `issue.body`, `issue.createdAt`, `issue.labels`), `criteria.common`, `criteria.typeSpecific`, `extensions` and `warnings` for the steps below, and `context.issue.number` as `$N` — the `<N>` of every scratch name, never the `$ISSUE` argument as typed. Relay each warning (`CREATED_AT_UNAVAILABLE`, `ACCEPT_NO_EFFECT`, `unrecognizedFlags`) where a later step names it."
         }
       ],
       "ordering": "Run once, and read its whole output: never pipe it through `head` or `tail`."
@@ -404,7 +404,7 @@
       "condition": "Always, last.",
       "helperCalls": {
         "commands": [
-          "node ./.claude/scripts/shared/review-finalize.js $ISSUE -F .tmp-$ISSUE-findings.json"
+          "node ./.claude/scripts/shared/review-finalize.js $ISSUE -F .tmp-$N-findings.json"
         ],
         "exports": [],
         "reads": [
@@ -412,6 +412,8 @@
         ]
       },
       "inputs": {
+        "$ISSUE": "The issue argument your brief names, as at Step 1.",
+        "$N": "`context.issue.number` from Step 1: the resolved issue number, the `<N>` of `.tmp-<N>-findings.json`.",
         "findings": "Write the findings JSON to `.tmp-<N>-findings.json`, valid against findings-schema.json (Read it here).",
         "type": "`context.type` — `bug`, `enhancement`, `story`, `epic` or `generic`; never `prd`, `proposal` or `test-plan`.",
         "userEvaluated": "Solo mode: `[]`. Otherwise the brief's Step 2b answers."

@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
+ * @framework-script 0.128.0
  *
  * Jest per-run temp root (#4224): a test run leaves the OS temp directory as
  * it found it.
@@ -193,21 +193,109 @@ function wireJsonObject({ root, file, dryRun, get, put }) {
   return { ok: true, status: 'wired', file, note: HUB_LINK_NOTE };
 }
 
+/**
+ * The config's text with `//` and block comments blanked to spaces (same
+ * length, newlines kept), string and template
+ * literals kept whole (so `'http://x'` and `'<rootDir>/...'` survive). A
+ * `jest --init` config lists every option commented out (`// globalSetup:
+ * undefined,`); those are not set keys (#4261). A regex literal is kept
+ * whole too (`testRegex: /https?:\/\//`), so a `//` or a quote inside one
+ * neither cuts the line nor opens a string. A `/` starts a regex where a value
+ * is expected: at the start, after an operator or opening punctuator, or after
+ * a keyword that takes an operand (`return /\/\//`, `typeof /x/`), or right
+ * after the `)` that closes an if/while/for/with head (`if (x) /\/\//.test(y)`).
+ * After any other `)` it is division (`f(4) / 2`). A trailing `+` or `-` is
+ * an operator, except a postfix `++` or `--` (`i++ / 2`): its `/` is division
+ * (`POSTFIX_UPDATE`), since a prefix `++`/`--` cannot take a regex operand (#4312).
+ */
+const REGEX_BEFORE = /(?:^|[(,=:[!&|?{};+\-*%<>~^]|(?:^|[^\w$.])(?:return|typeof|instanceof|in|of|new|delete|void|throw|case|do|else|yield|await))\s*$/;
+
+/**
+ * `out` ends in a postfix `++` or `--`: a `/` after it is division, not a regex
+ * (#4312). The tokenizer takes `++` greedily, so an unbroken run of one sign ends
+ * in `++` only when its length is even: `a+++/re/` is `a ++ + /re/`, a regex.
+ */
+const POSTFIX_UPDATE = /(?:^|[^+])(?:\+\+)+\s*$|(?:^|[^-])(?:--)+\s*$/;
+
+/** The index just past the regex literal that opens at `start` (its flags included). */
+function regexEnd(text, start) {
+  let j = start + 1;
+  let inClass = false;
+  while (j < text.length && text[j] !== '\n') {
+    const ch = text[j];
+    if (ch === '\\') { j += 2; continue; }
+    if (ch === '[') inClass = true;
+    else if (ch === ']') inClass = false;
+    else if (ch === '/' && !inClass) break;
+    j++;
+  }
+  j++;
+  while (j < text.length && /[a-z]/i.test(text[j])) j++;
+  return Math.min(j, text.length);
+}
+
+/** A `(` that opens a statement head: after it closes, a statement (so a regex) may follow. */
+const STATEMENT_HEAD = /(?:^|[^\w$.])(?:if|while|for|with)\s*$/;
+
+function stripJsComments(text) {
+  let out = '';
+  let i = 0;
+  // One entry per open `(`: whether it opens an if/while/for/with head.
+  const parens = [];
+  // The length of `out` just after the last `)` that closed a statement head.
+  let headClosedAt = -1;
+  const afterHead = () => headClosedAt !== -1 && out.trimEnd().length === headClosedAt;
+  while (i < text.length) {
+    const c = text[i];
+    const next = text[i + 1];
+    if (c === '(' || c === ')') {
+      if (c === '(') parens.push(STATEMENT_HEAD.test(out));
+      else if (parens.pop()) headClosedAt = out.length + 1;
+      out += c;
+      i++;
+    } else if (c === '/' && (next === '/' || next === '*')) {
+      // Blank the comment out character for character (newlines kept), so an
+      // index into the stripped code is the same index into the real text.
+      let end = next === '/' ? text.indexOf('\n', i) : text.indexOf('*/', i + 2);
+      end = end === -1 ? text.length : (next === '/' ? end : end + 2);
+      out += text.slice(i, end).replace(/[^\r\n]/g, ' ');
+      i = end;
+    } else if (c === '/' && ((REGEX_BEFORE.test(out) && !POSTFIX_UPDATE.test(out)) || afterHead())) {
+      const j = regexEnd(text, i);
+      out += text.slice(i, j);
+      i = j;
+    } else if (c === '\'' || c === '"' || c === '`') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== c) j += text[j] === '\\' ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j + 1;
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
+
 function wireJsConfig({ root, file, dryRun }) {
   const full = path.join(root, file);
   const text = fs.readFileSync(full, 'utf8');
-  const set = HOOK_KEYS.filter((k) => new RegExp(`\\b${k}\\b`).test(text));
+  // Keys, the helper's own entries and the export object are all read from code
+  // only. The stripped code keeps the text's length, so the insertion index found
+  // in it applies to the real text.
+  const code = stripJsComments(text);
+  const set = HOOK_KEYS.filter((k) => new RegExp(`\\b${k}\\b`).test(code));
   if (set.length) {
-    const ours = set.length === HOOK_KEYS.length && text.split(ENTRY).length - 1 >= HOOK_KEYS.length;
+    const ours = set.length === HOOK_KEYS.length && code.split(ENTRY).length - 1 >= HOOK_KEYS.length;
     if (ours) return { ok: true, status: 'unchanged', file };
     return { ok: false, status: 'conflict', file, conflicts: set, message: conflictMessage(file, set) };
   }
   if (file.endsWith('.ts')) return { ok: false, status: 'manual', file, message: manualMessage(file, 'a TypeScript config is not edited') };
-  const opens = text.match(/(module\.exports\s*=\s*\{|export\s+default\s*\{)/g) || [];
+  const opens = code.match(/(module\.exports\s*=\s*\{|export\s+default\s*\{)/g) || [];
   if (opens.length !== 1) return { ok: false, status: 'manual', file, message: manualMessage(file, 'its export is not one object literal') };
-  if (/\.\.\.|\brootDir\b/.test(text)) return { ok: false, status: 'manual', file, message: manualMessage(file, 'it spreads another config or sets rootDir') };
+  if (/\.\.\.|\brootDir\b/.test(code)) return { ok: false, status: 'manual', file, message: manualMessage(file, 'it spreads another config or sets rootDir') };
   if (dryRun) return { ok: true, status: 'would-wire', file, note: HUB_LINK_NOTE };
-  const at = text.indexOf(opens[0]) + opens[0].length;
+  const at = code.indexOf(opens[0]) + opens[0].length;
   const indent = (text.slice(at).match(/^\r?\n([ \t]+)/) || [null, '  '])[1];
   const eol = text.includes('\r\n') ? '\r\n' : '\n';
   const lines = HOOK_KEYS.map((k) => `${eol}${indent}${k}: '${ENTRY}',`).join('');

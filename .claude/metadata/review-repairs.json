@@ -29,7 +29,7 @@
       "preFinalize": true,
       "types": ["bug", "enhancement", "story", "epic", "generic"],
       "modes": ["team", "enterprise"],
-      "description": "Set the board priority the review named: gh pmu move <N> --priority <p0|p1|p2>."
+      "description": "Set the board priority the review named: gh pmu move <N> --priority <p>, where <p> is a level on the board's priority scale (.gh-pmu.json fields.priority.values, #4342)."
     },
     "test-coverage-bug": {
       "kind": "test-ac",

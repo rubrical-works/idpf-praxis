@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
+ * @framework-script 0.128.0
  * framework-config.js — Read/validate/write helper for framework-config.json
  *
  * Purpose: Single entry point for all writers of framework-config.json. Every
@@ -36,7 +36,10 @@ const CONFIG_FILENAME = 'framework-config.json';
  */
 const VERIFICATION_MODES = Object.freeze(['automated-tests', 'host-process']);
 // /work's independent diff-review before In review (#3457). Absent = 'always'.
-const WORK_REVIEW_MODES = Object.freeze(['always', 'nonstop-only', 'off']);
+// #4340: one behavior in every mode, so `nonstop-only` is retired — reported
+// and resolved to `always`, never honored.
+const WORK_REVIEW_MODES = Object.freeze(['always', 'off']);
+const RETIRED_WORK_REVIEW_MODES = Object.freeze(['nonstop-only']);
 const DEFAULT_WORK_REVIEW = 'always';
 const TEST_PLAN_GATE_CONFIRMATION_MODES = Object.freeze(['always', 'when-blocked']);
 const DEFAULT_TEST_PLAN_GATE_CONFIRMATION = 'always';
@@ -64,9 +67,10 @@ const REVIEW_EXPANSION_BOUNDS = Object.freeze({ minimum: 1, maximum: 50 });
  */
 const DEFAULT_NONSTOP_FIX_ATTEMPTS = 2;
 const NONSTOP_FIX_ATTEMPT_BOUNDS = Object.freeze({ minimum: 1, maximum: 5 });
-// #4117: review fix cycles under --nonstop — one, as before, unless configured.
-const DEFAULT_NONSTOP_REVIEW_CYCLES = 2;
-const NONSTOP_REVIEW_CYCLE_BOUNDS = Object.freeze({ minimum: 1, maximum: 5 });
+// #4117, #4340: review fix cycles — the top-level `reviewCycles`, read in every
+// /work mode alike.
+const DEFAULT_REVIEW_CYCLES = 2;
+const REVIEW_CYCLE_BOUNDS = Object.freeze({ minimum: 1, maximum: 5 });
 const SCHEMA_REL_PATH = '.claude/metadata/framework-config.schema.json';
 
 let cachedValidator = null;
@@ -134,6 +138,30 @@ function validate(config, cwd = process.cwd()) {
 }
 
 /**
+ * `config` with the retired review settings (#4340) moved to what the
+ * resolvers already read them as: `nonstopFixes.reviewCycles` to the top-level
+ * `reviewCycles` (the top-level value wins when both are set; an empty
+ * `nonstopFixes` is dropped), and the retired `workReview` `nonstop-only` to `always`. The
+ * schema rejects both, so without this every writer in a project still
+ * carrying them would throw. Behavior is unchanged: each value is written as
+ * it already resolves.
+ */
+function withoutRetiredReviewSettings(config) {
+  if (!config || typeof config !== 'object' || Array.isArray(config)) return config;
+  let next = config;
+  const block = config.nonstopFixes;
+  if (block && typeof block === 'object' && !Array.isArray(block) && Object.prototype.hasOwnProperty.call(block, 'reviewCycles')) {
+    const { reviewCycles: legacy, ...rest } = block;
+    next = { ...next };
+    if (Object.keys(rest).length) next.nonstopFixes = rest; else delete next.nonstopFixes;
+    const { minimum, maximum } = REVIEW_CYCLE_BOUNDS;
+    if (next.reviewCycles === undefined && Number.isInteger(legacy) && legacy >= minimum && legacy <= maximum) next.reviewCycles = legacy;
+  }
+  if (RETIRED_WORK_REVIEW_MODES.includes(next.workReview)) next = { ...next, workReview: DEFAULT_WORK_REVIEW };
+  return next;
+}
+
+/**
  * Write a config object back to framework-config.json. Validates first and
  * throws if validation fails — writers must produce schema-compliant output
  * or the write is rejected.
@@ -143,6 +171,7 @@ function validate(config, cwd = process.cwd()) {
  * @throws {Error} If the config fails schema validation
  */
 function write(cwd, config) {
+  config = withoutRetiredReviewSettings(config);
   const { valid, errors } = validate(config, cwd);
   if (!valid) {
     const summary = errors
@@ -404,10 +433,12 @@ function resolveVerificationModeDetail(cwd = process.cwd()) {
 /**
  * When /work runs the independent diff-review before In review (#3457).
  *
- * `always` (the default when the key is absent) reviews every issue;
- * `nonstop-only` reviews only under --nonstop; `off` never reviews. An
- * unrecognized value or an unreadable config resolves to the default and says
- * why, so a typo never silently turns the review off.
+ * `always` (the default when the key is absent) reviews every issue; `off`
+ * never reviews — the sequential review and the `--concurrent` Merge-Back
+ * Review Gate Tier 3 alike, in every mode (#4340). The retired `nonstop-only`
+ * resolves to `always` with a warning naming it retired. An unrecognized value
+ * or an unreadable config resolves to the default and says why, so a typo
+ * never silently turns the review off.
  *
  * @param {string} [cwd]
  * @returns {{ mode: string, source: string, ignored?: *, warning?: string }}
@@ -423,6 +454,14 @@ function resolveWorkReview(cwd = process.cwd()) {
   const declared = config && config.workReview;
   if (declared === undefined) return { mode: DEFAULT_WORK_REVIEW, source: 'default' };
   if (WORK_REVIEW_MODES.includes(declared)) return { mode: declared, source: CONFIG_FILENAME };
+  if (RETIRED_WORK_REVIEW_MODES.includes(declared)) {
+    return {
+      mode: DEFAULT_WORK_REVIEW,
+      source: 'default',
+      ignored: declared,
+      warning: `workReview ${JSON.stringify(declared)} is retired (#4340): Step 4g behaves the same in every /work mode; resolved to ${DEFAULT_WORK_REVIEW}. Set ${WORK_REVIEW_MODES.join(' or ')}.`,
+    };
+  }
   return {
     mode: DEFAULT_WORK_REVIEW,
     source: 'default',
@@ -625,19 +664,47 @@ function resolveNonstopFixes(cwd = process.cwd()) {
 }
 
 /**
- * How many review fix cycles a `fail` buys under `/work --nonstop` (#4117):
- * `nonstopFixes.reviewCycles`, default 2 (raised from 1 before release,
- * #4117) — the Step 4g review and the
- * Merge-Back Review Gate alike. A value distinct from `attempts`: that one
- * counts Step 4f sweep fix attempts, this one review fix cycles. A default-mode
- * run never reads it — a human is present at its STOP, so it keeps one cycle.
- * Every invalid path resolves to the default, as resolveNonstopFixes() does.
+ * How many review fix cycles a review asks for before the run halts or files
+ * (#4117, #4340): the top-level `reviewCycles`, default 2, an integer from 1
+ * to 5 — the Step 4g review and the Merge-Back Review Gate alike, in every
+ * /work mode (neither flag, `--nonstop`, `--concurrent`, both). Distinct from
+ * `nonstopFixes.attempts`, which counts Step 4f sweep fix attempts.
+ *
+ * The retired `nonstopFixes.reviewCycles` (#4340): a project that still sets
+ * it and no top-level key has it honored, with a warning naming it retired;
+ * with both set the top-level value wins, with the same warning. Every
+ * invalid path resolves to the default and says why, as resolveNonstopFixes()
+ * does — never an unbounded loop.
  *
  * @param {string} [cwd] - Project root
- * @returns {{ reviewCycles: number, source: 'project-config'|'default', ignored?: *, warning?: string }}
+ * @returns {{ reviewCycles: number, source: 'project-config'|'legacy-nonstopFixes'|'default', ignored?: *, warning?: string }}
  */
-function resolveNonstopReviewCycles(cwd = process.cwd()) {
-  return resolveNonstopKey(cwd, { key: 'reviewCycles', def: DEFAULT_NONSTOP_REVIEW_CYCLES, bounds: NONSTOP_REVIEW_CYCLE_BOUNDS, unit: 'review cycles' });
+function resolveReviewCycles(cwd = process.cwd()) {
+  const def = DEFAULT_REVIEW_CYCLES;
+  const fallback = { reviewCycles: def, source: 'default' };
+  let config;
+  try {
+    config = read(cwd);
+  } catch (err) {
+    if (!fs.existsSync(path.join(cwd, CONFIG_FILENAME))) return fallback;
+    return { ...fallback, warning: `reviewCycles resolved to the default (${def}): ${err.message}` };
+  }
+  const { minimum, maximum } = REVIEW_CYCLE_BOUNDS;
+  const inBounds = (v) => Number.isInteger(v) && v >= minimum && v <= maximum;
+  const block = config && config.nonstopFixes;
+  const legacy = block && typeof block === 'object' && !Array.isArray(block) && Object.prototype.hasOwnProperty.call(block, 'reviewCycles')
+    ? block.reviewCycles : undefined;
+  const top = config ? config.reviewCycles : undefined;
+  const retired = legacy === undefined ? null
+    : `nonstopFixes.reviewCycles is retired (#4340): set the top-level reviewCycles instead (/nonstop-config --review-cycles N)`;
+  const join = (...parts) => parts.filter(Boolean).join('; ');
+  if (top !== undefined) {
+    if (inBounds(top)) return { reviewCycles: top, source: 'project-config', ...(retired ? { warning: `${retired}; the top-level reviewCycles ${top} wins.` } : {}) };
+    return { ...fallback, ignored: top, warning: join(`reviewCycles ${JSON.stringify(top)} is not an integer from ${minimum} to ${maximum}; resolved to ${def}.`, retired) };
+  }
+  if (legacy === undefined) return fallback;
+  if (inBounds(legacy)) return { reviewCycles: legacy, source: 'legacy-nonstopFixes', warning: `${retired}; its value ${legacy} is honored until then.` };
+  return { ...fallback, ignored: legacy, warning: `${retired}; its value ${JSON.stringify(legacy)} is not an integer from ${minimum} to ${maximum}, so it resolved to ${def}.` };
 }
 
 /** One `nonstopFixes` key, resolved by the shared rule (#4035, #4117). */
@@ -1107,9 +1174,9 @@ module.exports = {
   resolveNonstopFixes,
   DEFAULT_NONSTOP_FIX_ATTEMPTS,
   NONSTOP_FIX_ATTEMPT_BOUNDS,
-  resolveNonstopReviewCycles,
-  DEFAULT_NONSTOP_REVIEW_CYCLES,
-  NONSTOP_REVIEW_CYCLE_BOUNDS,
+  resolveReviewCycles,
+  DEFAULT_REVIEW_CYCLES,
+  REVIEW_CYCLE_BOUNDS,
   resolveReviewConcurrency,
   DEFAULT_REVIEW_AGENTS: DEFAULT_MAX_AGENTS,
   VERIFICATION_MODES,

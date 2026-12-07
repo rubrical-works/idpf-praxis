@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
+ * @framework-script 0.128.0
  * @description GitHub CLI wrapper with retry logic, transient-error detection, and safe exec helpers. Exports ghExec(), ghQuery(), isTransientError(), and related utilities. Used by most preamble and workflow scripts.
  * @checksum sha256:placeholder
  *
@@ -348,6 +348,74 @@ function typedFieldValues(args) {
     return out;
 }
 
+/**
+ * Whether a GraphQL document holds a mutation operation (#4260): a `mutation`
+ * keyword at the top level, outside every selection set, argument list and
+ * string literal. A search term or argument that merely contains the word is
+ * not one. A document it cannot read — an unterminated string, unbalanced
+ * braces or parentheses — counts as a mutation, so the guard fails closed.
+ * @param {string} text
+ * @returns {boolean}
+ */
+function graphqlDocumentMutates(text) {
+    const s = String(text);
+    let depth = 0;
+    let i = 0;
+    while (i < s.length) {
+        const c = s[i];
+        if (c === '#') {
+            while (i < s.length && s[i] !== '\n' && s[i] !== '\r') i++;
+        } else if (s.startsWith('"""', i)) {
+            i += 3;
+            while (i < s.length && !s.startsWith('"""', i)) i += s.startsWith('\\"""', i) ? 4 : 1;
+            if (i >= s.length) return true;
+            i += 3;
+        } else if (c === '"') {
+            i++;
+            while (i < s.length && s[i] !== '"') {
+                if (s[i] === '\n' || s[i] === '\r') return true;
+                i += s[i] === '\\' ? 2 : 1;
+            }
+            if (i >= s.length) return true;
+            i++;
+        } else if (c === '{' || c === '(' || c === '[') {
+            depth++;
+            i++;
+        } else if (c === '}' || c === ')' || c === ']') {
+            if (--depth < 0) return true;
+            i++;
+        } else if (/[_A-Za-z]/.test(c)) {
+            const start = i;
+            while (i < s.length && /[_0-9A-Za-z]/.test(s[i])) i++;
+            if (depth === 0 && s.slice(start, i) === 'mutation') return true;
+        } else {
+            i++;
+        }
+    }
+    return depth !== 0;
+}
+
+/**
+ * The indexes and values of every `query` field (`-f`/`-F`/`--field`/`--raw-field`,
+ * separate, `=`-attached, `-fquery=…` or `-f=query=…`): the GraphQL document
+ * a `gh api graphql` call sends.
+ */
+function graphqlQueryFields(args) {
+    const out = [];
+    for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        let field = null;
+        let at = i;
+        if (['-f', '-F', '--field', '--raw-field'].includes(a)) { at = i + 1; field = args[at]; }
+        else if (a.startsWith('--field=')) field = a.slice(8);
+        else if (a.startsWith('--raw-field=')) field = a.slice(12);
+        else if (/^-[fF]./.test(a)) field = a.slice(a[2] === '=' ? 3 : 2);
+        if (field != null && field.startsWith('query=')) out.push({ index: at, value: field.slice(6) });
+        if (at !== i) i = at;
+    }
+    return out;
+}
+
 function apiMutates(argv) {
     const args = argv.map(String);
     let method = null;
@@ -362,7 +430,13 @@ function apiMutates(argv) {
         // A query read from a file or stdin (`-F query=@q.graphql`, `-F query=@-`)
         // or sent as an --input body is not in argv: its kind is unknown, so fail closed.
         if (hasFlag(args, ['--input']) || typedFieldValues(args).some((v) => v.startsWith('@'))) return true;
-        return args.some((a) => /\bmutation\b/.test(a));
+        // The query document is judged by its operation type, so a search term
+        // holding the word "mutation" stays read-only (#4260); any other
+        // argument still counts the word anywhere, failing closed.
+        const queries = graphqlQueryFields(args);
+        if (queries.some((q) => graphqlDocumentMutates(q.value))) return true;
+        const queryIndexes = new Set(queries.map((q) => q.index));
+        return args.some((a, i) => !queryIndexes.has(i) && /\bmutation\b/.test(a));
     }
     // gh api sends POST when any field or an --input body is given.
     return hasFlag(args, ['-f', '-F', '--field', '--raw-field', '--input']);
@@ -415,22 +489,99 @@ function splitShell(text) {
     let word = null;
     const endWord = () => { if (word !== null) { words.push(word); word = null; } };
     const endSegment = () => { endWord(); if (words.length) segments.push(words); words = []; };
+    // The index after the quoted text that opens at `q` (a `'` or `"`); in double
+    // quotes a `\` escapes the next character. A `$( … )` inside double quotes is
+    // a fresh quoting context in bash, so its quotes never end the span: it is
+    // skipped whole. block-cd.js `skipQuoted` reads both the same way (#4290, #4308).
+    const skipQuoted = (q) => {
+        let j = q + 1;
+        while (j < s.length && s[j] !== s[q]) {
+            if (s[q] !== '"') j++;
+            else if (s[j] === '\\') j += 2;
+            else if (s[j] === '$' && s[j + 1] === '(') {
+                const end = closeParen(j + 2);
+                j = end === -1 ? s.length : end;
+            } else j++;
+        }
+        return Math.min(j + 1, s.length);
+    };
+    // The index of the backtick closing the backtick substitution whose body
+    // starts at `from`, or `s.length` when it is unterminated: a backslash-escaped
+    // character (`` \` ``) never ends the body. As block-cd.js `closeBacktick`
+    // (#4306, #4321).
+    const closeBacktick = (from) => {
+        let j = from;
+        while (j < s.length && s[j] !== '`') j += s[j] === '\\' ? 2 : 1;
+        return Math.min(j, s.length);
+    };
+    // The index after the `)` that closes an open `(` whose body starts at `from`,
+    // or -1 when none does. A quoted paren is skipped; a backslash-escaped
+    // character (`\'`, `\"`, `\)`) is literal, never a quote or paren. A backtick
+    // substitution is skipped whole, to its next unescaped backtick, and a `#`
+    // starting a word comments out the rest of its line. block-cd.js `closeParen`
+    // reads all four the same way (#4290, #4308, #4321).
+    const closeParen = (from) => {
+        let depth = 1;
+        let j = from;
+        while (j < s.length) {
+            if (s[j] === '\\') { j += 2; continue; }
+            if (s[j] === "'" || s[j] === '"') { j = skipQuoted(j); continue; }
+            if (s[j] === '`') { j = closeBacktick(j + 1) + 1; continue; }
+            if (s[j] === '#' && (j === from || /[\s;&|()]/.test(s[j - 1]))) {
+                const nl = s.indexOf('\n', j);
+                j = nl === -1 ? s.length : nl;
+                continue;
+            }
+            if (s[j] === '(') depth++;
+            else if (s[j] === ')' && --depth === 0) return j + 1;
+            j++;
+        }
+        return -1;
+    };
     const takeSubstitution = (i) => {
         // s[i] is '$' and s[i+1] '(' — returns the index after the matching ')'.
-        let depth = 1;
-        let j = i + 2;
-        for (; j < s.length && depth > 0; j++) {
-            if (s[j] === '(') depth++;
-            else if (s[j] === ')') depth--;
-        }
-        nested.push(s.slice(i + 2, j - 1));
-        return j;
+        // An unterminated `$(` has no `)` to drop, so its body runs to the end (#4330).
+        const end = closeParen(i + 2);
+        nested.push(s.slice(i + 2, end === -1 ? s.length : end - 1));
+        return end === -1 ? s.length : end;
     };
+    // The body is pushed as bash runs it (#4321): inside backticks a backslash
+    // before `` ` ``, `$` or `\` is removed, so a nested escaped pair is a
+    // substitution of its own; any other backslash stays. As block-cd.js
+    // `unescapeBacktickBody`.
     const takeBacktick = (i) => {
-        const end = s.indexOf('`', i + 1);
-        const j = end === -1 ? s.length : end;
-        nested.push(s.slice(i + 1, j));
+        const j = closeBacktick(i + 1);
+        nested.push(s.slice(i + 1, j).replace(/\\([`$\\])/g, '$1'));
         return j + 1;
+    };
+    // The index of the `)` matching the second `(` of `((` at `i`, when that `)` is
+    // directly followed by `)` — bash's test for arithmetic — or -1 otherwise.
+    // Otherwise (`((gh …) )`, `((gh …); (true))`) bash runs nested subshells.
+    // Quoted text and escapes are read as closeParen reads them (#4290).
+    const arithmeticClose = (i) => {
+        const j = closeParen(i + 2);
+        return j !== -1 && s[j] === ')' ? j : -1;
+    };
+    // Bash still runs a `$(…)` or backtick substitution inside arithmetic, so each
+    // is pushed to `nested` for the caller to parse; a nested `$(( … ))` stays arithmetic.
+    const scanArithmetic = (from, to) => {
+        for (let k = from; k < to;) {
+            if (s[k] === '$' && s[k + 1] === '(') k = takeDollarParen(k).end;
+            else if (s[k] === '`') k = takeBacktick(k);
+            else k++;
+        }
+    };
+    // `$(( … ))` is arithmetic expansion, as in block-cd.js (#4276, #4293): returns
+    // its text as `arithmetic`. Any other `$(…)` is a command substitution.
+    const takeDollarParen = (i) => {
+        if (s[i + 2] === '(') {
+            const j = arithmeticClose(i + 1);
+            if (j !== -1) {
+                scanArithmetic(i + 3, j - 1);
+                return { end: j + 1, arithmetic: s.slice(i, j + 1) };
+            }
+        }
+        return { end: takeSubstitution(i), arithmetic: null };
     };
     // A heredoc body is data, never a command: `<<WORD` / `<<-WORD` (quoted or
     // not) is recorded here, and its body is skipped at the line's newline.
@@ -502,7 +653,12 @@ function splitShell(text) {
             i++;
             while (i < s.length && s[i] !== '"') {
                 if (s[i] === '\\' && i + 1 < s.length) { word += s[i + 1]; i += 2; continue; }
-                if (s[i] === '$' && s[i + 1] === '(') { i = takeSubstitution(i); continue; }
+                if (s[i] === '$' && s[i + 1] === '(') {
+                    const { end, arithmetic } = takeDollarParen(i);
+                    if (arithmetic !== null) word += arithmetic;
+                    i = end;
+                    continue;
+                }
                 if (s[i] === '`') { i = takeBacktick(i); continue; }
                 word += s[i++];
             }
@@ -514,29 +670,23 @@ function splitShell(text) {
             i += 2;
             continue;
         }
-        if (c === '$' && s[i + 1] === '(') { endWord(); i = takeSubstitution(i); continue; }
+        if (c === '$' && s[i + 1] === '(') {
+            // A `$(( … ))` arithmetic expansion stays part of its word; a substitution ends it.
+            const { end, arithmetic } = takeDollarParen(i);
+            if (arithmetic !== null) word = (word || '') + arithmetic;
+            else endWord();
+            i = end;
+            continue;
+        }
         if (c === '`') { endWord(); i = takeBacktick(i); continue; }
         // A bare `(( … ))` arithmetic command is one word, as in block-cd.js (#4249):
-        // its `<<` is a shift, never a heredoc. `$(( … ))` goes through takeSubstitution.
-        // As in bash, `((` is arithmetic only when the `)` matching its second `(` is
-        // directly followed by `)`. Otherwise (`((gh …) )`, `((gh …); (true))`) bash runs
-        // nested subshells, so the form falls through to the `(` operator and its gh counts.
+        // its `<<` is a shift, never a heredoc. `$(( … ))` goes through takeDollarParen.
+        // When arithmeticClose finds no arithmetic, bash runs nested subshells, so the
+        // form falls through to the `(` operator and its gh counts.
         if (word === null && s.startsWith('((', i)) {
-            let j = i + 1;
-            let depth = 0;
-            do {
-                if (s[j] === '(') depth++;
-                else if (s[j] === ')') depth--;
-                j++;
-            } while (j < s.length && depth > 0);
-            if (depth === 0 && s[j] === ')') {
-                // Bash still runs a `$(…)` or backtick substitution inside the arithmetic,
-                // so each is pushed to `nested` for the caller to parse.
-                for (let k = i + 2; k < j - 1;) {
-                    if (s[k] === '$' && s[k + 1] === '(') k = takeSubstitution(k);
-                    else if (s[k] === '`') k = takeBacktick(k);
-                    else k++;
-                }
+            const j = arithmeticClose(i);
+            if (j !== -1) {
+                scanArithmetic(i + 2, j - 1);
                 word = s.slice(i, j + 1);
                 i = j + 1;
                 continue;
@@ -731,12 +881,48 @@ function refusalMessage(command) {
 }
 
 /**
+ * The argv the classifier sees for a gh call whose GraphQL request travels as
+ * an `--input` body (#4109, #4260). isMutatingGhArgs sees only argv and fails
+ * closed on `--input`, since the body is not in it. Here the body is read —
+ * from `input` (the stdin string) for `--input -`, from the file for
+ * `--input <path>` or `--input=<path>`, resolved against `cwd` — and a JSON
+ * body with a string `query` becomes the equivalent `-f query=<text>`, which
+ * the classifier judges by the query itself. Any other body (no stdin string,
+ * an unreadable file, non-JSON, no string query) keeps `--input` and stays
+ * refused, so the guard still fails closed.
+ * @param {string[]} argv - arguments after `gh`
+ * @param {{ input?: string, cwd?: string, fsMod?: object }} [opts]
+ * @returns {string[]}
+ */
+function inputBodyGuardArgv(argv, { input, cwd = process.cwd(), fsMod = require('fs') } = {}) {
+    const args = (Array.isArray(argv) ? argv : []).map(String);
+    const i = args.findIndex((a) => a === '--input' || a.startsWith('--input='));
+    if (i === -1) return args;
+    const inline = args[i].startsWith('--input=');
+    const source = inline ? args[i].slice(8) : args[i + 1];
+    let body;
+    if (source === '-') {
+        if (typeof input !== 'string') return args;
+        body = input;
+    } else {
+        if (!source) return args;
+        try { body = fsMod.readFileSync(require('path').resolve(cwd, source), 'utf8'); } catch (_) { return args; }
+    }
+    let query;
+    try { query = JSON.parse(body).query; } catch (_) { return args; }
+    if (typeof query !== 'string') return args;
+    return [...args.slice(0, i), '-f', `query=${query}`, ...args.slice(i + (inline ? 1 : 2))];
+}
+
+/**
  * Refuse a mutating `gh` argument vector inside an implementer run: records
  * the refusal and throws `code: IMPLEMENTER_GH_REFUSED`. Anything else passes.
+ * A GraphQL `--input` body is classified by its query (inputBodyGuardArgv):
+ * pass `input`, the stdin string, for `--input -`.
  * @param {string[]} argv - arguments after `gh`
  */
-function guardGhArgs(argv, { cwd, env, source = 'gh.js', spawnFns = [] } = {}) {
-    const args = (Array.isArray(argv) ? argv : []).map(String);
+function guardGhArgs(argv, { cwd, env, input, source = 'gh.js', spawnFns = [] } = {}) {
+    const args = inputBodyGuardArgv(argv, { input, cwd: cwd || process.cwd() });
     if (!isMutatingGhArgs(args)) return;
     // A test double in place of the spawn function reaches nothing: a suite
     // mocking child_process runs the same inside a marked worktree as outside.
@@ -881,6 +1067,7 @@ module.exports = {
     REFUSAL_LOG,
     REFUSED_CODE,
     isMutatingGhArgs,
+    graphqlDocumentMutates,
     splitShell,
     ghInvocationsInCommand,
     mutatingGhCommands,
@@ -892,6 +1079,7 @@ module.exports = {
     consumeImplementerRun,
     clearGhRefusals,
     refusalMessage,
+    inputBodyGuardArgv,
     guardGhArgs,
     guardGhCommand,
     isTestDouble,

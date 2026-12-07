@@ -371,16 +371,16 @@
           "maximum": 5,
           "default": 2,
           "description": "Fix attempts per failure before the run halts, the halt report listing every attempt made. Absent → 2."
-        },
-        "reviewCycles": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 5,
-          "default": 2,
-          "description": "Review fix cycles a review `fail` buys under --nonstop before the run halts (#4117): the Step 4g review (merge-back-gate.js review-outcome --nonstop) and the Merge-Back Review Gate (outcome --nonstop) alike. Distinct from attempts, which counts Step 4f sweep fix attempts. A default-mode run keeps exactly one fix cycle whatever is set, because a human is present at its STOP. Read through framework-config.js resolveNonstopReviewCycles(). Absent → 2."
         }
       },
       "additionalProperties": false
+    },
+    "reviewCycles": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 5,
+      "default": 2,
+      "description": "Review fix cycles a review asks for before the run halts on a `fail` or files a still-flagged correctness finding (#4117, #4340): the /work Step 4g review (merge-back-gate.js review-outcome) and the --concurrent Merge-Back Review Gate (outcome) alike, the same limit in every /work mode — neither flag, --nonstop, --concurrent or both. Distinct from nonstopFixes.attempts, which counts Step 4f sweep fix attempts. Top-level since #4340; a project still carrying the retired nonstopFixes.reviewCycles has it honored with a warning naming it retired, and the top-level value wins when both are set. Read through framework-config.js resolveReviewCycles(); set with /nonstop-config --review-cycles N. Absent → 2. Recorded in Construction/Design-Decisions/2026-12-07-step-4g-rubric-file-log-split.md."
     },
     "reviewAgents": {
       "type": "integer",
@@ -461,10 +461,9 @@
       "type": "string",
       "enum": [
         "always",
-        "nonstop-only",
         "off"
       ],
-      "description": "When /work runs the independent diff-review of an issue's Refs #N commits before the in_review move (#3457). `always` (the default when the key is ABSENT) reviews every issue; `nonstop-only` reviews only under --nonstop; `off` never reviews. `--no-review` skips it for one run in any mode. Read through framework-config.js resolveWorkReview(); an unrecognized value resolves to `always` with a warning."
+      "description": "Whether /work runs the independent diff-review of an issue's Refs #N commits (#3457, #4340): the Step 4g review (merge-back-gate.js review-plan) and the --concurrent Merge-Back Review Gate Tier 3 (tier3-plan) alike, the same in every /work mode. `always` (the default when the key is ABSENT) reviews every issue; `off` skips both, each skip reported. `--no-review` skips it for one run. Read through framework-config.js resolveWorkReview(); an unrecognized or retired value resolves to `always` with a warning."
     },
     "testPlanGateConfirmation": {
       "type": "string",

@@ -6,7 +6,7 @@ Review a proposal document linked from a GitHub issue, with tracked history.
 
 | Argument | Required | Description |
 |----------|----------|-------------|
-| `#issue` | Yes | Issue number linked to the proposal (e.g., `#42` or `42`) |
+| `#issue` | Yes | Issue number linked to the proposal (e.g., `#42`, `42`, `owner/repo#42`, or an issue URL) |
 | `--with` | No | Comma-separated domain extensions (e.g., `--with security,performance`) or `--with all` |
 | `--mode` | No | Transient review mode override: `solo`, `team`, or `enterprise` |
 | `--force` | No | Force re-review even if issue already has the `reviewed` label |
@@ -28,6 +28,7 @@ Review a proposal document linked from a GitHub issue, with tracked history.
 - Includes a Path Analysis gate: if the `path-analysis-present` criterion fails, pauses and asks whether to run `/paths #N` first or continue without it
 - Recommendations: "Ready for implementation", "Ready with minor revisions", "Needs revision", or "Needs major rework"
 - Updates `**Reviews:** N` and appends a row to the `## Review Log` table in the proposal file; never edits existing rows
+- **Commits the proposal document after the review** — the review log update and any `**Prior Art:**` section the review wrote. Only the proposal file is staged, and the commit references the issue (`Refs #N`), never a closing keyword. The commit SHA appears in the closing report; when nothing changed, no commit is made. If the commit fails, the error is reported and the review stays on disk uncommitted
 - Skips issues with the `reviewed` label unless `--force` is used; this command is also invoked automatically when `/review-issue` detects a proposal type
 - Subjective criteria are skipped entirely in `solo` mode
 

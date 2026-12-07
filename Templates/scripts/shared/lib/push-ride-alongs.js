@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
+ * @framework-script 0.128.0
  *
  * Which other issues' commits a `/done` push would carry (#3640).
  *
@@ -229,7 +229,8 @@ function readSweepVerdict(opts = {}) {
   const covered = v.issues.filter((n) => issues.includes(n));
   const warn = v.verdict === 'failed' && covered.length > 0;
   return {
-    checked: true, tracker, verdict: v.verdict, issues: v.issues, covered, failing: v.failing, warn,
+    // #4316: the tested tree and suite commands, for pre-push-tests.js --sweep-verdict.
+    checked: true, tracker, verdict: v.verdict, issues: v.issues, covered, failing: v.failing, tree: v.tree, suites: v.suites, warn,
     message: warn
       ? `The last /work verification sweep for ${covered.map((n) => `#${n}`).join(', ')} failed — failing tests: ${v.failing.join(', ')}. Pushing now publishes that failure to CI.`
       : null,

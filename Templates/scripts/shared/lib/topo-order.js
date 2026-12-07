@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
+ * @framework-script 0.128.0
  * topo-order.js — Processing order as a topological sort of the
  * `**Depends on:**` graph (#3128, PRD Concurrent-Work Story 1.11)
  *
@@ -20,8 +20,9 @@
  *     reported in `invalid` — never treated as satisfied. No edge, except
  *     that an entry led by a member's number (`#12 whose …`) counts as one
  *     for ordering and blockedBy (depends-on.js orderingEdges, #4278), and
- *     an issue named only in the prose after the list counts too, unless
- *     the edge would close a cycle (proseEdges, addSoftEdges).
+ *     an issue named only in the prose after the list counts too, in the
+ *     direction its sentence states, unless the edge would close a cycle
+ *     (proseEdges, addSoftEdges, #4285).
  *
  * A cycle has no valid order. It is returned, named, with `ok: false` so the
  * preamble can halt before any worktree is created or any member moved.
@@ -69,15 +70,17 @@ function topoOrder({ members = [], tiebreak = [], satisfied = [], blocked = [] }
     // changes`) still orders and blocks. It stays in `invalid`, so the member
     // is never treated as satisfied, but it never runs ahead of the member
     // its entry names, and a blocked one is named in blockedBy.
-    // An issue named only in the prose after the list orders softly: added
-    // below unless it would close a cycle, since prose does not say which
-    // way the dependency runs.
+    // An issue named only in the prose after the list orders softly, in the
+    // direction its sentence states (#4285): added below unless it would
+    // close a cycle. Only a forward one is something this member waits on,
+    // so only a forward one can block it.
     const ordering = orderingEdges(parsed, m.number);
     const prose = proseEdges(parsed);
     const isActive = (n) => active.has(n) && !satisfiedSet.has(n);
     result.edges[m.number] = ordering.filter(isActive);
-    soft.push([m.number, prose.filter(isActive)]);
-    const blockers = [...new Set([...ordering, ...prose])].filter((n) => blockedSet.has(n));
+    soft.push([m.number, prose.filter(([t]) => isActive(t))]);
+    const waitsOn = prose.filter(([, direction]) => direction === 'forward').map(([t]) => t);
+    const blockers = [...new Set([...ordering, ...waitsOn])].filter((n) => blockedSet.has(n));
     if (blockers.length > 0) result.blockedBy[m.number] = blockers;
   }
   result.warnings.push(...addSoftEdges(result.edges, soft));

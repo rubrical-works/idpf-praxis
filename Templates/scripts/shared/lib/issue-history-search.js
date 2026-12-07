@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
+ * @framework-script 0.128.0
  * @description Issue-history retrieval for the prior-art sweep: every term over every repository in one gh api graphql request (plus at most one narrowing follow-up when a term is over the cap), matched locally against title and stripped body. Exports searchIssueHistory(), buildRequest(), matchIssue() and main().
  * @checksum sha256:placeholder
  *
@@ -90,6 +90,8 @@ const monotonicNow = () => Number(process.hrtime.bigint() / 1000000n);
 /** Run gh; `opts.timeout` bounds this call, never above GH_TIMEOUT_MS. An injected `run(args, opts)` may ignore opts. */
 function defaultRun(args, opts = {}) {
   const requested = Number.isFinite(opts.timeout) && opts.timeout > 0 ? opts.timeout : GH_TIMEOUT_MS;
+  // The request travels as `--input <file>`: gh.js reads the file and
+  // classifies the body's query, so a read-only search passes (#4260).
   guardGhArgs(args, { spawnFns: [execFileSync], source: 'issue-history-search.js' });
   return execFileSync('gh', args, {
     encoding: 'utf8', maxBuffer: 512 * 1024 * 1024, timeout: Math.min(requested, GH_TIMEOUT_MS), stdio: ['ignore', 'pipe', 'pipe'],

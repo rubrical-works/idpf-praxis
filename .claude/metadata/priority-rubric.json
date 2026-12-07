@@ -1,0 +1,139 @@
+{
+  "$schema": "./priority-rubric-schema.json",
+  "version": 2,
+  "_meta": {
+    "description": "Impact-to-priority rubric for every filing path (#2992, generalized in #4342). Read by /bug to derive a filing priority, by /code-review Step 6 to classify each finding (its class gives the finding's priority and its severity), by /enhancement and create-epic.js for the enhancement default, by the severity-proportionate review criterion to judge a priority and by /resolve-review to propose a correction. Priorities are aliases on the board's scale (.gh-pmu.json fields.priority.values), validated by .claude/scripts/shared/lib/priority-scale.js; the classes here use the three levels this repository's board declares, and a project whose board carries more may map a class to them. Replaces /bug's fixed --priority p1 (#1520) and /code-review's severity-to-priority table.",
+    "issue": 4342
+  },
+  "precedence": "Evaluate every class against the stated impact of the bug or finding; of the matching classes, the priority earliest on the board's priority scale (.gh-pmu.json fields.priority.values, ordered by number) wins, as .claude/scripts/shared/lib/priority-scale.js resolvePriority computes it. No class matches → use fallback and say so.",
+  "settings": {
+    "enhancementDefault": "p2",
+    "fileAtOrAbove": "p1"
+  },
+  "classes": [
+    {
+      "id": "data-loss",
+      "priority": "p0",
+      "severity": "high",
+      "categories": ["correctness"],
+      "description": "Data is lost, corrupted or silently overwritten.",
+      "signals": ["data loss", "corruption", "overwrites another issue's body", "irreversible"]
+    },
+    {
+      "id": "blocked-no-workaround",
+      "priority": "p0",
+      "severity": "high",
+      "categories": ["correctness"],
+      "description": "Work is blocked and no workaround exists.",
+      "signals": ["cannot proceed", "every run fails", "no workaround"]
+    },
+    {
+      "id": "security-exposure",
+      "priority": "p0",
+      "severity": "high",
+      "categories": ["security"],
+      "description": "A credential, token or private content is exposed, or a security control is bypassed.",
+      "signals": ["token leaked", "secret in output", "permission bypass", "advisory"]
+    },
+    {
+      "id": "broken-release",
+      "priority": "p0",
+      "severity": "high",
+      "categories": ["correctness"],
+      "description": "A release, deploy or install is broken for users.",
+      "signals": ["release fails", "deploy fails", "install broken", "MODULE_NOT_FOUND in a deployed script"]
+    },
+    {
+      "id": "broken-supported-path",
+      "priority": "p1",
+      "severity": "high",
+      "categories": ["correctness", "error-handling"],
+      "description": "Behavior on a supported path that reaches user projects is wrong, and the workaround is costly.",
+      "signals": ["Deployment Impact: deployed", "wrong result on a normal run", "gate passes when it should fail", "manual workaround every time"]
+    },
+    {
+      "id": "security-hardening",
+      "priority": "p1",
+      "severity": "high",
+      "categories": ["security"],
+      "description": "A security control is weaker than it should be, with no exposure shown: unvalidated input, an unsafe default or an overly broad permission.",
+      "signals": ["unvalidated input", "path not contained", "unsafe default", "shell injection possible"]
+    },
+    {
+      "id": "cheap-workaround",
+      "priority": "p2",
+      "severity": "medium",
+      "categories": ["correctness", "error-handling"],
+      "description": "Behavior is wrong but a cheap, obvious workaround exists.",
+      "signals": ["re-run fixes it", "one manual edit", "workaround documented"]
+    },
+    {
+      "id": "advisory-channel",
+      "priority": "p2",
+      "severity": "low",
+      "categories": ["correctness"],
+      "description": "The defect is in a warning-only or advisory channel that blocks nothing.",
+      "signals": ["warning-only", "advisory", "noisy audit", "false positive in a non-blocking report"]
+    },
+    {
+      "id": "dev-only",
+      "priority": "p2",
+      "severity": "medium",
+      "categories": ["correctness", "maintainability"],
+      "description": "Only this repository's maintainer tooling is affected; nothing reaches user projects.",
+      "signals": ["Deployment Impact: dev-only", "framework script", "maintainer command"]
+    },
+    {
+      "id": "maintainability-risk",
+      "priority": "p2",
+      "severity": "medium",
+      "categories": ["maintainability"],
+      "description": "The code works but is risky to change: duplicated logic, high complexity, tight coupling or a hidden dependency.",
+      "signals": ["duplicated logic", "function too long", "two copies that must change together", "hidden coupling"]
+    },
+    {
+      "id": "missing-error-handling",
+      "priority": "p2",
+      "severity": "medium",
+      "categories": ["error-handling"],
+      "description": "An error path is unhandled, swallowed or reported without its cause, with no wrong result shown on a normal run.",
+      "signals": ["empty catch", "error swallowed", "no timeout", "unchecked return value"]
+    },
+    {
+      "id": "docs-or-spec-accuracy",
+      "priority": "p2",
+      "severity": "low",
+      "categories": ["documentation"],
+      "description": "Documentation, spec prose or data is inaccurate, with no executable effect.",
+      "signals": ["stale count", "wrong wording", "spec says X, code does Y", "missing doc comment"]
+    },
+    {
+      "id": "convention-or-naming",
+      "priority": "p2",
+      "severity": "low",
+      "categories": ["naming", "maintainability"],
+      "description": "A project convention or naming rule is not followed: a misleading name, an inconsistent pattern or a style the project rejects.",
+      "signals": ["misleading name", "inconsistent with sibling files", "convention not followed"]
+    },
+    {
+      "id": "cosmetic",
+      "priority": "p2",
+      "severity": "low",
+      "categories": ["naming", "documentation"],
+      "description": "Presentation only: formatting, naming or output layout.",
+      "signals": ["formatting", "typo", "alignment", "wording of a message"]
+    },
+    {
+      "id": "refactoring-opportunity",
+      "priority": "p2",
+      "severity": "info",
+      "categories": ["maintainability", "naming", "documentation"],
+      "description": "A suggestion: the code is sound and a refactor would make it clearer, with no defect or risk to fix.",
+      "signals": ["could be simplified", "extract helper", "suggestion"]
+    }
+  ],
+  "fallback": {
+    "priority": "p2",
+    "reason": "The described impact matched no rubric class, so the rubric's fallback priority is used rather than guessing higher; raise it if the impact is worse than the description states."
+  }
+}

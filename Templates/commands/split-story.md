@@ -1,5 +1,5 @@
 ---
-version: "v0.127.0"
+version: "v0.128.0"
 description: Split a story into smaller stories, using the IDPF framework.
 argument-hint: "<story-number> (e.g., 123) [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -228,12 +228,9 @@ Find `### Story: {Original Title} (#{original_num})`.
 ```
 **Step 4: Commit**
 ```bash
-git add PRD/{name}/Test-Plan-{name}.md
-git commit -m "docs: split test cases for Story #{original_num}
-
-Split into: #{new_1}, #{new_2}
-Refs #{epic_num}"
+node .claude/scripts/shared/commit-artifacts.js --issue $epic_num --paths "PRD/{name}/Test-Plan-{name}.md" --message "docs: split test cases for Story #{original_num} into #{new_1}, #{new_2}"
 ```
+The helper (#4311) stages the named path only, commits as `Refs #{epic_num} — …`, never writes a closing keyword. Read JSON `status`: `committed` or `noop` → continue; `failed` or `refused` → report its `error` and continue — never roll back the test plan write, it stays on disk uncommitted.
 ---
 ## Phase 7: Update PRD Tracker (if applicable)
 **Step 1: Check**

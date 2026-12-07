@@ -1,7 +1,7 @@
 {
   "$schema": "./.claude/scripts/framework/manifest-schema.json",
   "name": "IDPF Framework",
-  "version": "0.127.0",
+  "version": "0.128.0",
   "description": "Interactive Development Process Frameworks for AI-assisted software development",
   "consumerCompatibility": {
     "praxisHubManager": {
@@ -568,6 +568,7 @@
           "cleanup-release-assets.js",
           "collision-profiler.js",
           "command-help.js",
+          "commit-artifacts.js",
           "config-integrity-check.js",
           "create-epic.js",
           "daily-log-collect.js",
@@ -693,6 +694,7 @@
           "git-path.js",
           "git.js",
           "github-status.js",
+          "glob-grammar.js",
           "harness-registry.js",
           "hook-heartbeat.js",
           "input-validation.js",
@@ -723,6 +725,7 @@
           "pre-push-tests.js",
           "prior-art-marker.js",
           "prior-art-surfaces.js",
+          "priority-scale.js",
           "project-skills-check.js",
           "push-ride-alongs.js",
           "qa-config-schema.json",
@@ -971,16 +974,6 @@
           "description": "JSON schema (Draft 2020-12) for ac-gate-markers.json (#2765)"
         },
         {
-          "name": "bug-priority-rubric",
-          "source": ".claude/metadata/bug-priority-rubric.json",
-          "description": "Impact-to-priority rubric read by /bug, the severity-proportionate review criterion and /resolve-review (#2992)"
-        },
-        {
-          "name": "bug-priority-rubric-schema",
-          "source": ".claude/metadata/bug-priority-rubric-schema.json",
-          "description": "JSON schema (Draft 2020-12) for bug-priority-rubric.json (#2992)"
-        },
-        {
           "name": "charter-enforcement",
           "source": ".claude/metadata/charter-enforcement.json",
           "description": "Charter scope checkpoints, alignment categories, resolution options, exclusions and opt-out, read by lib/charter-scope.js (#3001)"
@@ -1169,6 +1162,16 @@
           "name": "prior-art-sweep-schema",
           "source": ".claude/metadata/prior-art-sweep-schema.json",
           "description": "JSON Schema for prior-art-sweep.json"
+        },
+        {
+          "name": "priority-rubric",
+          "source": ".claude/metadata/priority-rubric.json",
+          "description": "Impact-to-priority rubric for every filing path: /bug, /enhancement, /code-review, create-epic.js, the severity-proportionate review criterion and /resolve-review; each class carries a board priority and a severity (#2992, #4342)"
+        },
+        {
+          "name": "priority-rubric-schema",
+          "source": ".claude/metadata/priority-rubric-schema.json",
+          "description": "JSON schema (Draft 2020-12) for priority-rubric.json (#2992, #4342)"
         },
         {
           "name": "proposal-review-criteria",

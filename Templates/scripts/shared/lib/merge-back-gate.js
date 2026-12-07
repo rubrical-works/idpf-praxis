@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
+ * @framework-script 0.128.0
  * merge-back-gate.js — The Merge-Back Review Gate for concurrent `/work`
  * (#3130, PRD Concurrent-Work Story 1.13)
  *
@@ -63,7 +63,7 @@ const path = require('path');
 const scopeDrift = require('../scope-drift-check.js');
 const logChangedFiles = require('../log-changed-files.js');
 const { extractAcceptanceCriteria } = require('./checkbox-scan.js');
-const { scopedInvocations, selectorInvocations, collectSelections, classifyRunResult } = require('./test-runner.js');
+const { scopedInvocations, selectorInvocations, collectSelections, classifyRunResult, sweepInvocations } = require('./test-runner.js');
 // A path as git wrote it, unquoted (#3377); shared since #3382.
 const { unquoteGitPath } = require('./git-path.js');
 
@@ -298,6 +298,41 @@ function defaultStaleMirrors({ root }) {
 }
 
 /**
+ * The selector results that selected `test`, parsed, keyed by suite id.
+ *
+ * @param {object} selections - selector results keyed by suite id
+ * @param {string} test - a test file path
+ * @returns {Object<string, {mode: 'selected', tests: string[]}>}
+ */
+function selectionsHolding(selections, test) {
+  const parsed = {};
+  for (const [suiteId, result] of Object.entries(selections)) {
+    try {
+      const out = result && result.exitCode === 0 ? JSON.parse(String(result.stdout || '')) : null;
+      if (out && out.mode === 'selected' && Array.isArray(out.tests) && out.tests.includes(test)) parsed[suiteId] = out;
+    } catch { /* an unparseable selection is resolveSelection's to report */ }
+  }
+  return parsed;
+}
+
+/**
+ * `selections` with `test` taken out of each suite in `parsed`. A suite left
+ * with no test selects none, saying Tier 1 made the check itself (`ref` is
+ * the issue that moved it).
+ */
+function selectionsWithout(selections, parsed, test, ref) {
+  const next = { ...selections };
+  for (const [suiteId, out] of Object.entries(parsed)) {
+    const tests = out.tests.filter((t) => t !== test);
+    const replaced = tests.length > 0
+      ? { ...out, tests }
+      : { mode: 'none', reason: `only ${test} was selected, and Tier 1 made its check itself (${ref})` };
+    next[suiteId] = { ...selections[suiteId], stdout: JSON.stringify(replaced) };
+  }
+  return next;
+}
+
+/**
  * Minimize-staleness for a member's own minimized sources (#4014, generalizing
  * #4000 beyond CommandsSrc/). A member hand-carrying a minimized source cannot
  * restamp minimize-records.json — `record` refuses in an agent worktree
@@ -314,13 +349,7 @@ function defaultStaleMirrors({ root }) {
 function deferOwnStaleness({ selections, touched, root, staleMirrors }) {
   const none = { selections, deferred: null, failure: null };
   if (!selections) return none;
-  const parsed = {};
-  for (const [suiteId, result] of Object.entries(selections)) {
-    try {
-      const out = result && result.exitCode === 0 ? JSON.parse(String(result.stdout || '')) : null;
-      if (out && out.mode === 'selected' && Array.isArray(out.tests) && out.tests.includes(STALENESS_TEST)) parsed[suiteId] = out;
-    } catch { /* an unparseable selection is resolveSelection's to report */ }
-  }
+  const parsed = selectionsHolding(selections, STALENESS_TEST);
   if (Object.keys(parsed).length === 0) return none;
 
   const report = staleMirrors({ root });
@@ -330,14 +359,7 @@ function deferOwnStaleness({ selections, touched, root, staleMirrors }) {
   const deferred = report.stale.filter(isOwn);
   if (deferred.length === 0) return none;
 
-  const next = { ...selections };
-  for (const [suiteId, out] of Object.entries(parsed)) {
-    const tests = out.tests.filter((t) => t !== STALENESS_TEST);
-    const replaced = tests.length > 0
-      ? { ...out, tests }
-      : { mode: 'none', reason: `only ${STALENESS_TEST} was selected, and Tier 1 made its check itself (#4014)` };
-    next[suiteId] = { ...selections[suiteId], stdout: JSON.stringify(replaced) };
-  }
+  const next = selectionsWithout(selections, parsed, STALENESS_TEST, '#4014');
   // The removed file's repo-state checks that getStaleMirrors answers are made
   // here: drift, the record history cap and no output-unverified entry (#4023).
   // Its targetsAvailable assertion needs no check of its own — unavailable
@@ -403,6 +425,100 @@ function stalenessDeferrals({ deferred, deferredTests }) {
   return deferredTests.map(({ suiteId, test }) => ({
     suiteId, concurrency: 'parallel', reason: 'minimize-staleness', test, sources,
     note: `${test} (${suiteId}) was not run before merge: ${why}. It runs at the post-merge pass, where any staleness left is a real failure.`,
+  }));
+}
+
+// #4319: the repo-state test comparing each command source's Step headings
+// with its Stage 1 and Stage 2 copies, and the check it makes.
+const COMMAND_VALIDATION_TEST = 'tests/scripts/framework/validate-minimized-commands.test.js';
+const OWN_COMMAND_VALIDATOR = path.join(__dirname, '..', '..', 'framework', 'validate-minimized-commands.js');
+const STEP_HEADING_MISMATCH = /^(.+?): Step headings\b/;
+
+/**
+ * The default command-validation seam (#4319): the Step-heading mismatches
+ * validate-minimized-commands.js finds over the member's worktree — the
+ * verdict the repo-state test in COMMAND_VALIDATION_TEST asserts is empty —
+ * each with the command it names. Null where the check cannot be made: the
+ * minimize chain is absent (a user project), or the worktree holds no command
+ * outputs. The validator is this checkout's own, required lazily: it is
+ * dev-only and never ships, and the parent never loads a member's code.
+ *
+ * @param {{root: string}} input - the member's worktree
+ * @returns {Array<{command: string, text: string}>|null}
+ */
+function defaultCommandMismatches({ root }) {
+  const fs = require('fs');
+  const sourceDir = path.join(root, '.claude', 'commands');
+  const mirrorDir = path.join(root, '.min-mirror', 'Templates', 'commands');
+  if (!scopeDrift.hasMinimizeChain(root) || !fs.existsSync(OWN_COMMAND_VALIDATOR)) return null;
+  if (!fs.existsSync(sourceDir) || !fs.existsSync(mirrorDir)) return null;
+  const { mediumFailures } = require(OWN_COMMAND_VALIDATOR).validateMinimizedCommands({
+    sourceDir, mirrorDir, commandsSrcDir: path.join(root, 'CommandsSrc'), stage2Scope: [],
+  });
+  return mediumFailures
+    .map((text) => ({ text, named: STEP_HEADING_MISMATCH.exec(text) }))
+    .filter((m) => m.named)
+    .map((m) => ({ command: m.named[1], text: m.text }));
+}
+
+/**
+ * validate-minimized-commands for a member's own command sources (#4319), as
+ * deferOwnStaleness does for the staleness test. A member that adds or removes
+ * a Step heading in a `CommandsSrc/` source mismatches its Stage 1 copy on
+ * purpose: the parent regenerates the outputs at rule 08 Step 4d after
+ * merge-back, and the member may not touch them, so no fix cycle could clear
+ * the failure. When the test is selected and a mismatch is on a source the
+ * member touched, the test is taken out of the selection and Tier 1 makes the
+ * check itself: the member's commands are deferred to the post-merge pass,
+ * and a mismatch on any other command still fails. With no own mismatch the
+ * selection is left alone, so the test's verdict stands as before.
+ *
+ * @returns {{selections: object|undefined, deferred: object[]|null, deferredTests?: object[], failure: object|null}}
+ */
+function deferOwnCommandValidation({ selections, touched, root, commandMismatches }) {
+  const none = { selections, deferred: null, failure: null };
+  if (!selections) return none;
+  const parsed = selectionsHolding(selections, COMMAND_VALIDATION_TEST);
+  if (Object.keys(parsed).length === 0) return none;
+
+  const mismatches = commandMismatches({ root });
+  if (!Array.isArray(mismatches)) return none;
+  const own = new Set(touched.map((p) => String(p).replace(/\\/g, '/')));
+  // The validator reads the top level of CommandsSrc/ only, so a command's
+  // name is its source's basename.
+  const sourceOf = (m) => `CommandsSrc/${m.command}.md`;
+  const deferred = mismatches.filter((m) => own.has(sourceOf(m)));
+  if (deferred.length === 0) return none;
+
+  // The removed file's other tests (the validator's fixtures, the Stage 2
+  // scope loader) run at the post-merge pass, where the tracker range selects
+  // the file again and Tier 1's runs are never reused for a deferred suite
+  // (reusableRun).
+  const others = mismatches.filter((m) => !own.has(sourceOf(m)));
+  const failure = others.length === 0 ? null : {
+    check: 'minimized-commands',
+    message: `Step-heading mismatch in command(s) the member did not edit: ${others.map((m) => m.text).join('; ')}.`,
+  };
+  return {
+    selections: selectionsWithout(selections, parsed, COMMAND_VALIDATION_TEST, '#4319'),
+    deferred: deferred.map((m) => ({ source: sourceOf(m), command: m.command, mismatch: m.text })),
+    deferredTests: Object.keys(parsed).map((suiteId) => ({ suiteId, test: COMMAND_VALIDATION_TEST })),
+    failure,
+  };
+}
+
+/**
+ * The deferredSuites entries for a command-validation test Tier 1 took out of
+ * a member's selection (#4319), one per suite.
+ *
+ * @param {{deferred: Array<{source: string}>, deferredTests: Array<{suiteId: string, test: string}>}} validation
+ * @returns {Array<{suiteId: string, concurrency: string, reason: 'minimized-commands', test: string, sources: string[], note: string}>}
+ */
+function commandValidationDeferrals({ deferred, deferredTests }) {
+  const sources = [...new Set(deferred.map((d) => d.source))];
+  return deferredTests.map(({ suiteId, test }) => ({
+    suiteId, concurrency: 'parallel', reason: 'minimized-commands', test, sources,
+    note: `${test} (${suiteId}) was not run before merge: the member's command source(s) ${sources.join(', ')} no longer match their Stage 1 copies in Step headings, which the parent regenerates at rule 08 Step 4d after merge-back, and a member never touches those outputs. It runs at the post-merge pass, where any mismatch left is a real failure.`,
   }));
 }
 
@@ -696,7 +812,7 @@ function memberDerivedOutputs(git, range) {
  *   hubLinked: Array<{path: string, linkedDir: string}>,
  *   commits: Array<{sha: string, attributed: boolean}>, uncommitted: string[],
  *   scope: object, filesChanged: string, acceptanceCriteria: object, suiteRuns: object[],
- *   deferredSuites: Array<{suiteId: string, concurrency: string, reason: 'exclusive'|'cannot-narrow'|'minimize-staleness', cause?: 'selected-none', test?: string, sources?: string[], note: string}>}}
+ *   deferredSuites: Array<{suiteId: string, concurrency: string, reason: 'exclusive'|'cannot-narrow'|'minimize-staleness'|'minimized-commands', cause?: 'selected-none', test?: string, sources?: string[], note: string}>}}
  */
 /** Spawn errors that say the machine, not the command, failed (#4117); ENOENT — a missing runner — is not one. */
 const ENV_SPAWN_ERRORS = new Set(['EAGAIN', 'EMFILE', 'ENFILE', 'ENOMEM', 'ENOSPC']);
@@ -824,11 +940,13 @@ function decideMemberSuiteReuse({ readRunRecord, tree, planned = [], uncommitted
 function runTier1({
   issue, body, trackerTip, branch, worktreePath, git,
   suites = [], runSuite, runSelector, protectedPaths, registrarExemption,
-  derivedOutputCheck = scopeDrift.hasMinimizeChain(),
   staleMirrors = defaultStaleMirrors,
+  commandMismatches = defaultCommandMismatches,
   scopeExpansion = [],
   readRefusals = defaultReadRefusals,
   root = process.cwd(),
+  // After `root`: the command chain is detected there, not in process.cwd().
+  derivedOutputCheck = scopeDrift.hasCommandMinimizeChain(root),
   settle = settleEnvironment,
   readRunRecord = (tree) => defaultReadRunRecord(root, tree),
 }) {
@@ -882,7 +1000,9 @@ function runTier1({
   // through the main checkout's link. Refused here, before any merge; the
   // layout and the set are read in the main checkout (`root`), from
   // deployment data (worktree-links.js hubLinkedPaths). Self-hosted: empty.
-  const hubLinked = require('./worktree-links.js').hubLinkedPaths({ root, paths: scope.touched }).hits;
+  // `literal` (#4256): these are files the commits touched, never globs, so a
+  // file name holding `[` or `{` is compared as the path it is.
+  const hubLinked = require('./worktree-links.js').hubLinkedPaths({ root, paths: scope.touched, literal: true }).hits;
   if (hubLinked.length > 0) {
     failures.push({
       check: 'hub-linked-path',
@@ -895,8 +1015,9 @@ function runTier1({
   // edit stamped with `minimize-helper.js record` reads as fresh, so the
   // regeneration never runs. The declared scope does not license these paths
   // — it names them so the parent's regeneration commit passes.
-  // Only where the minimize chain exists — a user project's .claude/commands
-  // are hand-written (derivedOutputCheck, default hasMinimizeChain()).
+  // Only where commands are minimized — a user project's .claude/commands are
+  // hand-written, and so are those of a project that minimizes only skills
+  // (#4327) (derivedOutputCheck, default hasCommandMinimizeChain(root)).
   // Per commit (#4008), as Step 4c's derivedOutputViolations reads them: over
   // the whole range, a CommandsSrc/ edit in one commit made a sanctioned
   // non-command hand carry's minimize-records.json write in another read as
@@ -937,8 +1058,11 @@ function runTier1({
     selections: selectorSelections({ suites, changedFiles: scope.touched, root: worktreePath, runSelector }),
     touched: scope.touched, root: worktreePath, staleMirrors,
   });
-  const { selections } = staleness;
   if (staleness.failure) failures.push(staleness.failure);
+  // #4319: the same for the command-validation test, over what staleness left.
+  const validation = deferOwnCommandValidation({ selections: staleness.selections, touched: scope.touched, root: worktreePath, commandMismatches });
+  const { selections } = validation;
+  if (validation.failure) failures.push(validation.failure);
   // #4034: a path the member deleted stays in scope.touched, but handed to a
   // {files} command it fails the run on the path itself (eslint exits 2).
   const deleted = deletedInLog(nameStatus);
@@ -958,6 +1082,8 @@ function runTier1({
   // regeneration. Its reason is its own: the tracker's deferred-suites run
   // consumes cannot-narrow only, and the post-merge sweep selects this test.
   if (staleness.deferred) deferredSuites.push(...stalenessDeferrals(staleness));
+  // #4319: and so is the command-validation test, under its own reason.
+  if (validation.deferred) deferredSuites.push(...commandValidationDeferrals(validation));
   // #4158: the implementer already ran these suites over this tree.
   const testedTree = treeOf(git, branch);
   const suiteReuse = decideMemberSuiteReuse({ readRunRecord, tree: testedTree, planned: scoped.runs.filter((r) => r.narrowed), uncommitted });
@@ -1028,6 +1154,13 @@ function runTier1({
         note: `Minimize-staleness for the member's own source(s) ${staleness.deferred.map((d) => d.source).join(', ')} is deferred to the post-merge pass: \`record\` refuses in a worktree (#3999), so the parent runs \`node .claude/scripts/framework/minimize-helper.js record\` on the tracker and commits the stamp. ${STALENESS_TEST} was taken out of the member's selection and did not run here: Tier 1 checked only its repo-state drift, history-cap and output-unverified verdicts itself, failing any not the member's own; the whole file runs at the post-merge pass.`,
       },
     } : {}),
+    ...(validation.deferred ? {
+      minimizedCommands: {
+        deferred: validation.deferred,
+        deferredTests: validation.deferredTests,
+        note: `Step-heading validation for the member's own command source(s) ${[...new Set(validation.deferred.map((d) => d.source))].join(', ')} is deferred to the post-merge pass: the parent regenerates their outputs at rule 08 Step 4d after merge-back, and a member never touches them. ${COMMAND_VALIDATION_TEST} was taken out of the member's selection and did not run here: Tier 1 made its repo-state Step-heading check itself, failing a mismatch on any command the member did not edit; the whole file runs at the post-merge pass.`,
+      },
+    } : {}),
   };
 }
 
@@ -1089,19 +1222,35 @@ const RESTAMP_NOTE = `Only the parent can clear these: run \`node .claude/script
 const recordIsParents = (tier3) => !!(tier3 && tier3.restamp);
 
 /**
+ * The diff-review verdict rule (review-criteria.json `verdict`, #4244), in one
+ * place for the gate: any fail-status finding is a fail; otherwise any
+ * warn-status finding, or a non-empty `budget.countedNotRead`, is a warn;
+ * otherwise a pass. An absent budget, or a countedNotRead that is not a list,
+ * counts no unread file.
+ */
+function deriveReviewVerdict(findings, budget) {
+  const list = Array.isArray(findings) ? findings : [];
+  if (list.some((f) => f && f.status === 'fail')) return 'fail';
+  const unread = !!budget && Array.isArray(budget.countedNotRead) && budget.countedNotRead.length > 0;
+  return list.some((f) => f && f.status === 'warn') || unread ? 'warn' : 'pass';
+}
+
+/**
  * A `fail` review with its minimize-record findings taken out (#4233): the
  * warn path's split (correctnessDisposition) made on the fail path too. The
- * record findings go to `restamp`; the verdict is re-derived from the rest —
- * fail while a fail-status finding remains, else warn or pass — and the
- * reviewer's own is kept as `reviewerVerdict`. Any other review, or one with
- * no `restamp` note (#4243), is unchanged.
+ * record findings go to `restamp`; the verdict is re-derived from the rest by
+ * the reviewer's own rule (deriveReviewVerdict, #4244) — fail while a
+ * fail-status finding remains, else warn for a warn finding or a file counted
+ * but not read, else pass — and the reviewer's own is kept as
+ * `reviewerVerdict`. Any other review, or one with no `restamp` note (#4243),
+ * is unchanged.
  */
 function splitRecordFailFindings(tier3) {
   if (!tier3 || tier3.skipped || tier3.ok === false || tier3.verdict !== 'fail' || !Array.isArray(tier3.findings) || !recordIsParents(tier3)) return { tier3, restamp: [] };
   const records = tier3.findings.filter((f) => f && f.status !== 'pass' && isMinimizeRecord(f.file));
   if (!records.length) return { tier3, restamp: [] };
   const rest = tier3.findings.filter((f) => !records.includes(f));
-  const verdict = rest.some((f) => f && f.status === 'fail') ? 'fail' : (rest.some((f) => f && f.status === 'warn') ? 'warn' : 'pass');
+  const verdict = deriveReviewVerdict(rest, tier3.budget);
   return { tier3: { ...tier3, findings: rest, verdict, reviewerVerdict: tier3.verdict }, restamp: records.map((finding) => ({ finding, note: RESTAMP_NOTE })) };
 }
 
@@ -1180,7 +1329,9 @@ function withPlanRestamp(tier3, { files = [], root = process.cwd() } = {}) {
  *
  * @param {{issue: number, acceptanceCriteria?: string[], filesToModify?: string[],
  *   range: string, commits?: string[], charterPath?: string, noReview?: boolean,
- *   skillPresent?: boolean, domains?: string[], frameworkPath?: string}} input
+ *   workReview?: string, skillPresent?: boolean, domains?: string[], frameworkPath?: string}} input
+ *   `workReview` is the resolved mode (`always` | `off`, #4340): `off` is a
+ *   reported skip ahead of every other check.
  *   `commits` are the issue's own commit SHAs inside `range`, oldest first
  *   (#3457): when given, the prompt confines the review to them, since a
  *   sequential range can hold other issues' commits; omitted or empty, the
@@ -1199,7 +1350,12 @@ function withPlanRestamp(tier3, { files = [], root = process.cwd() } = {}) {
  *   are produced by the parent after merge-back, so their absence raises no
  *   hunk-maps-to-ac or cross-site-inconsistency finding.
  */
-function planTier3({ issue, acceptanceCriteria = [], filesToModify = [], expandedScope = [], touched, range, commits = [], charterPath = 'CHARTER.md', noReview = false, skillPresent, domains = [], frameworkPath, root = process.cwd() }) {
+function planTier3({ issue, acceptanceCriteria = [], filesToModify = [], expandedScope = [], touched, range, commits = [], charterPath = 'CHARTER.md', noReview = false, workReview = 'always', skillPresent, domains = [], frameworkPath, root = process.cwd() }) {
+  // #4340: workReview governs the --concurrent Tier 3 as it governs Step 4g's
+  // review-plan — one setting, every mode, the skip reported.
+  if (workReview === 'off') {
+    return { tier: 3, skipped: true, reason: 'work-review-off', message: `Tier 3 skipped for #${issue}: framework-config.json workReview is off. Tiers 1–2 still ran.` };
+  }
   if (noReview) {
     return { tier: 3, skipped: true, reason: 'no-review', message: `Tier 3 skipped for #${issue}: --no-review was passed. Tiers 1–2 still ran.` };
   }
@@ -1312,11 +1468,12 @@ const GATE_FILE = /^\.tmp-gate-[^/]+$/;
 const SCRATCH_FILE = /^\.tmp-(?:gate|brief|rolling|concurrent)-[^/\\]+$/;
 
 /**
- * A member's five scratch files (#3360, #3558): its three gate files, its
- * brief, then the result file the implementer writes at the root. tier1 stays
+ * A member's scratch files (#3360, #3558, #3907, #4340): its three gate files,
+ * its brief, the result file the implementer writes at the root, its fix
+ * record and its classifications file. tier1 stays
  * first — `--tier1-only` and `--keep-tier1` slice on that position.
  */
-const memberScratch = (n) => [`.tmp-gate-${n}-tier1.json`, `.tmp-gate-${n}-tier3.json`, `.tmp-gate-${n}-tree-before.txt`, `.tmp-brief-${n}.md`, `.tmp-gate-${n}-member.json`, `.tmp-gate-${n}-fix-record.json`];
+const memberScratch = (n) => [`.tmp-gate-${n}-tier1.json`, `.tmp-gate-${n}-tier3.json`, `.tmp-gate-${n}-tree-before.txt`, `.tmp-brief-${n}.md`, `.tmp-gate-${n}-member.json`, `.tmp-gate-${n}-fix-record.json`, `.tmp-gate-${n}-classifications.json`];
 
 /**
  * Remove a run's scratch files (#3360) — the one remover, so no step names a
@@ -1422,13 +1579,23 @@ function dirMayHoldRunPath(dir, runPath) {
  * host-written paths, and sibling implementers' tier1 run records.
  * @returns {{ok: boolean, outsideContract: string[], hostWritten?: string[], external?: string[], runWorktrees?: {appeared: string[], removed: string[]}, runRecords?: string[]}}
  */
-function checkReviewerTree({ before = '', after = '', issue, outputPath = `.tmp-gate-${issue}-tier3.json`, siblings = [], runPaths, runWorktrees } = {}) {
+function checkReviewerTree({ before = '', after = '', issue, outputPath = `.tmp-gate-${issue}-tier3.json`, siblings = [], runPaths, runWorktrees, ownClassifications } = {}) {
   const lines = (s) => String(s).split(/\r?\n/).filter((l) => l.trim() !== '');
   const prior = new Set(lines(before));
   const allowed = new Set([outputPath, `.tmp-gate-${issue}-tree-before.txt`]);
+  // #4340: the member's own classifications file — the parent writes it after
+  // the reviewer returns and before this check runs — only when the caller
+  // vouches for it (its sha256 matches --classifications-sha), so a reviewer
+  // that wrote the same path itself still fails the contract.
+  if (ownClassifications) allowed.add(ownClassifications);
   // #3559: member.json too — a sibling still running writes its result file at
   // the root during this member's Tier 3 window.
-  for (const m of siblings) for (const f of ['tier1.json', 'tier3.json', 'tree-before.txt', 'member.json', 'fix-record.json']) allowed.add(`.tmp-gate-${m}-${f}`);
+  // #4340: a sibling's classifications file, which the parent writes before
+  // its outcome, and the below-threshold review log that outcome writes.
+  for (const m of siblings) for (const f of ['tier1.json', 'tier3.json', 'tree-before.txt', 'member.json', 'fix-record.json', 'classifications.json']) allowed.add(`.tmp-gate-${m}-${f}`);
+  const siblingIds = siblings.map((m) => String(m).replace(/\D/g, '')).filter(Boolean);
+  const siblingLog = new RegExp(`^Construction/Code-Reviews/\\d{4}-\\d{2}-\\d{2}-work-review-(?:${siblingIds.join('|') || '(?!)'})\\.md$`);
+  for (const l of lines(after)) { const q = porcelainPath(l); if (siblingLog.test(q)) allowed.add(q); }
   // #3729: only a directory line (`dir/`) can be a ledgered worktree.
   const ledgered = new Set((runWorktrees || []).map(normalizeDir));
   const isRunWorktree = (p) => p.endsWith('/') && ledgered.has(normalizeDir(p));
@@ -1545,7 +1712,7 @@ function runningMemberScope({ root, issue, scopeOf, readBody }) {
  * itself through `parseReview`. Each failure fails Tier 3 the way an
  * unreadable review does.
  */
-function evaluateTier3({ issue, outputPath = `.tmp-gate-${issue}-tier3.json`, exists, text, treeBefore, treeBeforeIntact = true, treeAfter, siblings = [], runPaths, runWorktrees, schema, root } = {}) {
+function evaluateTier3({ issue, outputPath = `.tmp-gate-${issue}-tier3.json`, exists, text, treeBefore, treeBeforeIntact = true, treeAfter, siblings = [], runPaths, runWorktrees, schema, root, ownClassifications } = {}) {
   const fail = (error, message, extra = {}) => ({ tier: 3, skipped: false, ok: false, verdict: null, findings: [], error, errors: [message], ...extra });
   // The snapshot is the trust anchor for every check below (#3220): changed
   // after it was taken, it proves nothing, so nothing else is read.
@@ -1562,7 +1729,7 @@ function evaluateTier3({ issue, outputPath = `.tmp-gate-${issue}-tier3.json`, ex
   if (priorLines.some((l) => porcelainPath(l) === outputPath)) {
     return fail('tier-3-stale-output', `${outputPath} already existed before the reviewer started, so it may be an earlier cycle's review. Clear it with tree-snapshot --clear before the spawn.`);
   }
-  const tree = checkReviewerTree({ before: treeBefore, after: treeAfter, issue, outputPath, siblings, runPaths, runWorktrees });
+  const tree = checkReviewerTree({ before: treeBefore, after: treeAfter, issue, outputPath, siblings, runPaths, runWorktrees, ownClassifications });
   if (!tree.ok) {
     return fail('tier-3-wrote-outside-contract',
       `The working tree changed outside the reviewer's contract during the review: ${tree.outsideContract.join(', ')}. `
@@ -2054,10 +2221,10 @@ function protectedPathsOf(protectedPaths, root) {
 }
 
 /**
- * The review fix-cycle limit (#4117): `nonstopFixes.reviewCycles` under
- * --nonstop, passed in by the CLI (resolved default 2); 1 otherwise, the
- * default-mode limit. A value outside 1–5 is 1 — never an unbounded loop,
- * never zero cycles.
+ * The review fix-cycle limit (#4117, #4340): the top-level `reviewCycles`,
+ * passed in by the CLI in every mode (resolved default 2); a library caller
+ * that passes none gets 1. A value outside 1–5 is 1 — never an unbounded
+ * loop, never zero cycles.
  */
 const cycleLimit = (n) => (Number.isInteger(n) && n >= 1 && n <= 5 ? n : 1);
 
@@ -2390,21 +2557,21 @@ function hasParent(git, sha) {
  * The range is the issue's own `Refs #N` commits since `base` (the branch's
  * merge-base), oldest first; other issues' commits can fall inside it, so the
  * commits are named to the reviewer too. Skips are reported, never passes:
- * `--no-review`, `workReview` off (or `nonstop-only` outside --nonstop),
- * no commits to review, and an absent diff-review skill.
+ * `--no-review`, `workReview` off, no commits to review, and an absent
+ * diff-review skill. `workReview` is the resolved mode (`always` | `off`);
+ * the same in every /work mode (#4340).
  *
  * @param {{issue: number, body: string, base: string, git: Function,
- *   workReview?: string, nonstop?: boolean, noReview?: boolean,
+ *   workReview?: string, noReview?: boolean,
  *   skillPresent?: boolean, charterPath?: string, root?: string,
  *   briefContext?: {domains: string[], frameworkPath: string}}} input
  *   `root` (string) is the project whose framework-config.json supplies the
  *   prompt's domains and frameworkPath when no `briefContext` is injected.
  */
-function planSequentialReview({ issue, body = '', base, git, workReview = 'always', nonstop = false, noReview = false, skillPresent, charterPath = 'CHARTER.md', root = process.cwd(), briefContext } = {}) {
+function planSequentialReview({ issue, body = '', base, git, workReview = 'always', noReview = false, skillPresent, charterPath = 'CHARTER.md', root = process.cwd(), briefContext } = {}) {
   const skip = (reason, message) => ({ tier: 3, skipped: true, reason, message });
   if (noReview) return skip('no-review', `Review skipped for #${issue}: --no-review was passed.`);
   if (workReview === 'off') return skip('work-review-off', `Review skipped for #${issue}: framework-config.json workReview is off.`);
-  if (workReview === 'nonstop-only' && !nonstop) return skip('work-review-nonstop-only', `Review skipped for #${issue}: workReview is nonstop-only and this run is not --nonstop.`);
   const { issueRefGrepPattern } = require('./issue-ref-match.js');
   const commits = String(git(['log', '--reverse', `--grep=${issueRefGrepPattern(issue)}`, '--format=%H', `${base}..HEAD`]) || '')
     .split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
@@ -2667,8 +2834,13 @@ function clipAtWord(text, max) {
  * (else its review-criteria.json name, else a generic lead — never the bare
  * id), the file basename and line, then the evidence's first sentence or
  * clause cut at a word boundary, all within FINDING_TITLE_MAX.
+ * A reviewer-written `finding.title` (#4324), whitespace collapsed, is used
+ * instead when it is non-empty and within FINDING_TITLE_MAX; one over the
+ * limit falls back to the construction, never clipped.
  */
 function findingTitle({ finding, phrase = null, name = null }) {
+  const own = typeof finding.title === 'string' ? finding.title.replace(/\s+/g, ' ').trim() : '';
+  if (own && own.length <= FINDING_TITLE_MAX) return own;
   const lead = String(phrase || name || FINDING_TITLE_GENERIC).trim();
   const head = lead.charAt(0).toUpperCase() + lead.slice(1);
   const base = finding.file ? String(finding.file).replace(/\\/g, '/').split('/').filter(Boolean).pop() : null;
@@ -2684,9 +2856,15 @@ function findingTitle({ finding, phrase = null, name = null }) {
 /**
  * The file-issue.js entry for one finding the fix cycle did not resolve.
  * `phrase` and `name` lead its title; either left undefined is read from
- * `root` (#4039).
+ * `root` (#4039). A reviewer-written `finding.title` replaces that title
+ * (#4324); the body keeps the criterion id, file:line and evidence either way.
+ *
+ * `priority` is the filing decision's (#4340, decideFiling): the rubric class
+ * priority, or the file threshold for a raised or unclassified finding. It is
+ * never defaulted here — an entry without one is refused by file-issue.js,
+ * never filed at a guessed level. `severity` is the class's, when it has one.
  */
-function buildFindingBug({ issue, finding, reason, categories = [], phrase, name, root = process.cwd() }) {
+function buildFindingBug({ issue, finding, reason, categories = [], phrase, name, priority, severity = 'medium', root = process.cwd() }) {
   const where = at(finding);
   const evidence = finding.evidence || '(no evidence recorded)';
   const lead = phrase === undefined ? (loadCriterionClasses(root).phrases.get(finding.criterion) || null) : phrase;
@@ -2694,7 +2872,7 @@ function buildFindingBug({ issue, finding, reason, categories = [], phrase, name
   return {
     type: 'bug',
     title: findingTitle({ finding, phrase: lead, name: named }),
-    priority: 'p2',
+    priority,
     status: 'backlog',
     fields: {
       description: [
@@ -2711,9 +2889,194 @@ function buildFindingBug({ issue, finding, reason, categories = [], phrase, name
       outOfScope: `Other findings of the #${issue} review`,
       acceptanceCriteria: [`The \`${finding.criterion}\` finding at \`${where}\` is fixed, with a test that fails without the fix`],
     },
-    source: { file: finding.file || null, lines: Number.isInteger(finding.line) ? String(finding.line) : '', severity: 'medium', category: finding.criterion },
+    source: { file: finding.file || null, lines: Number.isInteger(finding.line) ? String(finding.line) : '', severity, category: finding.criterion },
   };
 }
+
+// ─── The filing decision: rubric class against the file threshold (#4340) ───
+//
+// A normal-impact correctness finding outside the acceptance criteria (#4157)
+// or still flagged after the fix cycles (#3907) used to be filed at one fixed
+// priority, every time — and each filed bug's own review could file more. The
+// parent session now classifies each against the shared priority rubric
+// (`priority-scale.js`, #4342 — the one rubric reader) and passes the
+// classifications in; this decides, deterministically, which are filed (at
+// their class priority) and which are logged. No priority level is named
+// here: the scale is the board's and the threshold the rubric's
+// `settings.fileAtOrAbove`.
+
+/**
+ * The code-review category whose criteria get no below-threshold class: the
+ * derived-signal check raises it. Which criteria carry it is data —
+ * review-criterion-classes.json `codeReviewCategories` (today
+ * security-obvious and path-containment) — never a list here (#3907).
+ */
+const SECURITY_CATEGORY = 'security';
+
+/** The criteria review-criterion-classes.json files under SECURITY_CATEGORY. */
+const securityCriteriaOf = (classes) => new Set([...((classes && classes.codeReviewCategories) || new Map())]
+  .filter(([, cats]) => Array.isArray(cats) && cats.includes(SECURITY_CATEGORY)).map(([id]) => id));
+
+/** The rubric class whose claim — nothing reaches a user project — the manifest can contradict. */
+const DEV_ONLY_CLASS = 'dev-only';
+
+/**
+ * The rubric the filing decision reads, through priority-scale.js: the board's
+ * scale, the file threshold and the classes by id. NEVER THROWS: an unreadable
+ * board or rubric is `ok: false` with the reason, and the caller halts rather
+ * than guess a level.
+ *
+ * @param {{root?: string, rubricPath?: string}} [opts]
+ * @returns {{ok: true, scale: string[], threshold: string, classes: Map<string, object>} | {ok: false, error: string}}
+ */
+function readFilingRubric({ root = process.cwd(), rubricPath } = {}) {
+  const ps = require('./priority-scale.js');
+  try {
+    const scale = ps.readPriorityScale(root);
+    const rubric = rubricPath ? ps.loadRubric(rubricPath) : ps.loadRubric();
+    const settings = ps.validateRubric(rubric, scale);
+    return { ok: true, scale, threshold: settings.fileAtOrAbove, classes: new Map((rubric.classes || []).map((c) => [c.id, c])) };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message ? e.message : e).split('\n')[0] };
+  }
+}
+
+/**
+ * Whether `file` is deployed per `framework-manifest.json` under `root`: the
+ * Deployment Impact classifier review-repair.js applies to a declared scope,
+ * applied to the one path. No manifest, or a path it cannot place, is not
+ * deployed by the manifest's word. A classifier that throws answers
+ * `true`: the check then raises the finding and files it, the fail-safe
+ * direction, rather than let a broken check log it.
+ */
+function deployedPerManifest(file, root = process.cwd()) {
+  if (!file) return false;
+  const rel = String(file).replace(/\\/g, '/').replace(/^\.\//, '');
+  try {
+    const { deriveDeploymentImpact } = require('./review-repair.js');
+    return deriveDeploymentImpact(`**Files to modify:**\n- \`${rel}\`\n`, { root }).classification === 'deployed';
+  } catch (_e) {
+    return true;
+  }
+}
+
+const normFile = (f) => (f ? String(f).replace(/\\/g, '/') : '');
+const lineOrNull = (n) => (Number.isInteger(n) ? n : null);
+
+/**
+ * The parent session's classification for `finding`, matched on criterion,
+ * file and line, as `{ entry }`, `{ malformed: detail }` or `{}` (none). A
+ * classifications value that is not an array is malformed for every finding.
+ */
+function classificationOf(finding, classifications) {
+  if (classifications === undefined || classifications === null) return {};
+  if (!Array.isArray(classifications)) return { malformed: (classifications && classifications.why) || 'the classifications are not a list' };
+  const hit = classifications.find((c) => c && typeof c === 'object' && c.criterion === finding.criterion
+    && normFile(c.file) === normFile(finding.file) && lineOrNull(c.line) === lineOrNull(finding.line));
+  if (!hit) return {};
+  if (typeof hit.class !== 'string' || !hit.class.trim()) return { malformed: 'no class id' };
+  if (typeof hit.signal !== 'string' || !hit.signal.trim()) return { malformed: `class ${hit.class} carries no matched signal` };
+  return { entry: { class: hit.class.trim(), signal: hit.signal.trim() } };
+}
+
+/**
+ * Split the findings a review would file into filed and logged (#4340):
+ *
+ *   class at or above the threshold            → filed at the class priority
+ *   below, derived-signal check passes         → logged
+ *   below, check fails (`dev-only` on a file the manifest deploys; any
+ *     below-threshold class on a security criterion) → filed at the threshold
+ *   missing, unknown or malformed class        → filed at the threshold
+ *   #4021 low-impact floor (`notFiled`)        → logged, never raised
+ *
+ * Each filed entry carries `priority` and `filingReason`; each logged entry
+ * `why`. Both carry the class id, its priority and the matched signal when
+ * there is one, and the reviewer's `impact` beside it as a cross-check.
+ * `rubric` is readFilingRubric()'s; `isDeployed(file)` the manifest check;
+ * `securityCriteria` the criteria securityCriteriaOf() reads from the classes.
+ *
+ * @returns {{file: object[], log: object[]}}
+ */
+function decideFiling({ toFile = [], notFiled = [], classifications, rubric, isDeployed = () => false, securityCriteria = new Set() } = {}) {
+  const ps = require('./priority-scale.js');
+  const { scale, threshold, classes } = rubric;
+  const file = [];
+  const log = [];
+  for (const t of toFile) {
+    const f = t.finding;
+    const impact = ['low', 'normal', 'high'].includes(f.impact) ? f.impact : null;
+    const base = { ...t, impact };
+    const atThreshold = (why, extra = {}) => file.push({ ...base, ...extra, priority: threshold, filingReason: why });
+    const c = classificationOf(f, classifications);
+    if (c.malformed) { atThreshold(`filed at the file threshold ${threshold}: malformed classification (${c.malformed})`); continue; }
+    if (!c.entry) { atThreshold(`filed at the file threshold ${threshold}: no rubric class was given`); continue; }
+    const cls = classes.get(c.entry.class);
+    if (!cls) { atThreshold(`filed at the file threshold ${threshold}: "${c.entry.class}" is not a rubric class`, { classId: c.entry.class, signal: c.entry.signal }); continue; }
+    const named = { classId: cls.id, classPriority: cls.priority, severity: cls.severity, signal: c.entry.signal };
+    if (ps.isAtOrAbove(cls.priority, threshold, scale)) {
+      file.push({ ...base, ...named, priority: cls.priority, filingReason: `rubric class ${cls.id} (${cls.priority}) is at or above the file threshold ${threshold}` });
+      continue;
+    }
+    if (securityCriteria.has(f.criterion)) {
+      atThreshold(`raised to the file threshold ${threshold}: ${f.criterion} is a security criterion, so its below-threshold class ${cls.id} (${cls.priority}) is not trusted (derived-signal check)`, named);
+      continue;
+    }
+    if (cls.id === DEV_ONLY_CLASS && isDeployed(f.file)) {
+      atThreshold(`raised to the file threshold ${threshold}: class ${DEV_ONLY_CLASS}, but ${normFile(f.file)} is deployed per framework-manifest.json (derived-signal check)`, named);
+      continue;
+    }
+    log.push({ ...base, ...named, why: `class ${cls.id} (${cls.priority}) is below the file threshold ${threshold}; the derived-signal check passed` });
+  }
+  for (const n of notFiled) {
+    const f = n.finding;
+    const c = classificationOf(f, classifications);
+    const cls = c.entry ? classes.get(c.entry.class) : null;
+    log.push({
+      finding: f, reason: 'low impact (#4021)', impact: n.source === 'reviewer' ? 'low' : null,
+      ...(cls ? { classId: cls.id, classPriority: cls.priority, signal: c.entry.signal } : {}),
+      why: `#4021 low-impact floor (${n.source === 'reviewer' ? 'reviewer: low impact' : n.why || 'low impact'}); never raised`,
+    });
+  }
+  return { file, log };
+}
+
+/** The below-threshold log of one reviewed issue (#4340), relative to the project root. */
+const reviewLogPath = (issue, today) => `Construction/Code-Reviews/${today}-work-review-${issue}.md`;
+
+const cellOf = (v) => String(v === null || v === undefined || v === '' ? '—' : v).replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+
+/** A log row's identity: its criterion, location and evidence cells. */
+const logRowKey = (row) => row.split(' | ').slice(0, 3).join(' | ');
+
+/**
+ * The log file's text: one row per logged finding — criterion, file:line,
+ * evidence, class, class priority, signal, reason. `priorText` is the file as
+ * an earlier review of the same issue that day left it (a post-review-fix
+ * re-review, a re-run after a failed post): its rows are kept, merged with
+ * this review's — a row for the same finding replaced, never duplicated.
+ */
+function formatReviewLog({ issue, today, threshold, entries = [], priorText = '' }) {
+  const rows = entries.map((e) => `| ${cellOf(e.finding.criterion)} | ${cellOf(`${e.finding.file || '(no file)'}${Number.isInteger(e.finding.line) ? `:${e.finding.line}` : ''}`)} | ${cellOf(e.finding.evidence)} | ${cellOf(e.classId)} | ${cellOf(e.classPriority)} | ${cellOf(e.signal)} | ${cellOf(e.impact)} | ${cellOf(`${e.why}; ${e.reason}`)} |`);
+  const keys = new Set(rows.map(logRowKey));
+  const kept = String(priorText || '').split(/\r?\n/)
+    .filter((l) => l.startsWith('| ') && !l.startsWith('| Criterion |') && !keys.has(logRowKey(l)));
+  return [
+    `# Work Review log — #${issue} (${today})`,
+    '',
+    `Findings of #${issue}'s review that were logged, not filed (#4340): their rubric class is below the priority rubric's file threshold${threshold ? ` (\`fileAtOrAbove\`: ${threshold})` : ''} and the derived-signal check passed, or they sit under the #4021 low-impact floor. Classified by the parent session against \`.claude/metadata/priority-rubric.json\`; the reviewer's impact is shown beside each.`,
+    '',
+    '| Criterion | Location | Evidence | Class | Class priority | Matched signal | Reviewer impact | Reason |',
+    '|---|---|---|---|---|---|---|---|',
+    ...kept,
+    ...rows,
+    '',
+  ].join('\n');
+}
+
+/** The comment's `### Logged, not filed` section, or none (#4340). */
+const loggedLines = (logged = [], logPath = null) => (logged.length
+  ? ['', '### Logged, not filed (below the file threshold)', ...(logPath ? [`Written to \`${logPath}\`.`] : []), ...logged.map((l) => `- ${mdAt(l.finding)} — ${String(l.finding.evidence || '').replace(/\n/g, ' ')} (${l.classId ? `class ${l.classId}, ${l.classPriority}` : 'unclassified'}${l.signal ? `, signal "${l.signal}"` : ''}; ${l.why})`)]
+  : []);
 
 /** The `### Correctness fix cycle` section: one row per finding. */
 function formatFixCycleRecord(rows = [], unclassified = []) {
@@ -2754,7 +3117,9 @@ function recordedExpandedScope(root, issue) {
 // --fix-cycles alone, so a re-run that omitted it restarted at cycle 1 and
 // could exceed the limit. Every review-outcome fix decision now stamps the
 // record with its `fixCycle` and the /work invocation it belongs to; a
-// re-run in the same invocation counts that cycle as spent.
+// re-run in the same invocation counts that cycle as spent. The concurrent
+// `outcome` subcommand does the same for its send-findings decisions (#4250);
+// both sites read the count through runCli's spentFixCycles().
 
 /** The marker currentWorkInvocation() places after each work-invocation row. */
 const INVOCATION_START_MARK = 'work-invocation-start-mark';
@@ -2778,6 +3143,19 @@ function currentWorkInvocation({ root, workRoot, sessionPid = null } = {}) {
   }
   const first = invocationWindow({ entries, root: workRoot, sessionPid })[0];
   return first && first.event === INVOCATION_START_MARK ? { id: first.invocation } : null;
+}
+
+/**
+ * Whether the `work-invocation` row `later` was recorded after the row
+ * `earlier` in the announce ledger (#4250). False when either id is not in
+ * the ledger: an order that cannot be read is never asserted.
+ */
+function invocationRecordedAfter({ root, later, earlier } = {}) {
+  const { readLedger } = require('./announce-ledger.js');
+  const ids = readLedger({ cwd: root, includeRecordOnly: true }).entries.filter((e) => e && e.event === 'work-invocation').map((e) => e.id);
+  const a = ids.indexOf(earlier);
+  const b = ids.indexOf(later);
+  return a !== -1 && b !== -1 && b > a;
 }
 
 /**
@@ -2805,7 +3183,7 @@ function recordedFixCycles({ root, issue, invocation = null } = {}) {
 }
 
 /**
- * The cycles review-outcome counts as spent (#4223): the larger of
+ * The cycles review-outcome and outcome count as spent (#4223, #4250): the larger of
  * `--fix-cycles` (`given`, null when omitted) and the record's count, with a
  * `disagreement` line when both are known and differ.
  */
@@ -2819,15 +3197,19 @@ function reconcileFixCycles({ given = null, recorded = 0 } = {}) {
 }
 
 /**
- * Stamp a review-outcome fix decision onto the fix record (#4223): its
- * `fixCycle` and the invocation id. A fail verdict's fix writes no record of
- * its own (settleCorrectness writes one only for correctness findings), so one
- * is created; an existing record keeps its other fields (`filed`,
- * `expandedScope`) and takes the stamp.
+ * Stamp a fix decision — review-outcome's `fix` (#4223) or outcome's
+ * `send-findings` (#4250) — onto the fix record: its `fixCycle` and the
+ * invocation id. A fail verdict's fix writes no record of its own
+ * (settleCorrectness writes one only for correctness findings), so one is
+ * created, its `head` the ref the caller reviews (the member branch for
+ * outcome); an existing record keeps its other fields (`filed`,
+ * `expandedScope`) and takes the stamp. `workRoot` is the run root the
+ * invocation was resolved under (#4250): a later run given no root reads the
+ * record in that root's invocation, the one this writer used.
  */
-function stampFixDecision({ root, issue, fixCycle, invocation = null }) {
-  const prior = readFixRecord(root, issue) || { issue, reviewedHead: null, head: 'HEAD', findings: [] };
-  const record = { ...prior, fixCycle, invocation: invocation ? invocation.id : null };
+function stampFixDecision({ root, issue, fixCycle, invocation = null, head = 'HEAD', workRoot = null }) {
+  const prior = readFixRecord(root, issue) || { issue, reviewedHead: null, head, findings: [] };
+  const record = { ...prior, fixCycle, invocation: invocation ? invocation.id : null, ...(Number.isInteger(workRoot) ? { workRoot } : {}) };
   require('fs').writeFileSync(path.join(root, fixRecordFile(issue)), JSON.stringify(record, null, 2) + '\n');
 }
 
@@ -2848,8 +3230,18 @@ const defaultFileIssues = (entries, deps) => require('../file-issue.js').fileIss
  * and `correctnessReport` + `report` to the result — or returns a `halt`
  * when a filing failed, since an unfiled finding must never merge silently.
  * Any other action passes through unchanged.
+ *
+ * #4340: before filing, `toFile` and the low-impact `notFiled` go through
+ * decideFiling() with the parent session's `classifications` against the
+ * rubric (`rubric`, else readFilingRubric() under `root` — `rubricPath` for a
+ * test). Only the at-or-above and raised findings are filed, each at its
+ * decided priority; the rest are written to reviewLogPath(issue, `today`)
+ * under `root` — only when there is one — and listed in the comment and the
+ * report. A rubric that cannot be read halts the filing, as a failed filing
+ * does: no finding is filed at a guessed level. `isDeployed(file)` is the
+ * manifest check (default deployedPerManifest under `root`).
  */
-function settleCorrectness({ issue, decision, tier3, root = process.cwd(), git, head = 'HEAD', fileIssues = defaultFileIssues, classes } = {}) {
+function settleCorrectness({ issue, decision, tier3, root = process.cwd(), git, head = 'HEAD', fileIssues = defaultFileIssues, classes, classifications, rubric, rubricPath, today = new Date().toISOString().slice(0, 10), isDeployed } = {}) {
   const fs = require('fs');
   const recordPath = path.join(root, fixRecordFile(issue));
   if (decision.action === 'fix' || decision.action === 'send-findings') {
@@ -2892,11 +3284,34 @@ function settleCorrectness({ issue, decision, tier3, root = process.cwd(), git, 
   const priorOfNow = new Map([...paired].map(([p, now]) => [now, p]));
   const priorOf = (finding) => priorOfNow.get(finding)
     || priorFindings.find((p) => ![...paired.keys()].includes(p) && sameFinding(p, finding) && p.line === finding.line) || null;
-  const toFile = (decision.toFile || []).map((t) => {
+  const candidates = (decision.toFile || []).map((t) => {
     const was = priorOf(t.finding);
     return was && was.outOfScope && sameOutsideScope(was, t.finding) ?{ ...t, reason: was.fileReason || FILE_REASONS.outsideScope } : t;
   });
+  // #4340: classified against the rubric's file threshold — filed, or logged.
+  const notFiledList = decision.notFiled || [];
   const cls = classes || loadCriterionClasses(root);
+  let filingRubric = null;
+  let toFile = candidates;
+  let logged = [];
+  if (candidates.length || notFiledList.length) {
+    filingRubric = rubric || readFilingRubric({ root, rubricPath });
+    if (!filingRubric.ok && candidates.length) {
+      const report = [
+        `Halted: #${issue} has correctness finding${candidates.length === 1 ? '' : 's'} to file or log, and the priority rubric could not be read (${filingRubric.error}) — no finding is filed at a guessed priority (#4340).`,
+        ...candidates.map((t) => `  - ${findingAt(t.finding)} — ${t.reason}`),
+        '  Resume: fix the board\'s .gh-pmu.json fields.priority or the rubric, then re-run the outcome step.',
+      ].join('\n');
+      return { action: 'halt', issue, attributedTo: 'filing', findings: decision.findings || findingLines(null, tier3), filed: [], report };
+    }
+    const usable = filingRubric.ok ? filingRubric : { scale: [], threshold: null, classes: new Map() };
+    const split = decideFiling({
+      toFile: candidates, notFiled: notFiledList, classifications, rubric: usable,
+      isDeployed: isDeployed || ((f) => deployedPerManifest(f, root)), securityCriteria: securityCriteriaOf(cls),
+    });
+    toFile = split.file;
+    logged = split.log.map((l) => (notFiledList.some((n) => n.finding === l.finding) ? { ...l, lowImpact: true } : l));
+  }
   const categoriesOf = (criterion) => (cls.codeReviewCategories && cls.codeReviewCategories.get(criterion)) || [];
 
   // A filing made by an earlier, halted run of this step is in the record's
@@ -2927,13 +3342,17 @@ function settleCorrectness({ issue, decision, tier3, root = process.cwd(), git, 
     const pending = toFile.map((t, i) => ({ t, i })).filter(({ i }) => !reused[i]);
     const names = loadCriterionNames(root);
     const phraseOf = (criterion) => (cls.phrases && cls.phrases.get(criterion)) || null;
-    const entries = pending.map(({ t }) => buildFindingBug({ issue, finding: t.finding, reason: t.reason, categories: categoriesOf(t.finding.criterion), phrase: phraseOf(t.finding.criterion), name: names.get(t.finding.criterion) || null, root }));
+    const entries = pending.map(({ t }) => buildFindingBug({
+      issue, finding: t.finding, reason: `${t.reason}; ${t.filingReason}`, priority: t.priority, severity: t.severity || 'medium',
+      categories: categoriesOf(t.finding.criterion), phrase: phraseOf(t.finding.criterion), name: names.get(t.finding.criterion) || null, root,
+    }));
     let result = { ok: true, results: [] };
     if (entries.length) {
       try {
         // Body files go to the OS temp dir, never the root a sibling reviewer
-        // is watching (#3907; the parent-scratch rule of --concurrent).
-        result = fileIssues(entries, { cwd: require('os').tmpdir() });
+        // is watching (#3907; the parent-scratch rule of --concurrent). The
+        // board whose scale checks each priority is the project's (#4340).
+        result = fileIssues(entries, { cwd: require('os').tmpdir(), projectDir: root });
       } catch (e) {
         result = { ok: false, results: entries.map((_e, index) => ({ index, ok: false, number: null, error: String(e && e.message ? e.message : e).split('\n')[0] })) };
       }
@@ -2957,13 +3376,34 @@ function settleCorrectness({ issue, decision, tier3, root = process.cwd(), git, 
       ].join('\n');
       return { action: 'halt', issue, attributedTo: 'filing', findings: decision.findings || findingLines(null, tier3), filed: filed.filter((f) => f.ok).map((f) => ({ number: f.number, criterion: f.finding.criterion, file: f.finding.file, line: f.finding.line })), report };
     }
+    // Recorded before anything else can throw — the review log write below —
+    // so a re-run reuses these numbers instead of filing duplicates (#4340
+    // review). persistFiled() rebuilds from the prior record, so the second
+    // call further down writes the same list.
+    if (filed.some((f) => f.ok && !f.reused)) persistFiled();
   }
+
+  // #4340: the logged findings go to the review's log file — written only
+  // when there is one, merged into what an earlier review of the issue that
+  // day left there — and to the comment and the report below.
+  let reviewLog = null;
+  if (logged.length) {
+    reviewLog = reviewLogPath(issue, today);
+    const logFile = path.join(root, reviewLog);
+    let priorText = '';
+    try { priorText = fs.readFileSync(logFile, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    fs.mkdirSync(path.dirname(logFile), { recursive: true });
+    fs.writeFileSync(logFile, formatReviewLog({ issue, today, threshold: filingRubric && filingRubric.ok ? filingRubric.threshold : null, entries: logged, priorText }));
+  }
+  const belowThreshold = logged.filter((l) => !l.lowImpact);
+  const filedResult = (fl) => `filed ${numberText(fl.number)} (${fl.reason}) at ${fl.priority} — ${fl.filingReason}`;
 
   // Each earlier finding pairs with at most one re-review finding (nearest
   // line, `paired` above), so two findings of one criterion in one file stay two rows.
   const rows = [];
   const fixed = [];
   const filedShown = new Set();
+  const loggedShown = new Set();
   for (const p of priorFindings) {
     const commits = fixingCommits({ git, issue, from: prior.reviewedHead, head, file: p.file });
     const now = paired.get(p);
@@ -2972,13 +3412,21 @@ function settleCorrectness({ issue, decision, tier3, root = process.cwd(), git, 
     // review) pairs with its own earlier finding.
     if (!fl && !now) fl = filed.find((x) => !filedShown.has(x) && !nonPass.includes(x.finding) && sameFinding(x.finding, p) && x.finding.line === p.line) || null;
     if (fl) filedShown.add(fl);
-    const result = fl ? `${now ? 'still flagged' : 'not fixed'} → filed ${numberText(fl.number)} (${fl.reason})` : now ? 'still flagged' : 'resolved';
+    const lg = !fl && now ? belowThreshold.find((x) => x.finding === now) : null;
+    if (lg) loggedShown.add(lg);
+    let result = now ? 'still flagged' : 'resolved';
+    if (fl) result = `${now ? 'still flagged' : 'not fixed'} → ${filedResult(fl)}`;
+    else if (lg) result = `still flagged → logged (${lg.reason}) — ${lg.why}`;
     rows.push({ finding: p, commits, result });
     if (!fl && !now) fixed.push({ criterion: p.criterion, file: p.file, line: p.line, commits });
   }
   for (const fl of filed) {
     if (filedShown.has(fl)) continue;
-    rows.push({ finding: fl.finding, commits: [], result: `filed ${numberText(fl.number)} (${fl.reason})` });
+    rows.push({ finding: fl.finding, commits: [], result: filedResult(fl) });
+  }
+  for (const lg of belowThreshold) {
+    if (loggedShown.has(lg)) continue;
+    rows.push({ finding: lg.finding, commits: [], result: `logged (${lg.reason}) — ${lg.why}` });
   }
   // The record outlives this call (#3913): it is removed by clearFixRecord()
   // only once the comment carrying its table is posted, so a failed post
@@ -2986,19 +3434,27 @@ function settleCorrectness({ issue, decision, tier3, root = process.cwd(), git, 
   if (prior || filed.some((f) => f.ok && !f.reused)) persistFiled();
   const unclassified = decision.unclassified || [];
   const section = formatFixCycleRecord(rows, unclassified);
+  const classOf = (x) => ({ ...(x.classId ? { classId: x.classId } : {}), ...(x.classPriority ? { classPriority: x.classPriority } : {}), ...(x.signal ? { signal: x.signal } : {}) });
   const correctnessReport = {
     fixed,
-    filed: filed.map((f) => ({ number: f.number, criterion: f.finding.criterion, file: f.finding.file, line: f.finding.line, reason: f.reason, ...(f.warning ? { warning: f.warning } : {}) })),
+    filed: filed.map((f) => ({ number: f.number, criterion: f.finding.criterion, file: f.finding.file, line: f.finding.line, reason: f.reason, priority: f.priority, filingReason: f.filingReason, ...classOf(f), ...(f.warning ? { warning: f.warning } : {}) })),
+    logged: logged.map((l) => ({ criterion: l.finding.criterion, file: l.finding.file, line: l.finding.line, reason: l.reason, why: l.why, ...classOf(l) })),
+    reviewLog,
     unclassified,
   };
   const reportLines = [
     ...fixed.map((f) => `Correctness finding fixed: ${findingAt(f)}${f.commits.length ? ` (${f.commits.map((c) => c.slice(0, 8)).join(', ')})` : ''}`),
-    ...correctnessReport.filed.map((f) => `Correctness finding filed ${numberText(f.number)}: ${findingAt(f)} — ${f.reason}`),
+    ...correctnessReport.filed.map((f) => `Correctness finding filed ${numberText(f.number)} at ${f.priority}: ${findingAt(f)} — ${f.reason}; ${f.filingReason}`),
+    ...correctnessReport.logged.map((l) => `Correctness finding logged, not filed: ${findingAt(l)} — ${l.why} (${reviewLog})`),
     ...unclassifiedLines(unclassified),
   ];
   const out = { ...decision, correctnessReport };
   if (reportLines.length) out.report = [decision.report, ...reportLines].filter(Boolean).join('\n');
-  if (section && decision.comment) out.comment = { ...decision.comment, body: `${decision.comment.body}\n\n${section}` };
+  if (decision.comment) {
+    const lowOnly = reviewLog && !belowThreshold.length ? ['', `Low-impact findings logged to \`${reviewLog}\` (#4340).`] : [];
+    const extra = [...(section ? ['', section] : []), ...loggedLines(belowThreshold, reviewLog), ...lowOnly];
+    if (extra.length) out.comment = { ...decision.comment, body: [decision.comment.body, ...extra].join('\n') };
+  }
   return out;
 }
 
@@ -3118,7 +3574,7 @@ function overlapMessage(overlaps) {
 function runGroupTier1({
   base, head = 'HEAD', members = [], epic, regenerated: givenRegenerated = [], cwd, git,
   suites = [], runSuite, runSelector, protectedPaths, registrarExemption, prior = [], own: givenOwn = [], recorded = [], reuse,
-  liveWorktrees, worktreeMembers = [],
+  liveWorktrees, worktreeMembers = [], deferSuites = false,
 }) {
   const range = `${base}..${head}`;
   // #4094: the .tmp-wt-* worktrees live under the root while the suites run —
@@ -3269,10 +3725,20 @@ function runGroupTier1({
   // their results stand, named. A suite Tier 1 deferred always runs.
   const suiteReuse = decideSuiteReuse({ reuse, regenerated, members, head, git });
   const reusedIds = [];
+  // #4315: a rolling batch defers its suite runs to the run-level Step 4f
+  // sweep, except a suite whose own configuration this batch changed.
+  const configChanged = deferSuites ? suiteConfigChanges({ suites, touched: [...touched], base, head, git }) : new Map();
+  const deferredToSweep = [];
+  const ranHere = [];
   for (const run of scoped.runs) {
     const runCwd = run.cwd && run.cwd !== '.' ? path.join(cwd, run.cwd) : cwd;
     const suiteIds = run.suiteIds || [run.suiteId];
     const files = [...(run.files || [])];
+    if (deferSuites) {
+      const changed = suiteIds.filter((id) => configChanged.has(id));
+      if (changed.length === 0) { deferredToSweep.push(...suiteIds); continue; }
+      ranHere.push(...changed.map((suiteId) => ({ suiteId, reasons: configChanged.get(suiteId) })));
+    }
     const from = suiteReuse.reused ? reusableRun(run, suiteReuse.sources) : null;
     if (from) {
       reusedIds.push(...suiteIds);
@@ -3284,12 +3750,56 @@ function runGroupTier1({
     const inWorktrees = result.exitCode === 0 ? null : worktreeAttribution(result, { live: liveNow(), members: worktreeMembers });
     suiteRuns.push(suiteRunRecord(run, { suiteIds, command: run.command, cwd: runCwd, files, exitCode: result.exitCode, ok: result.exitCode === 0, ...runResultFields(result, run.command), ...(inWorktrees ? { worktreeFailures: inWorktrees } : {}) }));
   }
+  // #4315: a suite whose configuration changed but whose files the batch did
+  // not touch has no run above — it runs over the whole tree, as Step 4f
+  // would. An exclusive one stays with the run-end deferred-suites step.
+  const leftToDeferredSuites = [];
+  const notRunHere = [];
+  if (deferSuites) {
+    const covered = new Set(scoped.runs.flatMap((r) => r.suiteIds || [r.suiteId]));
+    for (const [suiteId, reasons] of configChanged) {
+      if (covered.has(suiteId)) continue;
+      const suite = suites.find((s) => s.id === suiteId);
+      if (!suite) continue;
+      if (suite.concurrency === 'exclusive' || (scoped.deferred || []).some((d) => d.suiteId === suiteId)) {
+        leftToDeferredSuites.push({ suiteId, reasons });
+        continue;
+      }
+      const plan = sweepInvocations({ suites: [suite], changedFiles: [...touched], excludeWorktrees: true });
+      if (plan.runs.length === 0) {
+        // Named, never dropped: a manual-only suite, an empty selection, or
+        // one this sweep scope leaves out has nothing to run here.
+        const why = (plan.manualOnly || []).includes(suiteId) ? 'manual-only'
+          : (plan.selectedNone || []).some((s) => s.suiteId === suiteId) ? 'selected none'
+            : 'not swept';
+        notRunHere.push({ suiteId, reasons, why });
+        continue;
+      }
+      ranHere.push({ suiteId, reasons });
+      for (const run of plan.runs) {
+        const runCwd = run.cwd && run.cwd !== '.' ? path.join(cwd, run.cwd) : cwd;
+        // Every phase in order, as Step 4f runs them: a failed prepare runs
+        // no tests and is the run's failure.
+        for (const phase of run.phases || []) {
+          const result = runSuite ? runSuite({ command: phase.command, cwd: runCwd, suiteIds: [suiteId], files: [], mode: phase.phase }) : { exitCode: null };
+          const inWorktrees = result.exitCode === 0 ? null : worktreeAttribution(result, { live: liveNow(), members: worktreeMembers });
+          suiteRuns.push(suiteRunRecord({ ...run, command: phase.command }, { suiteIds: [suiteId], command: phase.command, cwd: runCwd, files: [], phase: phase.phase, exitCode: result.exitCode, ok: result.exitCode === 0, ...runResultFields(result, phase.command), ...(inWorktrees ? { worktreeFailures: inWorktrees } : {}) }));
+          if (result.exitCode !== 0) break;
+        }
+      }
+    }
+  }
   const worktreeFailures = suiteRuns.filter((r) => r.worktreeFailures).flatMap((r) => r.worktreeFailures.map((w) => ({ worktree: w.worktree, issue: w.issue, suiteIds: r.suiteIds, tests: w.tests })));
   const failed = suiteRuns.filter((r) => !r.ok && !r.worktreeFailures);
   if (failed.length > 0) {
     failures.push({ check: 'suites', message: `Suite run(s) failed on the tracker: ${failed.map((r) => `${r.suiteIds.join('+')} (exit ${r.exitCode})${excerptSuffix(r)}`).join(', ')}.` });
   }
-  const notRun = notRunFailure(scoped);
+  // #4315 resume review: a deferring pass owns only the suites whose
+  // configuration changed; any other suite the scoped plan could not run is
+  // deferred to Step 4f with the rest, never a failure of this batch.
+  const notRunScope = deferSuites ? { ...scoped, notRun: (scoped.notRun || []).filter((n) => configChanged.has(n.suiteId)) } : scoped;
+  if (deferSuites) for (const n of scoped.notRun || []) if (!configChanged.has(n.suiteId)) deferredToSweep.push(n.suiteId);
+  const notRun = notRunFailure(notRunScope);
   if (notRun) failures.push(notRun);
 
   return {
@@ -3310,9 +3820,124 @@ function runGroupTier1({
     perMember,
     touched: [...touched],
     suiteRuns,
-    suiteReuse: reuseReport(suiteReuse, reusedIds, suiteRuns),
+    // #4315 review: a deferring pass has no suite result to reuse, and
+    // claiming a re-run there would name runs that never happened.
+    suiteReuse: deferSuites
+      ? { reused: false, reason: 'deferred-to-step-4f', message: 'No suite result reused: the suites were deferred to Step 4f.', suites: [], rerun: suiteRuns.flatMap((r) => r.suiteIds) }
+      : reuseReport(suiteReuse, reusedIds, suiteRuns),
     deferredSuites: scoped.deferred || [],
     suitesAdvisory: notRunAdvisory(scoped),
+    ...(deferSuites ? { suitesDeferred: suitesDeferredReport(deferredToSweep, ranHere, leftToDeferredSuites, notRunHere) } : {}),
+  };
+}
+
+/**
+ * The file paths a suite entry names in its commands (#4315): its runner
+ * configuration, such as `jest.ci.config.js` in `npx jest -c jest.ci.config.js`.
+ * A token is a path when it has an extension and no placeholder.
+ */
+/**
+ * Split a command into words the way a shell groups them: whitespace
+ * separates words, and a single- or double-quoted span joins its spaces to
+ * the word around it. Quotes are kept for the caller to strip. A linear scan,
+ * so no input can make it backtrack.
+ */
+function shellWords(command) {
+  const words = [];
+  let word = '';
+  let quote = null;
+  for (const ch of String(command)) {
+    if (quote) {
+      word += ch;
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      word += ch;
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (word) words.push(word);
+      word = '';
+    } else {
+      word += ch;
+    }
+  }
+  if (word) words.push(word);
+  return words;
+}
+
+function suiteNamedFiles(suite) {
+  const commands = [suite.full, suite.prepare, suite.scoped && suite.scoped.command, suite.sweepSelect,
+    suite.scopedSelect === 'paired' ? null : suite.scopedSelect];
+  // A command runs in the suite's own cwd (test-runner.js suiteCwd), so a
+  // file it names is resolved from there to a root-relative path; one that
+  // resolves outside the root names nothing in the batch (#4315 review).
+  const cwd = typeof suite.cwd === 'string' ? suite.cwd.replace(/\\/g, '/') : '.';
+  const files = new Set();
+  for (const command of commands.filter((c) => typeof c === 'string')) {
+    // Quote-aware: a quoted word keeps its spaces (`-c "web app/x.js"`).
+    for (const raw of shellWords(command)) {
+      const token = raw.replace(/^-[^=\s"']*=/, '').replace(/["']/g, '').replace(/\\/g, '/');
+      if (!token || token.includes('{') || token.startsWith('-')) continue;
+      if (!/^[\w./ -]+\.[A-Za-z0-9]+$/.test(token) || /^\d/.test(token)) continue;
+      const rel = path.posix.normalize(path.posix.join(cwd, token));
+      if (rel === '..' || rel.startsWith('../') || path.posix.isAbsolute(rel)) continue;
+      files.add(rel);
+    }
+  }
+  return [...files];
+}
+
+/**
+ * The suites whose own configuration a batch changed (#4315), each with its
+ * reasons: its `framework-config.json` `testing.suites[]` entry differs between
+ * `base` and `head`, or a file its commands name was touched. Such a suite
+ * still runs in a deferring post-merge pass; every other suite waits for the
+ * run-level Step 4f sweep.
+ *
+ * @returns {Map<string, string[]>}
+ */
+function suiteConfigChanges({ suites = [], touched = [], base, head = 'HEAD', git }) {
+  const touchedSet = new Set(touched);
+  const entriesAt = (ref) => {
+    try {
+      const out = git(['show', `${ref}:framework-config.json`]);
+      const json = JSON.parse(String(out && out.stdout !== undefined ? out.stdout : out || ''));
+      return (json.testing && Array.isArray(json.testing.suites)) ? json.testing.suites : [];
+    } catch (_e) {
+      return [];
+    }
+  };
+  const configTouched = touchedSet.has('framework-config.json');
+  const before = configTouched ? entriesAt(base) : [];
+  const after = configTouched ? entriesAt(head) : [];
+  const changes = new Map();
+  for (const suite of suites) {
+    const reasons = [];
+    if (configTouched) {
+      const was = before.find((s) => s && s.id === suite.id);
+      const now = after.find((s) => s && s.id === suite.id);
+      if (JSON.stringify(was) !== JSON.stringify(now)) reasons.push('its testing.suites[] entry changed');
+    }
+    const named = suiteNamedFiles(suite).filter((f) => touchedSet.has(f));
+    if (named.length) reasons.push(`runner configuration it names changed: ${named.join(', ')}`);
+    if (reasons.length) changes.set(suite.id, reasons);
+  }
+  return changes;
+}
+
+/** The suitesDeferred entry a deferring post-merge pass reports (#4315). */
+function suitesDeferredReport(deferred, ranHere, leftToDeferredSuites = [], notRunHere = []) {
+  const suites = [...new Set(deferred)];
+  const named = (list) => list.map((r) => `${r.suiteId} (${r.reasons.join('; ')})`).join(', ');
+  const ran = ranHere.length ? ` Run here: ${named(ranHere)}.` : '';
+  const left = leftToDeferredSuites.length ? ` Configuration changed, left to the run-end deferred-suites step: ${named(leftToDeferredSuites)}.` : '';
+  const none = notRunHere.length ? ` Configuration changed, not run here: ${notRunHere.map((r) => `${r.suiteId} (${r.why})`).join(', ')}.` : '';
+  return {
+    to: 'Step 4f',
+    suites,
+    ranHere,
+    leftToDeferredSuites,
+    notRunHere,
+    message: `Suites deferred to Step 4f: ${suites.length ? suites.join(', ') : 'none selected'} — the run-level sweep tests the merged tree after the last batch.${ran}${left}${none}`,
   };
 }
 
@@ -3362,6 +3987,8 @@ function postMergeOutcome({ group, tier1, tier2, worktreesKept = [], epic, selec
   const external = (tier1 && tier1.external) || [];
   // #3774: a reuse is named in the report, never a silent skip.
   const reuse = tier1 && tier1.suiteReuse && tier1.suiteReuse.reused ? { suiteReuse: tier1.suiteReuse.message } : {};
+  // #4315: a deferral is named in the report, never a silent skip.
+  if (tier1 && tier1.suitesDeferred) reuse.suitesDeferred = tier1.suitesDeferred.message;
   // #4094: a failure located under a live member worktree is that member's.
   const worktreeFailures = (tier1 && tier1.worktreeFailures) || [];
   const inWorktrees = worktreeFailureLines(worktreeFailures);
@@ -3398,7 +4025,7 @@ function evaluateMember({
   member = {}, body, trackerTip, git, suites = [], runSuite, runSelector, protectedPaths, registrarExemption,
   acceptanceCriteria, filesToModify = [], charterPath, noReview = false, skillPresent, review, schema,
   fixCycles = 0, resumedFromCompaction = false, epic, root = process.cwd(), briefContext, peerScopes = [],
-  derivedOutputCheck = scopeDrift.hasMinimizeChain(root),
+  derivedOutputCheck = scopeDrift.hasCommandMinimizeChain(root),
 } = {}) {
   // The minimize chain is detected in `root`, not process.cwd(): the two
   // differ whenever the caller names a root (#3998 review).
@@ -3610,11 +4237,11 @@ const USAGE = [
   'Usage: node .claude/scripts/shared/lib/merge-back-gate.js <subcommand> [options]',
   '  tier1       --issue N --branch B --worktree P --tracker-tip SHA [--body-file F] [--out F]',
   '  tier3-plan  --issue N --tracker-tip SHA --branch B [--body-file F] [--no-review]',
-  '  review-plan --issue N [--base SHA] [--body-file F] [--no-review] [--nonstop] — sequential /work (#3457): the issue\'s Refs #N commits since the branch base, or the reported skip',
-  '  review-outcome --issue N --tier3 F --tree-before F --tree-before-sha SHA [--body-file F] [--fix-cycles N: #4223 — the count in the fix record is read too; the larger is used and a disagreement reported] [--work-root N: #4223 — the issue, epic or tracker /work was given, whose invocation the fix record is counted in; default --issue] [--review-retries N] [--nonstop: #4117 — nonstopFixes.reviewCycles sets the fix-cycle limit, else 1] [--post-comment] [--post-review-fix: #4035 — a review over --nonstop post-review fix commits; its fix cycle is spent, so a fail halts]',
+  '  review-plan --issue N [--base SHA] [--body-file F] [--no-review] [--nonstop: accepted, no effect since #4340] — sequential /work (#3457): the issue\'s Refs #N commits since the branch base, or the reported skip',
+  '  review-outcome --issue N --tier3 F --tree-before F --tree-before-sha SHA [--body-file F] [--fix-cycles N: #4223 — the count in the fix record is read too; the larger is used and a disagreement reported] [--work-root N: #4223 — the issue, epic or tracker /work was given, whose invocation the fix record is counted in; default the root the record was stamped under (#4250), else --issue] [--review-retries N] [--nonstop: accepted, no effect since #4340 — the top-level reviewCycles sets the fix-cycle limit in every mode] [--classifications F --classifications-sha SHA: #4340 — the parent session rubric class and matched signal per finding; at or above the rubric file threshold is filed, below is logged to Construction/Code-Reviews/. The file is read, and passes the tree check, only when its sha256 matches --classifications-sha (from hash --file F)] [--post-comment] [--post-review-fix: #4035 — a review over --nonstop post-review fix commits; its fix cycle is spent, so a fail halts]',
   '  record-post-review-fix --issue N --commit SHA --failure F [--detail D] [--rereview R] — #4035: records a --nonstop post-review fix in the issue\'s ## Work Review comment (edited in place, or posted)',
   '  tree-snapshot --out F [--clear F ...]',
-  '  outcome     --issue N --worktree P [--branch B] --tier1 F --tier1-sha SHA [--tier3 F --tree-before F --tree-before-sha SHA [--sibling N ...] [--ledger F: the run ledger; a worktree it names appearing or disappearing during the review is reported as runWorktrees, never failed] | --no-review] [--fix-cycles N] [--review-retries N] [--nonstop: #4117 — nonstopFixes.reviewCycles sets the fix-cycle limit, else 1] [--resumed] [--epic N] [--selection N,N: #4100 — the members of a selection run; a halt resumes with /work --issues] [--unswept N ...] [--post-comment]',
+  '  outcome     --issue N --worktree P [--branch B] --tier1 F --tier1-sha SHA [--tier3 F --tree-before F --tree-before-sha SHA [--sibling N ...] [--ledger F: the run ledger; a worktree it names appearing or disappearing during the review is reported as runWorktrees, never failed] | --no-review] [--fix-cycles N: #4250 — the count in the fix record is read too; the larger is used and a disagreement reported] [--work-root N: #4250 — the issue, epic or tracker /work was given, whose invocation the fix record is counted in; default --epic, else the root the record was stamped under, else --issue] [--review-retries N] [--nonstop: accepted, no effect since #4340 — the top-level reviewCycles sets the fix-cycle limit in every mode] [--resumed] [--epic N] [--selection N,N: #4100 — the members of a selection run; a halt resumes with /work --issues] [--unswept N ...] [--classifications F --classifications-sha SHA: #4340, as review-outcome] [--post-comment]',
   '  merge-back  --tracker T --member N:BRANCH[:WORKTREE] ... [--epic N] [--unswept N ...] [--selection N,N] [--body-file N=F ...] [--hold-tier1 N ...] — with two or more members, fails before merging when they share a path outside their declared scope; after a clean merge it reclaims each merged member (#3799: re-check, worktree-teardown.js, git branch -d, its scratch — tier1 kept for each --hold-tier1 N) and reports reclaimed and kept; a halt reclaims nothing',
   '  group-tier1 --base SHA [--head H] --member N ... [--body-file N=F ...] [--epic N: the root issue — the epic, or the own issue of a branch tracker] [--selection N,N] [--regenerated P ...] [--group G] [--unswept N ...] [--prior N ...] [--kept-worktree P ...] [--ledger F: #4094 — the run ledger; a suite failure located only under a live .tmp-wt-* worktree is attributed to the member it records there, never the tracker\'s] [--own SHA ...] [--state F: the run-state file; its recorded regenerated commits count as --own] [--member-tier1-sha N=SHA ... [--member-tier1 N=F, default .tmp-gate-<N>-tier1.json] --clean-merge: #3774 — reuse each member\'s Tier 1 suite results when the merge was clean, nothing was regenerated and the head\'s tree is the tree Tier 1 tested]',
   '  batch-range --member N ... --base-of N=SHA ... --head H',
@@ -3628,7 +4255,7 @@ const USAGE = [
 const REPEATABLE = new Set(['--member', '--member-tier1', '--member-tier1-sha', '--regenerated', '--body-file', '--unswept', '--clear', '--sibling', '--prior', '--base-of', '--kept-worktree', '--own', '--file', '--reclaim', '--hold-tier1']);
 /** A commit SHA as review-plan --base accepts it (#3468): 4-40 hex characters, nothing git could read as an option or a range. */
 const BASE_SHA_PATTERN = /^[0-9a-fA-F]{4,40}$/;
-const BOOLEAN = new Set(['--no-review', '--resumed', '--post-comment', '--keep-tier1', '--tier1-only', '--nonstop', '--clean-merge', '--post-review-fix']);
+const BOOLEAN = new Set(['--no-review', '--resumed', '--post-comment', '--keep-tier1', '--tier1-only', '--nonstop', '--clean-merge', '--post-review-fix', '--defer-suites']);
 
 /** `<subcommand> --flag value ...` → `{sub, opts}`; repeatable flags collect arrays. */
 function parseCliArgs(argv) {
@@ -3721,6 +4348,51 @@ function requireOpts(opts, names) {
 function readJsonFile(root, file) {
   return JSON.parse(require('fs').readFileSync(path.resolve(root, file), 'utf8'));
 }
+
+/**
+ * The `--classifications F` list (#4340) and whether its file is vouched for:
+ * a JSON array, or an object whose `classifications` is one, of
+ * `{ criterion, file, line, class, signal }`. The file is read only when its
+ * sha256 matches `--classifications-sha` — the hash the parent took of the
+ * file it wrote (`hash --file F`) — because the reviewer shares the root and
+ * could write the same path (#4340 review); `vouched` is then its
+ * root-relative path, which the tree check allows. The path is contained in
+ * the root first, as group-tier1 and worktree-attribution contain theirs.
+ *
+ *   not given, or no such file        → undefined: no class was given
+ *   outside the root, no or a wrong hash,
+ *     unreadable, not a list           → a non-list value naming why, so
+ *                                        decideFiling files every finding at
+ *                                        the threshold as malformed
+ *
+ * @returns {{classifications: *, vouched: string|null}}
+ */
+function classificationsTrust(root, opts) {
+  const file = opts['--classifications'];
+  if (file === undefined) return { classifications: undefined, vouched: null };
+  const invalid = (why) => ({ classifications: { invalid: true, why }, vouched: null });
+  let abs;
+  try {
+    abs = require('./input-validation.js').safePath(root, file);
+  } catch (_e) {
+    return invalid('the classifications path is outside the project');
+  }
+  const fs = require('fs');
+  if (!fs.existsSync(abs)) return { classifications: undefined, vouched: null };
+  const given = opts['--classifications-sha'];
+  if (!given) return invalid('no --classifications-sha was given, so the file is not trusted');
+  let text;
+  try { text = fs.readFileSync(abs, 'utf8'); } catch (e) { return invalid(`the classifications file could not be read: ${String(e && e.message ? e.message : e).split('\n')[0]}`); }
+  if (sha256(text) !== String(given).toLowerCase()) return invalid('the classifications file does not match --classifications-sha, so it is not trusted');
+  const vouched = rootRelative(root, file);
+  let doc;
+  try { doc = JSON.parse(text); } catch (_e) { return { classifications: { invalid: true, why: 'the classifications file is not valid JSON' }, vouched }; }
+  if (Array.isArray(doc)) return { classifications: doc, vouched };
+  return doc && Array.isArray(doc.classifications) ? { classifications: doc.classifications, vouched } : { classifications: { invalid: true, why: 'the classifications are not a list' }, vouched };
+}
+
+/** The filing decision's test seams the CLI passes through (#4340): `today`, `rubricPath`, `isDeployed`. */
+const filingSeams = (seams) => Object.fromEntries(['today', 'rubricPath', 'isDeployed'].filter((k) => seams[k] !== undefined).map((k) => [k, seams[k]]));
 
 /**
  * Parse a merge-back `--member` value, N:BRANCH[:WORKTREE] (#3168). A git
@@ -3835,7 +4507,7 @@ function creationLockOf({ git, worktreePath }) {
 /**
  * One worktree's reclaim, for `reclaimWorktrees()`; `out` is its result
  * skeleton. `scratch` narrows a recorded member's cleared files (#3799) —
- * default all five, `memberScratch()`.
+ * default all of `memberScratch()`.
  */
 function reclaimOne({ root, out, git, teardown, scratch }) {
   const { issue, branch, worktreePath } = out;
@@ -4000,15 +4672,14 @@ const teardownOf = (seams) => seams.teardown || ((input) => require('./worktree-
  * @returns {{code: number, envelope: object}}
  */
 /**
- * The review fix-cycle limit a CLI decision runs under (#4117), with its
- * source: under --nonstop, `nonstopFixes.reviewCycles` through
- * framework-config.js resolveNonstopReviewCycles() — the resolver the
- * `/nonstop-config` command reports, so the two cannot disagree; otherwise 1,
- * source `default-mode`, because a human is present at a default-mode STOP.
+ * The review fix-cycle limit a CLI decision runs under (#4117, #4340), with
+ * its source: the top-level `reviewCycles` through framework-config.js
+ * resolveReviewCycles() — the resolver the `/nonstop-config` command reports,
+ * so the two cannot disagree. The same in every /work mode: `--nonstop` no
+ * longer changes it (#4340), so review-outcome and outcome read it alike.
  */
-function reviewCycleLimitOf(opts, root) {
-  if (!opts['--nonstop']) return { reviewCycles: 1, source: 'default-mode' };
-  return require('./framework-config.js').resolveNonstopReviewCycles(root);
+function reviewCycleLimitOf(root) {
+  return require('./framework-config.js').resolveReviewCycles(root);
 }
 
 /**
@@ -4042,6 +4713,40 @@ function runCli(argv, seams = {}) {
   // #3694: every subcommand reading --issue tests it here, before any git or
   // gh call — Number('abc') is NaN and Number('1e2') silently became #100.
   if (opts['--issue'] !== undefined && !isIssueNumber(opts['--issue'])) return fail('--issue takes an issue number');
+  // #4223, #4250: the fix cycles review-outcome and outcome count as spent,
+  // read one way at both sites — the run's /work invocation, the fix record's
+  // count in it, and that count reconciled with --fix-cycles (null when
+  // omitted). The invocation is the run root's (rule 08 Step 1): --work-root,
+  // the issue, epic or tracker /work was given, else `givenRoot` (outcome's
+  // --epic). --work-root is validated as --issue is (isIssueNumber): '1e2' or
+  // '7 ' is refused, never read as #100 or #7 — a refusal comes back as
+  // `{ error }`.
+  //
+  // Given no root at all, the reader uses the root the writer stamped on the
+  // record (`workRoot`), so both resolve the same invocation: the issue's own
+  // ledger row from an earlier /work never makes this run's record look stale.
+  // The issue itself is the root only without a stamped one, or when a /work
+  // on the issue started after the stamp — that later run's record is not this one.
+  const spentFixCycles = (issue, givenRoot) => {
+    if (opts['--work-root'] !== undefined && !isIssueNumber(opts['--work-root'])) return { error: '--work-root takes the issue number /work was given' };
+    const sessionPid = seams.sessionPid !== undefined ? seams.sessionPid : require('./announce-ledger.js').normalizeSessionPid(process.env.CLAUDE_PID);
+    let workRoot = issue;
+    if (opts['--work-root'] !== undefined) workRoot = Number(opts['--work-root']);
+    else if (givenRoot !== undefined) workRoot = givenRoot;
+    else {
+      const record = readFixRecord(root, issue);
+      const stamped = record && Number.isInteger(record.workRoot) && record.workRoot >= 1 ? record.workRoot : null;
+      if (stamped !== null && stamped !== issue) {
+        const own = currentWorkInvocation({ root, workRoot: issue, sessionPid });
+        const ownIsLater = !!own && !!record.invocation && invocationRecordedAfter({ root, later: own.id, earlier: record.invocation });
+        if (!ownIsLater) workRoot = stamped;
+      }
+    }
+    const invocation = currentWorkInvocation({ root, workRoot, sessionPid });
+    const fromRecord = recordedFixCycles({ root, issue, invocation });
+    const given = opts['--fix-cycles'] === undefined ? null : (num(opts['--fix-cycles']) || 0);
+    return { workRoot, invocation, fromRecord, fixCyclesSpent: reconcileFixCycles({ given, recorded: fromRecord.recorded }) };
+  };
 
   if (sub === 'tier1') {
     const miss = requireOpts(opts, ['--issue', '--branch', '--worktree', '--tracker-tip']);
@@ -4054,7 +4759,7 @@ function runCli(argv, seams = {}) {
       issue, body: bodyOf(issue, bodyFileMap(opts['--body-file'], issue)), trackerTip: opts['--tracker-tip'],
       branch: opts['--branch'], worktreePath: path.resolve(root, opts['--worktree']), git,
       suites: resolveSuites(root).suites, runSuite, runSelector,
-      derivedOutputCheck: scopeDrift.hasMinimizeChain(root),
+      derivedOutputCheck: scopeDrift.hasCommandMinimizeChain(root),
       scopeExpansion: recordedExpandedScope(root, issue),
       root, // #4088: the hub-linked layout is the main checkout's
     });
@@ -4077,23 +4782,38 @@ function runCli(argv, seams = {}) {
     const filesToModify = scopeDrift.parseDeclaredScope(body).paths;
     // #4083: the fix record tier1 reads (#4021) also reaches the reviewer prompt.
     const range = `${memberBase({ git, trackerTip: opts['--tracker-tip'], branch: opts['--branch'] })}..${opts['--branch']}`;
+    // #4340: workReview, resolved as review-plan resolves it.
+    const workReview = require('./framework-config.js').resolveWorkReview(root);
     const tier3 = planTier3({
       issue, acceptanceCriteria: extractAcceptanceCriteria(body).items.map((i) => i.text), filesToModify,
       expandedScope: recordedExpandedScope(root, issue),
-      range, noReview: !!opts['--no-review'],
+      range, noReview: !!opts['--no-review'], workReview: workReview.mode,
       skillPresent: diffReviewSkillPresent(root), ...projectContext(root), root, touched: memberTouched(git, range),
     });
-    return { code: 0, envelope: { ok: true, subcommand: sub, tier3 } };
+    return { code: 0, envelope: { ok: true, subcommand: sub, workReview, tier3 } };
   }
 
   if (sub === 'outcome') {
     const miss = requireOpts(opts, ['--issue', '--worktree', '--tier1']);
     if (miss) return fail(miss);
     if (!opts['--tier1-sha']) return fail('give --tier1-sha <the sha256 the tier1 --out envelope reported> with --tier1');
-    if (!opts['--tier3'] && !opts['--no-review']) return fail('give --tier3 <reviewer output file> or --no-review');
-    if (opts['--tier3'] && !opts['--tree-before']) return fail('give --tree-before <the tree-snapshot taken before the reviewer spawned> with --tier3');
-    if (opts['--tier3'] && !opts['--tree-before-sha']) return fail('give --tree-before-sha <the sha256 the tree-snapshot envelope reported> with --tier3');
+    // #4340: workReview off skips this Tier 3 as tier3-plan did — no reviewer
+    // ran, so nothing is read from --tier3 even when one is given.
+    const workReview = require('./framework-config.js').resolveWorkReview(root);
+    const reviewOff = workReview.mode === 'off';
+    if (!reviewOff && !opts['--tier3'] && !opts['--no-review']) return fail('give --tier3 <reviewer output file> or --no-review');
+    if (!reviewOff && opts['--tier3'] && !opts['--tree-before']) return fail('give --tree-before <the tree-snapshot taken before the reviewer spawned> with --tier3');
+    if (!reviewOff && opts['--tier3'] && !opts['--tree-before-sha']) return fail('give --tree-before-sha <the sha256 the tree-snapshot envelope reported> with --tier3');
+    const classTrust = classificationsTrust(root, opts);
     const issue = num(opts['--issue']);
+    // #4250: the cycles spent come from the fix record too, never --fix-cycles
+    // alone — as review-outcome reads them (#4223). The invocation is the run
+    // root's: --work-root, else the --epic root, else the issue. --epic keys
+    // the invocation, so it takes --work-root's rule (isIssueNumber): '1e2'
+    // is refused, never read as #100, and 'abc' never dropped for the issue.
+    if (opts['--epic'] !== undefined && !isIssueNumber(opts['--epic'])) return fail('--epic takes the issue number of the run root');
+    const spent = spentFixCycles(issue, opts['--epic'] === undefined ? undefined : Number(opts['--epic']));
+    if (spent.error) return fail(spent.error);
     const t1text = require('fs').readFileSync(path.resolve(root, opts['--tier1']), 'utf8');
     if (sha256(t1text) !== String(opts['--tier1-sha']).toLowerCase()) {
       // The Tier 1 document sits in the reviewer-writable root (#3225): an edit
@@ -4121,8 +4841,8 @@ function runCli(argv, seams = {}) {
     const siblingScopes = siblings.map((m) => runningMemberScope({ root, issue: m, scopeOf, readBody: () => bodyOf(m, bodyFiles) }));
     const peerScopes = siblingScopes.every(Array.isArray) ? siblingScopes.flat() : null;
     let tier3;
-    if (opts['--no-review']) {
-      tier3 = planTier3({ issue, range: '', noReview: true });
+    if (reviewOff || opts['--no-review']) {
+      tier3 = planTier3({ issue, range: '', noReview: true, workReview: workReview.mode });
     } else {
       const fs = require('fs');
       const out = path.resolve(root, opts['--tier3']);
@@ -4146,7 +4866,7 @@ function runCli(argv, seams = {}) {
       tier3 = evaluateTier3({
         issue, outputPath: rootRelative(root, opts['--tier3']), exists, text: exists ? fs.readFileSync(out, 'utf8') : '',
         treeBefore, treeBeforeIntact: sha256(treeBefore) === String(opts['--tree-before-sha']).toLowerCase(),
-        treeAfter: git(TREE_STATUS_ARGS), root, siblings, runWorktrees: ledger.worktrees,
+        treeAfter: git(TREE_STATUS_ARGS), root, siblings, runWorktrees: ledger.worktrees, ownClassifications: classTrust.vouched,
         ...(scopesRead === 1 + siblings.length ? { runPaths } : {}),
       });
       if (ledger.error) tier3 = { ...tier3, ledgerError: ledger.error };
@@ -4154,14 +4874,16 @@ function runCli(argv, seams = {}) {
       const t1scope = tier1.scope || {};
       tier3 = withPlanRestamp(tier3, { files: Array.isArray(t1scope.touched) && t1scope.touched.length ? t1scope.touched : (t1scope.declaredScope || []), root });
     }
-    const reviewCycles = reviewCycleLimitOf(opts, root);
+    const reviewCycles = reviewCycleLimitOf(root);
     const decided = {
       ...decideOutcome({
         member: { issue, worktreePath: opts['--worktree'], branch: opts['--branch'] },
-        tier1, tier3, fixCycles: num(opts['--fix-cycles']) || 0, reviewCycles: reviewCycles.reviewCycles, reviewRetries: num(opts['--review-retries']) || 0, resumedFromCompaction: !!opts['--resumed'], epic: num(opts['--epic']), unswept: unsweptOf(opts), selection: selectionOf(opts),
+        tier1, tier3, fixCycles: spent.fixCyclesSpent.used, reviewCycles: reviewCycles.reviewCycles, reviewRetries: num(opts['--review-retries']) || 0, resumedFromCompaction: !!opts['--resumed'], epic: num(opts['--epic']), unswept: unsweptOf(opts), selection: selectionOf(opts),
         root, peerScopes, recordedScope: recordedExpandedScope(root, issue),
       }),
       reviewCycles,
+      fixCyclesSpent: spent.fixCyclesSpent,
+      ...(spent.fromRecord.stale ? { staleFixRecord: spent.fromRecord.stale } : {}),
     };
     // #4117: a recovered scope-declared path reaches the re-review through the
     // fix record — the next tier3-plan's prompt and tier1's re-run read it.
@@ -4171,7 +4893,14 @@ function runCli(argv, seams = {}) {
     }
     // #3907: the fix record on a fix cycle; the filing fallback and the record
     // section on a merge — read against the member branch, not HEAD.
-    const decision = settleCorrectness({ issue, decision: decided, tier3, root, git, head: opts['--branch'] || 'HEAD', fileIssues: seams.fileIssues });
+    // #4340: the parent session's rubric classifications decide file vs log.
+    let decision = settleCorrectness({ issue, decision: decided, tier3, root, git, head: opts['--branch'] || 'HEAD', fileIssues: seams.fileIssues, classifications: classTrust.classifications, ...filingSeams(seams) });
+    // #4250: every fix decision is stamped, so a re-run in this invocation
+    // counts the cycle — a plain fail leaves no record of its own to count.
+    if (decision.action === 'send-findings') {
+      stampFixDecision({ root, issue, fixCycle: decision.fixCycle, invocation: spent.invocation, head: opts['--branch'] || 'HEAD', workRoot: spent.workRoot });
+      decision = { ...decision, fixRecord: fixRecordFile(issue) };
+    }
     if (decision.action === 'halt' && decision.attributedTo === 'filing') {
       return { code: 1, envelope: { ok: true, subcommand: sub, tier3, ...decision, worktreeKept: opts['--worktree'] } };
     }
@@ -4209,7 +4938,7 @@ function runCli(argv, seams = {}) {
     const workReview = require('./framework-config.js').resolveWorkReview(root);
     const review = planSequentialReview({
       issue, body: bodyOf(issue, bodyFileMap(opts['--body-file'], issue)), base, git,
-      workReview: workReview.mode, nonstop: !!opts['--nonstop'], noReview: !!opts['--no-review'], skillPresent: diffReviewSkillPresent(root),
+      workReview: workReview.mode, noReview: !!opts['--no-review'], skillPresent: diffReviewSkillPresent(root),
       root, // #3560: the brief's domains and frameworkPath come from --root, not process.cwd()
     });
     return { code: 0, envelope: { ok: true, subcommand: sub, workReview, base, review } };
@@ -4219,6 +4948,7 @@ function runCli(argv, seams = {}) {
     const miss = requireOpts(opts, ['--issue', '--tier3', '--tree-before', '--tree-before-sha']);
     if (miss) return fail(miss);
     const issue = num(opts['--issue']);
+    const classTrust = classificationsTrust(root, opts);
     const fs = require('fs');
     const out = path.resolve(root, opts['--tier3']);
     const exists = fs.existsSync(out);
@@ -4230,29 +4960,25 @@ function runCli(argv, seams = {}) {
     const tier3 = withPlanRestamp(evaluateTier3({
       issue, outputPath: rootRelative(root, opts['--tier3']), exists, text: exists ? fs.readFileSync(out, 'utf8') : '',
       treeBefore, treeBeforeIntact: sha256(treeBefore) === String(opts['--tree-before-sha']).toLowerCase(),
-      treeAfter: git(TREE_STATUS_ARGS), root, ...(runPaths.length ? { runPaths } : {}),
+      treeAfter: git(TREE_STATUS_ARGS), root, ...(runPaths.length ? { runPaths } : {}), ownClassifications: classTrust.vouched,
     }), { files: runPaths, root });
     // #4035: a review over --nonstop post-review fix commits has no fix cycle
     // left — the member's own review spent it — so a fail halts at once.
     const postReviewFix = !!opts['--post-review-fix'];
-    const reviewCycles = reviewCycleLimitOf(opts, root);
+    const reviewCycles = reviewCycleLimitOf(root);
     // #4223: the cycles spent come from the fix record too, never --fix-cycles
-    // alone; a disagreement is reported and the larger count used.
-    const sessionPid = seams.sessionPid !== undefined ? seams.sessionPid : require('./announce-ledger.js').normalizeSessionPid(process.env.CLAUDE_PID);
-    // The invocation is the run root's (rule 08 Step 1): --work-root, the
-    // issue, epic or tracker /work was given; the issue itself by default.
-    // Validated as --issue is (isIssueNumber): '1e2' or '7 ' is refused, never read as #100 or #7.
-    if (opts['--work-root'] !== undefined && !isIssueNumber(opts['--work-root'])) return fail('--work-root takes the issue number /work was given');
-    const workRoot = opts['--work-root'] === undefined ? issue : Number(opts['--work-root']);
-    const invocation = currentWorkInvocation({ root, workRoot, sessionPid });
-    const fromRecord = recordedFixCycles({ root, issue, invocation });
-    const fixCyclesSpent = reconcileFixCycles({ given: opts['--fix-cycles'] === undefined ? null : (num(opts['--fix-cycles']) || 0), recorded: fromRecord.recorded });
+    // alone; a disagreement is reported and the larger count used. The
+    // invocation is the run root's: --work-root, the issue itself by default.
+    const spent = spentFixCycles(issue);
+    if (spent.error) return fail(spent.error);
+    const { invocation, fromRecord, fixCyclesSpent } = spent;
     const fixCycles = Math.max(fixCyclesSpent.used, postReviewFix ? reviewCycles.reviewCycles : 0);
     const decided = { ...decideReviewOutcome({ issue, tier3, fixCycles, reviewCycles: reviewCycles.reviewCycles, reviewRetries: num(opts['--review-retries']) || 0, declaredScope: runPaths, root }), reviewCycles, fixCyclesSpent, ...(fromRecord.stale ? { staleFixRecord: fromRecord.stale } : {}) };
     // #3907: the fix record on a fix cycle; the filing fallback and the record section on proceed.
-    let settled = settleCorrectness({ issue, decision: decided, tier3, root, git, head: 'HEAD', fileIssues: seams.fileIssues });
+    // #4340: the parent session's rubric classifications decide file vs log.
+    let settled = settleCorrectness({ issue, decision: decided, tier3, root, git, head: 'HEAD', fileIssues: seams.fileIssues, classifications: classTrust.classifications, ...filingSeams(seams) });
     if (settled.action === 'fix') {
-      stampFixDecision({ root, issue, fixCycle: settled.fixCycle, invocation });
+      stampFixDecision({ root, issue, fixCycle: settled.fixCycle, invocation, workRoot: spent.workRoot });
       settled = { ...settled, fixRecord: fixRecordFile(issue) };
     }
     const decision = postReviewFix ? asPostReviewFixDecision(settled, issue) : settled;
@@ -4313,6 +5039,23 @@ function runCli(argv, seams = {}) {
     } catch (e) {
       return { code: 1, envelope: { ok: false, subcommand: sub, issue, error: String(e.stderr || e.message).trim() } };
     }
+  }
+
+  if (sub === 'hash') {
+    // #4340 review: the sha256 the outcome step checks --classifications-sha
+    // against — the parent hashes the classifications file it wrote, so a
+    // reviewer-written file at the same path is never trusted.
+    const miss = requireOpts(opts, ['--file']);
+    if (miss) return fail(miss);
+    // --file is repeatable for other subcommands; hash takes exactly one.
+    const files = [].concat(opts['--file']);
+    if (files.length !== 1) return fail('hash takes exactly one --file');
+    const [file] = files;
+    let abs;
+    try { abs = require('./input-validation.js').safePath(root, file); } catch (_e) { return fail(`--file must name a file inside the project: ${file}`); }
+    const fs = require('fs');
+    if (!fs.existsSync(abs)) return fail(`no such file: ${file}`);
+    return { code: 0, envelope: { ok: true, subcommand: sub, file: rootRelative(root, file), sha256: sha256(fs.readFileSync(abs, 'utf8')) } };
   }
 
   if (sub === 'tree-snapshot') {
@@ -4442,6 +5185,7 @@ function runCli(argv, seams = {}) {
       regenerated: opts['--regenerated'] || [], cwd: root, git, suites: resolveSuites(root).suites, runSuite, runSelector,
       prior: (opts['--prior'] || []).map(Number).filter(Number.isInteger),
       own: opts['--own'] || [],
+      deferSuites: !!opts['--defer-suites'],
     });
     // Tier 2 is the parent's own read; this decides on Tier 1 and the parent
     // halts on its read independently, on the same terms.
@@ -4562,6 +5306,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  suiteNamedFiles, suiteConfigChanges,
   runCli,
   SCRATCH_FILE,
   clearScratch,
@@ -4580,6 +5325,10 @@ module.exports = {
   runTier1,
   selectorSelections,
   defaultStaleMirrors,
+  deferOwnStaleness,
+  defaultCommandMismatches,
+  deferOwnCommandValidation,
+  commandValidationDeferrals,
   reusableRun,
   memberBase,
   buildTier2,
@@ -4599,6 +5348,12 @@ module.exports = {
   fixingCommits,
   formatFindingMarker,
   buildFindingBug,
+  readFilingRubric,
+  decideFiling,
+  deployedPerManifest,
+  formatReviewLog,
+  reviewLogPath,
+  securityCriteriaOf,
   findingTitle,
   loadCriterionNames,
   FINDING_TITLE_MAX,

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
+ * @framework-script 0.128.0
  * story-dependency-inference.js — Infer PRD story `**Depends on:**` edges
  * from acceptance criteria, and refuse a cyclic graph (#3785)
  *
@@ -37,7 +37,7 @@
 
 const { topoOrder } = require('./topo-order.js');
 const { extractAcceptanceCriteria, computeFenceMask } = require('./checkbox-scan.js');
-const { matchDependencyLine, isIssueDependencyValue } = require('./depends-on.js');
+const { matchDependencyLine, isIssueDependencyValue, stripNotes } = require('./depends-on.js');
 
 const RULE = 'Story T depends on story S when an acceptance criterion of T consumes, extends or calls '
   + 'an artifact (a backticked helper, schema, field, flag or command) that an acceptance criterion '
@@ -94,7 +94,9 @@ function createdArtifacts(text) {
 
 /**
  * Parse a `**Depends on:**` value: `none`, or `Story X.Y` / `X.Y` entries.
- * A parenthetical note is ignored, as `depends-on.js` ignores it. Entries
+ * A parenthetical note is ignored, as `depends-on.js` ignores it: its
+ * stripNotes matches parentheses by depth, so a note holding its own goes
+ * whole, and a `(` never closed is kept, leaving the entry unreadable. Entries
  * are separated by `,`, `;` or the word `and`. An entry that is not a story
  * id is returned in `unreadable` — never dropped, so a stated line that
  * cannot be read is never mistaken for `none`.
@@ -103,7 +105,7 @@ function createdArtifacts(text) {
  */
 function parseDependsValue(value) {
   const raw = String(value || '').trim();
-  const clean = raw.replace(/\([^)]*\)/g, '').trim();
+  const clean = stripNotes(raw).trim();
   if (/^none\b/i.test(clean)) return { none: true, ids: [], unreadable: [], raw };
   const ids = [];
   const unreadable = [];

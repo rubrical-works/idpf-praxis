@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
+ * @framework-script 0.128.0
  * depends-on.js — Parse a sub-issue body's `**Depends on:** #N, #M` line into
  * dependency edges (#3127, PRD Concurrent-Work Story 1.10)
  *
@@ -29,7 +29,9 @@
  * A missing line is `found: false` with no warning: it is the state of every
  * issue authored before the line existed, not an error.
  *
- * Pure over its inputs: no gh, no disk.
+ * The parsing is pure over its inputs: no gh, no disk. Only the CLI's
+ * `commit-edges` reads outside them — git, and through `readIssueStatus` one
+ * `gh pmu view` per issue it would offer (#4326).
  */
 
 // #4191: `**Blocked by:**` is a synonym. review-references.js already counts
@@ -69,8 +71,21 @@ const NUMBER_REF_RE = /(^|[^\w/&#])#[1-9]\d*\b/;
  * @returns {string}
  */
 function stripNotes(value) {
+  return stripNotesMapped(value).text;
+}
+
+/**
+ * stripNotes with, for each character of the result, its offset in the raw
+ * value (#4285): listBreakOffset finds the list break on the same text
+ * splitDependencyValue reads, then maps it back to the raw line.
+ *
+ * @param {string} value
+ * @returns {{text: string, map: number[]}}
+ */
+function stripNotesMapped(value) {
   const s = String(value);
-  let out = '';
+  let text = '';
+  const map = [];
   let depth = 0;
   let openAt = -1;
   for (let i = 0; i < s.length; i++) {
@@ -81,16 +96,21 @@ function stripNotes(value) {
     } else if (ch === ')' && depth > 0) {
       depth--;
     } else if (depth === 0) {
-      out += ch;
+      text += ch;
+      map.push(i);
     }
   }
-  return depth > 0 ? out + s.slice(openAt) : out;
+  if (depth > 0) {
+    text += s.slice(openAt);
+    for (let i = openAt; i < s.length; i++) map.push(i);
+  }
+  return { text, map };
 }
 
 /**
  * The dependency list a line's value declares (#4278): its notes stripped,
- * then cut at the first sentence break — a `.` before whitespace or the end.
- * What follows is prose (`#12 (note). Until #12 lands, …`), and split on
+ * then cut at the first sentence break — a `.` before whitespace or the end,
+ * not closing an abbreviation such as `e.g.` (isSentenceBreak). What follows is prose (`#12 (note). Until #12 lands, …`), and split on
  * commas it became malformed entries. A `.` inside a word (`Story 1.1`) is
  * no break, so such an entry is still read, and rejected.
  *
@@ -111,45 +131,101 @@ function dependencyList(value) {
  */
 function splitDependencyValue(value) {
   const stripped = stripNotes(value);
-  const m = stripped.match(/\.(?=\s|$)/);
-  if (!m) return { list: stripped.trim(), prose: '' };
-  return { list: stripped.slice(0, m.index).trim(), prose: stripped.slice(m.index + 1).trim() };
+  const at = nextSentenceBreak(stripped, 0);
+  if (at < 0) return { list: stripped.trim(), prose: '' };
+  return { list: stripped.slice(0, at).trim(), prose: stripped.slice(at + 1).trim() };
+}
+
+/** A word whose `.` is an abbreviation, not a sentence break (#4285). */
+const ABBREVIATION_END_RE = /(?:^|[^\w.])(?:e\.g|i\.e|etc|vs)$/i;
+
+/**
+ * Whether the `.` at `i` ends a sentence: whitespace or the end follows it,
+ * and it does not close an abbreviation. One rule (#4285): `e.g.`, `i.e.`
+ * and `vs.` never end the list — they introduce what follows. `etc.` often
+ * closes a list, so it ends the sentence unless list entries follow it — a
+ * `#N` then a `,`, a full stop or the end (`#12, etc. #15, #18`); prose
+ * (`etc. #30 depends on this issue.`) stays prose. Callers pass the
+ * notes-stripped value, so reader and writer decide on the same text.
+ *
+ * @param {string} s
+ * @param {number} i
+ * @returns {boolean}
+ */
+function isSentenceBreak(s, i) {
+  if (s[i] !== '.' || !/^(\s|$)/.test(s.slice(i + 1, i + 2))) return false;
+  const before = s.slice(0, i);
+  if (!ABBREVIATION_END_RE.test(before)) return true;
+  return /etc$/i.test(before) && !LIST_ENTRY_NEXT_RE.test(s.slice(i + 1));
+}
+
+/** What follows an `etc.` that continues the list: a `#N` entry, then `,`, a full stop or the end. */
+const LIST_ENTRY_NEXT_RE = /^\s+#[1-9]\d*\s*(?:,|\.(?=\s|$)|$)/;
+
+/** An abbreviation leading an entry (`etc. #15`, `e.g. #15`): a connective, dropped from the entry. */
+const LEADING_ABBREVIATION_RE = /^(?:e\.g|i\.e|etc|vs)\.\s+(?=#)/i;
+
+/** The offset of the first sentence break at or after `from`, or -1. */
+function nextSentenceBreak(s, from) {
+  for (let i = from; i < s.length; i++) {
+    if (isSentenceBreak(s, i)) return i;
+  }
+  return -1;
 }
 
 /**
  * The offset in a raw value of the list's first sentence break (#4287): the
- * `.` splitDependencyValue ends the list at, found outside notes with
- * stripNotes's depth walk, so a `.` inside `(see v1.2. later)` is no break.
- * A `(` never closed is not a note, as in stripNotes: what follows it is
- * still searched. -1 when there is no break.
+ * `.` splitDependencyValue ends the list at. It is found on the same
+ * notes-stripped text the reader splits (#4285), then mapped back to the raw
+ * value, so a `.` inside `(see v1.2. later)` is no break and a note after a
+ * `.` cannot change whether it is one. -1 when there is no break.
  *
  * @param {string} value
  * @returns {number}
  */
 function listBreakOffset(value) {
-  const s = String(value);
-  let depth = 0;
-  let openAt = -1;
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-    if (ch === '(') {
-      if (depth === 0) openAt = i;
-      depth++;
-    } else if (ch === ')' && depth > 0) {
-      depth--;
-    } else if (depth === 0 && ch === '.' && /^(\s|$)/.test(s.slice(i + 1, i + 2))) {
-      return i;
-    }
-  }
-  if (depth > 0) {
-    const rest = s.slice(openAt).search(/\.(?=\s|$)/);
-    if (rest >= 0) return openAt + rest;
-  }
-  return -1;
+  const { text, map } = stripNotesMapped(value);
+  const at = nextSentenceBreak(text, 0);
+  return at < 0 ? -1 : map[at];
 }
 
 /** Every `#N` in prose, in order, once each; `#200` is never read as `#20`. */
 const PROSE_REF_RE = /(?:^|[^\w/&#])#([1-9]\d*)(?![\w])/g;
+
+/**
+ * Which way a dependency the prose names runs (#4285): `reverse` when `#n` is
+ * the subject of a reverse phrase whose object is this issue — `#n depends
+ * on this issue`, `#n also waits on this`, `#n is blocked by #<self>`,
+ * `#n and #m depend on this`, `#n, which depends on this issue, …` — so
+ * #n waits on this issue; otherwise `forward`, this issue waits on #n.
+ *
+ * @param {string} prose
+ * @param {number} n
+ * @param {number} [self]
+ * @returns {'forward'|'reverse'}
+ */
+function proseDirection(prose, n, self) {
+  const text = String(prose);
+  const object = Number.isInteger(self) && self > 0 ? `(?:this\\b|#${self}(?![\\w]))` : 'this\\b';
+  const predicate = new RegExp(`^(?:depends?\\s+on|waits?\\s+(?:on|for)|(?:is|are)\\s+blocked\\s+by)\\s+${object}`, 'i');
+  for (const m of text.matchAll(new RegExp(`(?:^|[^\\w/&#])#${n}(?![\\w])`, 'g'))) {
+    // Walk from #n to the verb over the words a shared subject or relative
+    // clause carries (`#30 and #31 depend…`, `#30, which depends…`); any
+    // other word means #n is not the verb's subject.
+    let rest = text.slice(m.index + m[0].length);
+    for (;;) {
+      rest = rest.replace(/^[\s,]+/, '');
+      if (predicate.test(rest)) return 'reverse';
+      const word = rest.match(/^#?\w+/);
+      if (!word || !SUBJECT_GAP_RE.test(word[0])) break;
+      rest = rest.slice(word[0].length);
+    }
+  }
+  return 'forward';
+}
+
+/** A word between a subject issue and its verb: another issue, a conjunction, a relative pronoun, an adverb. */
+const SUBJECT_GAP_RE = /^(?:#[1-9]\d*|and|or|which|that|who|also|still|both|too|then)$/i;
 
 function proseRefs(prose) {
   const out = [];
@@ -270,18 +346,24 @@ function parseDependsOn(body, opts = {}) {
   for (const { kind, value: rawValue } of found) {
     const { list: value, prose } = splitDependencyValue(rawValue);
     const isNone = /^none$/i.test(value);
-    const entries = isNone || value === '' ? [] : value.split(',').map((raw) => raw.trim());
+    const entries = isNone || value === '' ? [] : value.split(',').map((raw) => raw.trim().replace(LEADING_ABBREVIATION_RE, ''));
     // #4278: an issue the prose after the list names, and the list does not,
     // may be a dependency written as a sentence. It is reported, never read
-    // as an edge and never dropped silently.
+    // as an edge and never dropped silently; it only orders softly
+    // (proseEdges), in the direction its sentence states (#4285).
     const listed = entries.map((e) => (e.match(REF_RE) || [])[1]).filter(Boolean).map(Number);
     const unlisted = proseRefs(prose).filter((n) => !listed.includes(n) && n !== opts.self);
     if (isNone && unlisted.length === 0) continue;
     allNone = false;
 
-    const reject = (entry, reason) => {
-      result.invalid.push({ entry, reason });
-      result.warnings.push(`${label}: ${kind} entry ${JSON.stringify(entry)} is ${reason} — no edge recorded; not treated as satisfied.`);
+    // #4285: a `named only in prose` entry is a soft ordering edge
+    // (proseEdges, addSoftEdges), so its warning does not say none is recorded.
+    const reject = (entry, reason, extra = {}) => {
+      result.invalid.push({ entry, reason, ...extra });
+      const recorded = reason === 'named only in prose'
+        ? 'recorded as a soft ordering edge, unless it would close a cycle'
+        : 'no edge recorded';
+      result.warnings.push(`${label}: ${kind} entry ${JSON.stringify(entry)} is ${reason} — ${recorded}; not treated as satisfied.`);
     };
 
     if (value === '') reject('', 'empty');
@@ -294,7 +376,8 @@ function parseDependsOn(body, opts = {}) {
       if (members && !members.has(n)) { reject(entry, 'non-member'); continue; }
       if (!result.edges.includes(n)) result.edges.push(n);
     }
-    for (const n of unlisted) reject(`#${n}`, 'named only in prose');
+    // #4285: the entry carries the direction its prose states (proseEdges).
+    for (const n of unlisted) reject(`#${n}`, 'named only in prose', { direction: proseDirection(prose, n, opts.self) });
   }
   result.none = allNone;
   return result;
@@ -339,27 +422,42 @@ function orderingEdges(parsed, self) {
 }
 
 /**
- * The numbers the prose after a member's list names (#4278): its
- * `named only in prose` entries. Prose does not say which way a dependency
- * runs (`#C depends on this issue`), so these are SOFT ordering edges —
- * applied through addSoftEdges, which skips one that would close a cycle.
+ * The issues the prose after a member's list names (#4278), each with the
+ * direction its sentence states (#4285): `forward` (the member waits on it)
+ * or `reverse` (`#C depends on this issue`: it waits on the member). These
+ * are SOFT ordering edges — applied through addSoftEdges, which skips one
+ * that would close a cycle.
  *
- * @param {{invalid: Array<{entry: string, reason: string}>}} parsed
- * @returns {number[]}
+ * @param {{invalid: Array<{entry: string, reason: string, direction?: string}>}} parsed
+ * @returns {Array<[number, 'forward'|'reverse']>} [target, direction] pairs
  */
 function proseEdges(parsed) {
   return parsed.invalid
     .filter((i) => i.reason === 'named only in prose')
-    .map((i) => Number(i.entry.slice(1)));
+    .map((i) => [Number(i.entry.slice(1)), i.direction === 'reverse' ? 'reverse' : 'forward']);
+}
+
+/**
+ * The edge a soft [member, target, direction] adds, as [waiter, waitedOn]:
+ * forward has the member wait on the target, reverse the target on the member.
+ *
+ * @param {number} n
+ * @param {number} t
+ * @param {string} direction
+ * @returns {[number, number]}
+ */
+function softEdge(n, t, direction) {
+  return direction === 'reverse' ? [t, n] : [n, t];
 }
 
 /**
  * Add soft ordering edges to a graph, in member order, skipping any whose
- * target is not in the graph and any that would close a cycle with the edges
- * already there. A skipped edge is warned, naming both members.
+ * target is not in the graph, any already there, and any that would close a
+ * cycle with the edges already there. A skipped cyclic edge is warned,
+ * naming both members in the direction it would have run.
  *
  * @param {Object<number, number[]>} edges - mutated
- * @param {Array<[number, number[]]>} soft - [member, targets] pairs
+ * @param {Array<[number, Array<[number, string]>]>} soft - [member, proseEdges] pairs
  * @returns {string[]} warnings
  */
 function addSoftEdges(edges, soft) {
@@ -377,13 +475,17 @@ function addSoftEdges(edges, soft) {
   };
   const warnings = [];
   for (const [n, targets] of soft) {
-    for (const t of targets) {
-      if (!(t in edges) || edges[n].includes(t)) continue;
-      if (reaches(t, n)) {
-        warnings.push(`#${n}: ordering it after #${t}, which its Depends on prose names, would form a cycle — not applied; #${n} stays unresolved.`);
+    for (const [t, direction] of targets) {
+      if (!(t in edges) || !(n in edges)) continue;
+      const [waiter, waitedOn] = softEdge(n, t, direction);
+      if (edges[waiter].includes(waitedOn)) continue;
+      if (reaches(waitedOn, waiter)) {
+        warnings.push(direction === 'reverse'
+          ? `#${t}: ordering it after #${n}, whose Depends on prose says #${t} depends on it, would form a cycle — not applied; #${n} stays unresolved.`
+          : `#${n}: ordering it after #${t}, which its Depends on prose names, would form a cycle — not applied; #${n} stays unresolved.`);
         continue;
       }
-      edges[n].push(t);
+      edges[waiter].push(waitedOn);
     }
   }
   return warnings;
@@ -428,8 +530,9 @@ function buildGraph(members) {
 // decides.
 //
 // `commitDependencyEdges` is pure. `readUnmergedRefCommits` reads git through
-// an injected `git(args) → stdout` (throwing on failure), so this module still
-// spawns nothing itself.
+// an injected `git(args) → stdout` (throwing on failure), and
+// `deriveDependencyEdges` reads a board status through an injected
+// `readStatus` (#4326), so only the CLI's defaults spawn anything.
 // ---------------------------------------------------------------------------
 
 /** Every `Refs #N` in a commit message, as numbers; `#200` is never read as `#20`. */
@@ -442,6 +545,11 @@ function refsIn(message) {
     if (!out.includes(n)) out.push(n);
   }
   return out;
+}
+
+/** A declared path as git prints one: forward slashes, no leading `./`. */
+function slashPath(p) {
+  return String(p).replace(/\\/g, '/').replace(/^\.\//, '');
 }
 
 /**
@@ -473,16 +581,30 @@ function covers(rawDeclared, file) {
  * `directoryOnly: true`, so a caller can tell them apart. `covers()` itself is
  * unchanged.
  *
- * @returns {Array<{dependsOn: number, paths: string[], commits: string[], directoryOnly?: true}>}
+ * Minimize byproducts (#4267). `byproducts` names the declared paths that
+ * `minimize-byproducts.js` reports for B's other declarations —
+ * `minimize-records.json`, `extension-points.json` and the like, which every
+ * minimize commit rewrites. A byproduct sits between a specific path and a
+ * directory: when B declares a specific path that is not a byproduct, its
+ * byproduct declarations are not consulted, so a commit sharing only a
+ * generated record yields no edge. When every specific declaration is a
+ * byproduct, the edges are kept and each carries `byproductOnly: true`;
+ * `deriveDependencyEdges` keeps those out of its offer.
+ *
+ * @returns {Array<{dependsOn: number, paths: string[], commits: string[], directoryOnly?: true, byproductOnly?: true}>}
  *   sorted by `dependsOn`; paths are the declared paths a commit touched,
  *   commits in input order.
  */
-function commitDependencyEdges({ self, declaredPaths, commits } = {}) {
+function commitDependencyEdges({ self, declaredPaths, commits, byproducts } = {}) {
   if (!Array.isArray(declaredPaths) || declaredPaths.length === 0 || !Array.isArray(commits)) return [];
   const isDirectory = (p) => /[\\/]$/.test(String(p));
+  const generated = new Set((Array.isArray(byproducts) ? byproducts : []).map(slashPath));
   const specific = declaredPaths.filter((p) => !isDirectory(p));
+  const primary = specific.filter((p) => !generated.has(slashPath(p)));
   const directoryOnly = specific.length === 0;
-  const consulted = directoryOnly ? declaredPaths : specific;
+  const byproductOnly = !directoryOnly && primary.length === 0;
+  const consulted = directoryOnly ? declaredPaths : (byproductOnly ? specific : primary);
+  const marker = directoryOnly ? { directoryOnly: true } : (byproductOnly ? { byproductOnly: true } : {});
   const byIssue = new Map();
   for (const c of commits) {
     const files = Array.isArray(c.files) ? c.files : [];
@@ -490,7 +612,7 @@ function commitDependencyEdges({ self, declaredPaths, commits } = {}) {
     if (hit.length === 0) continue;
     for (const n of refsIn(c.message)) {
       if (self && n === self) continue;
-      const e = byIssue.get(n) || (directoryOnly ? { dependsOn: n, paths: [], commits: [], directoryOnly: true } : { dependsOn: n, paths: [], commits: [] });
+      const e = byIssue.get(n) || { dependsOn: n, paths: [], commits: [], ...marker };
       for (const p of hit) if (!e.paths.includes(p)) e.paths.push(p);
       if (!e.commits.includes(c.sha)) e.commits.push(c.sha);
       byIssue.set(n, e);
@@ -543,14 +665,40 @@ function readUnmergedRefCommits({ git, defaultRef } = {}) {
  * not already declare (`offer`). Fails open: a git failure yields no edge and
  * names the error — a missing edge is the state before #4199, never a false one.
  *
- * @param {{self: number, body: string, git: Function, defaultRef?: string}} input
- * @returns {{ok: boolean, edges: Array, offer: Array, declaredPaths: string[],
- *   defaultRef: ?string, warnings: string[], error: ?string}}
+ * Byproducts (#4267): the declared paths `minimize-byproducts.js` reports for
+ * B's other declarations, resolved against the repository's top level (else
+ * the working directory) unless `byproducts` is passed. A `byproductOnly`
+ * edge is never offered.
+ *
+ * Code-complete issues (#4326): an edge to an issue whose code is already
+ * written is never offered — it would serialize work that can run in
+ * parallel. An issue is code complete when every one of its edge commits is
+ * reachable from `HEAD` (the working branch holds its code). Each such edge
+ * stays in `edges` and is named in `excluded` with the reason
+ * `code-complete`, so the omission never looks like an edge that was never
+ * found. Only an edge that would otherwise be offered is checked. A failed
+ * read of `HEAD`'s commits fails open: the edges stay offered and a warning
+ * says why.
+ *
+ * An issue is also code complete when its board status is `in_review` or
+ * `done`, or it is closed. That is read through the injected
+ * `readStatus(n) → { status, state }`, asked only about an edge its commits
+ * did not already exclude; this module reads no board itself, and with no
+ * reader only the commits decide. A reader that throws, or answers with
+ * neither field, fails open: the edge is offered and a warning names the
+ * issue.
+ *
+ * @param {{self: number, body: string, git: Function, defaultRef?: string,
+ *   byproducts?: string[],
+ *   readStatus?: function(number): {status?: ?string, state?: ?string}}} input
+ * @returns {{ok: boolean, edges: Array, offer: Array,
+ *   excluded: Array<{dependsOn: number, reason: 'code-complete', detail: string}>,
+ *   declaredPaths: string[], defaultRef: ?string, warnings: string[], error: ?string}}
  */
-function deriveDependencyEdges({ self, body, git, defaultRef } = {}) {
+function deriveDependencyEdges({ self, body, git, defaultRef, byproducts, readStatus } = {}) {
   const { parseDeclaredScope } = require('../scope-drift-check.js');
   const declaredPaths = parseDeclaredScope(typeof body === 'string' ? body : '').authoredPaths || [];
-  const result = { ok: true, edges: [], offer: [], declaredPaths, defaultRef: null, warnings: [], error: null };
+  const result = { ok: true, edges: [], offer: [], excluded: [], declaredPaths, defaultRef: null, warnings: [], error: null };
   if (declaredPaths.length === 0) {
     result.warnings.push(`#${self}: no Files to modify declared, so no edge can be derived from commits.`);
     return result;
@@ -562,10 +710,138 @@ function deriveDependencyEdges({ self, body, git, defaultRef } = {}) {
     result.error = read.error;
     return result;
   }
-  result.edges = commitDependencyEdges({ self, declaredPaths, commits: read.commits });
+  const generated = Array.isArray(byproducts) ? byproducts : declaredByproducts(declaredPaths, repoRoot(git));
+  result.edges = commitDependencyEdges({ self, declaredPaths, commits: read.commits, byproducts: generated });
   const named = parseDependsOn(body, { self }).edges;
-  result.offer = result.edges.filter((e) => !named.includes(e.dependsOn));
+  const candidates = result.edges.filter((e) => !e.byproductOnly && !named.includes(e.dependsOn));
+  if (candidates.length === 0) return result;
+  const inHead = readHeadCommits({ git, defaultRef: read.defaultRef });
+  if (!inHead.ok) result.warnings.push(`#${self}: ${inHead.error}, so no edge is excluded as code-complete by its commits.`);
+  for (const e of candidates) {
+    let detail = inHead.ok && e.commits.every((sha) => inHead.commits.has(sha)) ? DETAIL_REACHABLE : null;
+    if (!detail && typeof readStatus === 'function') {
+      try {
+        detail = completeStatusDetail(readStatus(e.dependsOn));
+      } catch (err) {
+        result.warnings.push(`#${e.dependsOn}: status unreadable (${failureDetail(err, 'no reason given')}) — still offered as a dependency of #${self}.`);
+      }
+    }
+    if (detail) result.excluded.push({ dependsOn: e.dependsOn, reason: CODE_COMPLETE, detail });
+    else result.offer.push(e);
+  }
   return result;
+}
+
+/** The reason an edge is kept out of the offer (#4326). */
+const CODE_COMPLETE = 'code-complete';
+const DETAIL_REACHABLE = 'every edge commit is reachable from HEAD';
+
+/** Board statuses at which an issue's code is written (#4326). */
+const COMPLETE_STATUSES = ['in_review', 'done'];
+
+/** What a failed call said: its stderr when it has one, else its message. */
+function failureDetail(e, fallback) {
+  return (e && ((e.stderr && String(e.stderr).trim()) || e.message)) || fallback;
+}
+
+/**
+ * Why a status answer makes its issue code complete, or null when it does
+ * not (#4326): the issue is closed, or its board status is `in_review` or
+ * `done` — read as the board prints it (`In review`) or as `gh pmu` takes it
+ * (`in_review`). An answer carrying neither a status nor a state says nothing
+ * about the issue, so it throws: the caller reports it and keeps the edge.
+ *
+ * @param {?{status?: ?string, state?: ?string}} answer
+ * @returns {?string}
+ */
+function completeStatusDetail(answer) {
+  const status = answer && typeof answer.status === 'string' ? answer.status.trim().toLowerCase().replace(/[\s-]+/g, '_') : null;
+  const state = answer && typeof answer.state === 'string' ? answer.state.trim().toLowerCase() : null;
+  if (!status && !state) throw new Error('the answer carries no status and no state');
+  if (state === 'closed') return 'closed';
+  return COMPLETE_STATUSES.includes(status) ? `status ${status}` : null;
+}
+
+// gh.js ships only with enableGitHubWorkflow and this script ships without it,
+// so the implementer guard (#4090) is loaded at call time and skipped where
+// gh.js is absent — as branch-sync-check.js does. The one call guarded here is
+// a read, which the guard passes; it is routed so a later gh call cannot skip it.
+function guardGhArgs(args, opts) {
+  let guard;
+  try { guard = require('./gh.js').guardGhArgs; } catch (err) { if (err && err.code === 'MODULE_NOT_FOUND') return; throw err; }
+  guard(args, opts);
+}
+
+/** Upper bound on one status read from the CLI: /review-issue waits on each (#4326). */
+const STATUS_TIMEOUT_MS = 15000;
+
+/**
+ * One issue's board status and open/closed state, as `gh pmu view <N>
+ * --json=status,state` prints them (#4326) — the CLI's status reader. Throws
+ * when gh fails or prints something else; deriveDependencyEdges turns that
+ * into a warning and keeps the edge. `gh` is run directly, never through
+ * `gh.js`, which ships only where `enableGitHubWorkflow` is on.
+ *
+ * @param {number} n
+ * @param {{exec?: function(string, string[], Object): string}} [opts]
+ * @returns {{status: ?string, state: ?string}}
+ */
+function readIssueStatus(n, { exec = require('child_process').execFileSync } = {}) {
+  const args = ['pmu', 'view', String(n), '--json=status,state'];
+  let raw;
+  try {
+    guardGhArgs(args, { spawnFns: [exec], source: 'depends-on.js' });
+    raw = exec('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: STATUS_TIMEOUT_MS });
+  } catch (e) {
+    throw new Error(failureDetail(e, 'gh failed'));
+  }
+  const parsed = JSON.parse(String(raw));
+  return { status: parsed && parsed.status != null ? parsed.status : null, state: parsed && parsed.state != null ? parsed.state : null };
+}
+
+/**
+ * The commits `HEAD` holds that the default branch does not (#4326): the set
+ * an edge's commits are looked up in. Every edge commit is outside the
+ * default branch, so one in this set is on the working branch already.
+ *
+ * @param {{git: Function, defaultRef: string}} input
+ * @returns {{ok: boolean, commits: Set<string>, error: ?string}}
+ */
+function readHeadCommits({ git, defaultRef }) {
+  try {
+    const out = String(git(['rev-list', 'HEAD', '--not', defaultRef]));
+    return { ok: true, commits: new Set(out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)), error: null };
+  } catch (e) {
+    return { ok: false, commits: new Set(), error: `cannot read the commits HEAD holds (${failureDetail(e, 'git failed')})` };
+  }
+}
+
+/** The repository's top level as git reports it, else the working directory. */
+function repoRoot(git) {
+  try {
+    const top = String(git(['rev-parse', '--show-toplevel'])).trim();
+    if (top) return top;
+  } catch (_e) { /* not a work tree, or git failed */ }
+  return process.cwd();
+}
+
+/**
+ * The declared paths that are a minimize byproduct of another declared path
+ * (#4267). Each declaration is resolved alone: `resolveByproducts` leaves out
+ * any path already in its input, so resolving the whole set would hide the
+ * very records file B declares beside its source.
+ *
+ * @param {string[]} declaredPaths
+ * @param {string} root
+ * @returns {string[]}
+ */
+function declaredByproducts(declaredPaths, root) {
+  const { resolveByproducts } = require('./minimize-byproducts.js');
+  const reported = new Set();
+  for (const p of declaredPaths) {
+    for (const b of resolveByproducts([slashPath(p)], { root })) reported.add(b);
+  }
+  return declaredPaths.filter((p) => reported.has(slashPath(p)));
 }
 
 /** The line `/review-issue` offers for a set of edges. */
@@ -622,7 +898,8 @@ function applyDependsOn(body, numbers) {
 /** Upper bound on one git call from the CLI: /review-issue waits on it (#4199 review). */
 const GIT_TIMEOUT_MS = 30000;
 
-const USAGE = 'usage: depends-on.js commit-edges --issue <N> [--default-ref <ref>]   (issue body on stdin)\n'
+const USAGE = 'usage: depends-on.js commit-edges --issue <N> [--default-ref <ref>] [--no-status]   (issue body on stdin;\n'
+  + '                                 --no-status skips the board status read: only commits decide what is code complete)\n'
   + '       depends-on.js apply --add <N>[,<N>...]                          (issue body on stdin; new body on stdout)';
 
 function argValue(argv, flag) {
@@ -630,13 +907,16 @@ function argValue(argv, flag) {
   return i >= 0 && i + 1 < argv.length ? argv[i + 1] : null;
 }
 
-function main(argv = process.argv.slice(2), { stdin = () => require('fs').readFileSync(0, 'utf8'), out = process.stdout, err = process.stderr, git } = {}) {
+function main(argv = process.argv.slice(2), { stdin = () => require('fs').readFileSync(0, 'utf8'), out = process.stdout, err = process.stderr, git, readStatus = readIssueStatus } = {}) {
   const sub = argv[0];
   if (sub === 'commit-edges') {
     const issue = Number(argValue(argv, '--issue'));
     if (!Number.isInteger(issue) || issue <= 0) { err.write(`${USAGE}\n`); return 2; }
     const runGit = git || ((args) => require('child_process').execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1e8, timeout: GIT_TIMEOUT_MS }));
-    const r = deriveDependencyEdges({ self: issue, body: stdin(), git: runGit, defaultRef: argValue(argv, '--default-ref') || undefined });
+    // #4326: the board status of each issue that would be offered is read
+    // here, not in the pure layer; --no-status leaves the commits to decide.
+    const statusReader = argv.includes('--no-status') ? undefined : (n) => readStatus(n);
+    const r = deriveDependencyEdges({ self: issue, body: stdin(), git: runGit, defaultRef: argValue(argv, '--default-ref') || undefined, readStatus: statusReader });
     const line = r.offer.length > 0 ? formatDependsOnLine(r.offer.map((e) => e.dependsOn)) : null;
     out.write(`${JSON.stringify({ ...r, line }, null, 2)}\n`);
     return 0;
@@ -663,16 +943,20 @@ module.exports = {
   buildGraph,
   orderingEdges,
   proseEdges,
+  softEdge,
   addSoftEdges,
   commitDependencyEdges,
   resolveDefaultRef,
   readUnmergedRefCommits,
   deriveDependencyEdges,
+  readIssueStatus,
+  STATUS_TIMEOUT_MS,
   formatDependsOnLine,
   applyDependsOn,
   isDependencyLine,
   matchDependencyLine,
   isIssueDependencyValue,
+  stripNotes,
   GIT_TIMEOUT_MS,
   main,
 };

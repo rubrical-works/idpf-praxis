@@ -32,7 +32,7 @@
         {
           "id": "severity-proportionate",
           "name": "Severity proportionate to impact",
-          "autoCheck": "Re-read .claude/metadata/bug-priority-rubric.json from disk. Match the bug's stated impact (Description, Actual Behavior, Scope, Deployment Impact) against each class's description and signals, apply the rubric's precedence (highest matching priority wins; no match → fallback), and compare the result to the issue's board priority. Evidence names the matched class id, the rubric priority and the current priority. Mismatch → ⚠️ naming the rubric priority, which /resolve-review proposes (#2992)",
+          "autoCheck": "Re-read .claude/metadata/priority-rubric.json from disk. Match the bug's stated impact (Description, Actual Behavior, Scope, Deployment Impact) against each class's description and signals, apply the rubric's precedence (the matching priority earliest on the board's priority scale wins; no match → fallback), and compare the result to the issue's board priority. Evidence names the matched class id, the rubric priority and the current priority. Mismatch → ⚠️ naming the rubric priority, which /resolve-review proposes (#2992)",
           "alwaysAsk": {
             "reason": "A change here moves the board priority, which orders the user's work."
           }

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
+ * @framework-script 0.128.0
  *
  * The pre-push test run (#3973): the tests covering every file a push would
  * publish, run locally before the push. One implementation for `/done` Step 0
@@ -26,15 +26,24 @@
  * against. A failing run carries the tail of its output so the caller can name
  * each failing test; this helper parses no runner's output.
  *
+ * REUSE (#4316). Given the issue set and the last `/work` end-of-run sweep
+ * verdict (`--issues`, `--sweep-verdict`), a run is skipped when that verdict
+ * `passed`, covers every issue in the set, was taken over `range.head`'s tree,
+ * and records each of the run's suites as run unnarrowed (`full`) with the
+ * identical command. Skipped runs are listed in `reused`; `reused` is the
+ * verdict only when every swept run was. A reuse is trusted, not verified
+ * (`sweepReuse.verified: false`). Absent either flag, every suite runs.
+ *
  * NEVER THROWS for an expected outcome. Node built-ins and relative
  * `shared/lib` requires only (runtime dependency contract,
  * `04-deployment-awareness.md`).
  *
- * CLI: `node pre-push-tests.js [--root <dir>]` prints one JSON envelope and
- * exits 1 when it blocks, 0 otherwise.
+ * CLI: `node pre-push-tests.js [--root <dir>] [--issues <N,...> --sweep-verdict <file>]`
+ * prints one JSON envelope and exits 1 when it blocks, 0 otherwise.
  */
 
 const { spawnSync } = require('child_process');
+const fs = require('fs');
 const path = require('path');
 const testRunner = require('./test-runner.js');
 
@@ -168,17 +177,62 @@ function throwingExec(exec) {
   };
 }
 
+const REUSE_NOTE = 'The sweep verdict is read from a tracker comment anyone with write access can post, with no signature: a reused suite is trusted, not verified.';
+
+/**
+ * Whether the last `/work` end-of-run sweep verdict may stand in for this
+ * push's suite runs (#4316). Eligible only when it `passed`, covers every
+ * issue in `issues`, and its tree is `headTree` — any HEAD move (a rebase, a
+ * peer commit, a fix) changes the tree and re-runs. Which suites are then
+ * reused is decided per suite in runPrePushTests. Pure.
+ * @param {{sweep?: object|null, issues?: number[]|null, headTree?: string|null}} input
+ * @returns {{eligible: boolean, reason: string, tree: string|null, suites: object[], verified: false, note: string}}
+ */
+function sweepReuse({ sweep = null, issues = null, headTree = null } = {}) {
+  const tree = sweep && typeof sweep.tree === 'string' ? sweep.tree.toLowerCase() : null;
+  const out = (eligible, reason) => ({
+    eligible, reason, tree, suites: eligible ? sweep.suites : [], verified: false, note: REUSE_NOTE,
+  });
+  if (!sweep || !Array.isArray(issues) || issues.length === 0) return out(false, 'no-input');
+  if (sweep.verdict !== 'passed') return out(false, 'verdict-not-passed');
+  const covered = Array.isArray(sweep.issues) ? sweep.issues.map(Number) : [];
+  if (!issues.every((n) => covered.includes(n))) return out(false, 'issues-not-covered');
+  // A marker that predates #4316 records neither.
+  if (!tree) return out(false, 'no-tree');
+  if (!Array.isArray(sweep.suites) || sweep.suites.length === 0) return out(false, 'no-suites');
+  if (!headTree) return out(false, 'tree-unknown');
+  if (tree !== String(headTree).toLowerCase()) return out(false, 'tree-differs');
+  return out(true, 'tree-matches');
+}
+
+/**
+ * The plan run a passing sweep already covered (#4316), or null: the run is
+ * unnarrowed (`full`) here, and every suite it carries is recorded by the
+ * sweep as run unnarrowed with exactly this `full`-phase command. A suite the
+ * sweep ran by selection is never reused — the sweep selected over the
+ * processed issues' changes, this run over the unpushed range.
+ */
+function reusedBy(run, reuse) {
+  if (!reuse || !reuse.eligible || !run.selection || run.selection.mode !== 'full') return null;
+  const full = run.phases.find((p) => p.phase === 'full');
+  if (!full) return null;
+  const suiteIds = run.suiteIds || [run.suiteId];
+  const covered = suiteIds.every((id) => reuse.suites.some((s) => s && s.id === id && s.mode === 'full' && s.command === full.command));
+  return covered ? { suiteIds, command: full.command, selection: run.selection.report } : null;
+}
+
 /**
  * Run the tests covering `files` and decide whether the push may proceed.
- * @returns {{verdict: 'pass'|'partial'|'fail'|'stop'|'untested'|'nothing-to-test',
- *            blocks: boolean, source?: string, reason?: string, runs: object[],
+ * `reuse` (#4316) is sweepReuse()'s answer; absent, every suite runs.
+ * @returns {{verdict: 'pass'|'reused'|'partial'|'fail'|'stop'|'untested'|'nothing-to-test',
+ *            blocks: boolean, source?: string, reason?: string, runs: object[], reused: object[],
  *            failed: object[], notAPass: object[], untestedFiles: string[],
  *            manualOnly: string[], skipped: string[], warnings: string[]}}
  */
 function runPrePushTests({
-  root = process.cwd(), files = [], resolve = testRunner.resolveSuites, exec = defaultExec, platform = process.platform,
+  root = process.cwd(), files = [], resolve = testRunner.resolveSuites, exec = defaultExec, platform = process.platform, reuse = null,
 } = {}) {
-  const base = { runs: [], failed: [], notAPass: [], untestedFiles: [], manualOnly: [], skipped: [], warnings: [] };
+  const base = { runs: [], reused: [], failed: [], notAPass: [], untestedFiles: [], manualOnly: [], skipped: [], warnings: [] };
   if (files.length === 0) return { ...base, verdict: 'nothing-to-test', blocks: false };
 
   const resolved = resolve(root);
@@ -206,8 +260,11 @@ function runPrePushTests({
   });
 
   const runs = [];
+  const reused = [];
   const failed = [];
   for (const run of plan.runs) {
+    const covered = reusedBy(run, reuse);
+    if (covered) { reused.push(covered); continue; }
     const suiteIds = run.suiteIds || [run.suiteId];
     let outcome = { verdict: 'passed' };
     const phases = [];
@@ -240,6 +297,8 @@ function runPrePushTests({
   let reason;
   if (failed.length) verdict = 'fail';
   else if (notAPass.length) verdict = 'partial';
+  // #4316: every swept suite was covered by the passing sweep, so none ran.
+  else if (runs.length === 0 && reused.length > 0) verdict = 'reused';
   else if (runs.length === 0) {
     verdict = 'untested';
     const notSwept = [...(plan.skipped || []), ...(plan.manualOnly || [])];
@@ -253,6 +312,7 @@ function runPrePushTests({
     ...(reason ? { reason } : {}),
     blocks: verdict === 'fail',
     runs,
+    reused,
     failed,
     notAPass,
     untestedFiles: verdict === 'untested' ? [...files] : [],
@@ -266,22 +326,57 @@ function runPrePushTests({
  * Resolve the range and run the tests; the envelope and the exit code.
  * @returns {{exitCode: 0|1, envelope: object}}
  */
-function cli({ argv = [], root, git, resolve, exec, platform } = {}) {
-  const i = argv.indexOf('--root');
-  const dir = i >= 0 && argv[i + 1] ? argv[i + 1] : (root || process.cwd());
-  const range = resolvePushRange({ root: dir, git: git || defaultGit(dir) });
+function cli({ argv = [], root, git, resolve, exec, platform, readFile = (p) => fs.readFileSync(p, 'utf8') } = {}) {
+  const flag = (name) => {
+    const i = argv.indexOf(name);
+    return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : null;
+  };
+  const dir = flag('--root') || root || process.cwd();
+  const runGit = git || defaultGit(dir);
+  const range = resolvePushRange({ root: dir, git: runGit });
   if (!range.ok) {
     return { exitCode: 1, envelope: { ok: false, verdict: 'stop', blocks: true, reason: range.reason, range: null } };
   }
-  const result = runPrePushTests({ root: dir, files: range.files, resolve, exec, platform });
+  const reuse = reuseFromArgs({ issuesArg: flag('--issues'), verdictArg: flag('--sweep-verdict'), dir, head: range.head, git: runGit, readFile });
+  const result = runPrePushTests({ root: dir, files: range.files, resolve, exec, platform, reuse });
   return {
     exitCode: result.blocks ? 1 : 0,
-    envelope: { ok: true, range: { source: range.source, base: range.base, head: range.head, files: range.files }, ...result },
+    envelope: { ok: true, range: { source: range.source, base: range.base, head: range.head, files: range.files }, ...result, sweepReuse: summarizeReuse(reuse) },
   };
 }
 
+/**
+ * sweepReuse() from the CLI's `--issues <N,...>` and `--sweep-verdict <file>`
+ * (the `sweep` object push-ride-alongs.js returns, which /done writes to a
+ * scratch file). Absent either, `no-input`; an unreadable file, or a head
+ * whose tree git cannot name, is never eligible. This helper reads no tracker.
+ */
+function reuseFromArgs({ issuesArg, verdictArg, dir, head, git, readFile }) {
+  const issues = issuesArg ? issuesArg.split(',').map((s) => Number(s.trim().replace(/^#/, ''))).filter((n) => Number.isInteger(n) && n > 0) : null;
+  if (!verdictArg || !issues || issues.length === 0) return sweepReuse({});
+  // /done writes the file in the project root; a path outside it is not read.
+  const file = containedCwd(dir, verdictArg);
+  if (file === null) return { ...sweepReuse({}), reason: 'verdict-outside-root' };
+  let sweep;
+  try {
+    sweep = JSON.parse(readFile(file));
+  } catch (e) {
+    return { ...sweepReuse({}), reason: 'verdict-unreadable', error: String((e && e.message) || e).split('\n')[0] };
+  }
+  const t = git(['rev-parse', `${head}^{tree}`]);
+  const headTree = t.status === 0 && t.stdout.trim() ? t.stdout.trim() : null;
+  return sweepReuse({ sweep, issues, headTree });
+}
+
+/** The envelope's `sweepReuse`: the decision, without the marker's suite list. */
+function summarizeReuse(reuse) {
+  const rest = { ...reuse };
+  delete rest.suites;
+  return rest;
+}
+
 module.exports = {
-  resolvePushRange, runPrePushTests, cli, containedCwd, defaultExec,
+  resolvePushRange, runPrePushTests, sweepReuse, cli, containedCwd, defaultExec,
   OUTPUT_TAIL_LINES, FAILURE_LINES_MAX, DEFAULT_BRANCH_REFS, GIT_TIMEOUT_MS, SUITE_TIMEOUT_MS,
 };
 

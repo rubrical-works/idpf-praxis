@@ -1,5 +1,5 @@
 ---
-version: "v0.127.0"
+version: "v0.128.0"
 description: Add a story to an epic with charter compliance checks, using the IDPF framework.
 argument-hint: "[epic-number] (e.g., 42 or #42) [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -200,11 +200,9 @@ Mark unresolved criteria with the Step 3a line rather than dropping them.
 ```
 **Step 5: Commit**
 ```bash
-git add PRD/{name}/Test-Plan-{name}.md
-git commit -m "docs: add test cases for Story #{story_num}
-
-Refs #{epic_num}"
+node .claude/scripts/shared/commit-artifacts.js --issue $epic_num --paths "PRD/{name}/Test-Plan-{name}.md" --message "docs: add test cases for Story #{story_num}"
 ```
+The helper (#4311) stages the named path only, commits as `Refs #{epic_num} — …`, never writes a closing keyword. JSON `status`: `committed`/`noop` → continue; `failed` or `refused` → report its `error` and continue — never roll back the test plan write; it stays on disk uncommitted.
 ## Phase 5: Update PRD Tracker (if applicable)
 **Step 1: Check for PRD Tracker reference in epic**
 ```bash
@@ -269,14 +267,9 @@ Added via \`/add-story\`"
 ```
 **Step 6: Commit PRD document changes** (if updated)
 ```bash
-git add "{prd_file}"
-git commit -m "docs: add Story {Epic}.{N} to PRD
-
-Story #{story_num}: {Story Title}
-Epic: #{epic_num}
-
-Refs #{prd_num}"
+node .claude/scripts/shared/commit-artifacts.js --issue $prd_num --paths "$prd_file" --message "docs: add Story {Epic}.{N} to PRD (Story #{story_num}: {Story Title}, epic #{epic_num})"
 ```
+The helper (#4311) stages the named path only, commits as `Refs #{prd_num} — …`, never writes a closing keyword. JSON `status`: `committed`/`noop` → continue; `failed` or `refused` → report its `error` and continue — never roll back the PRD document write; it stays on disk uncommitted.
 ## Phase 6: Report Completion
 ```
 Story created: #{story_num}

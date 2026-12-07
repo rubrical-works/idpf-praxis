@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
+ * @framework-script 0.128.0
  * select-related-tests.js — a generic Jest `sweepSelect` selector (#4181).
  *
  * Given the files a change touched, asks the project's own Jest which test

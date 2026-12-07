@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
+ * @framework-script 0.128.0
  * @description Interactive issue-to-branch assignment. Lists unassigned issues and open branches, supports direct assignment via arguments, and --add-ready flag for bulk-assigning all unassigned 'ready' status issues to the current branch. Used by /assign-branch command.
  * @checksum sha256:placeholder
  *
@@ -844,10 +844,13 @@ function isSingleChildAlreadyLinked(output, issueNumber, tracker) {
  * printed, decides before the substring test can misread a title. Only output
  * carrying none of these falls back to the exit status and the substring test.
  *
- * A failed call whose stderr carries only gh retry warnings, or that timed
- * out, leaves the outcome unknown (#4229): the tracker's sub-issue list then
- * decides, as in linkBatchToTracker. Any other stderr is the reason, minus
- * the retry-warning lines.
+ * A call that reports no outcome is classified as in linkBatchToTracker
+ * (#4229, #4240, #4328): a failed call with no per-child line, or an exit 0
+ * that printed nothing, leaves the outcome unknown, and one read of the
+ * tracker's sub-issue list decides it. The reason is unreportedReason's: the
+ * stderr minus gh's retry-warning lines, else `exit N`, the timeout or `no
+ * result reported`. A sub-issue-limit refusal is the limit with no read, and
+ * printed success output is linked with no read.
  * @param {number} [timeoutMs=DEFAULT_TIMEOUT_MS] - bound on the spawn (#4091)
  * @param {{readTimeoutMs?: function(): number}} [options] - bound on the list
  *   read, taken when it starts; defaults to DEFAULT_TIMEOUT_MS
@@ -870,8 +873,8 @@ function linkOneToTracker(issueNumber, tracker, timeoutMs = DEFAULT_TIMEOUT_MS, 
                     console.log(`    ⚠ Failed to link #${issueNumber} to tracker #${tracker}: ${reason}`);
                     return resolve({ result: 'failed', reason });
                 };
-                const linked = () => {
-                    console.log(`    ↳ Linked #${issueNumber} to tracker #${tracker}`);
+                const linked = (how = '') => {
+                    console.log(`    ↳ Linked #${issueNumber} to tracker #${tracker}${how}`);
                     return resolve({ result: 'linked' });
                 };
                 const line = parseSubAddBatchOutput(stdout).get(Number(issueNumber));
@@ -882,17 +885,19 @@ function linkOneToTracker(issueNumber, tracker, timeoutMs = DEFAULT_TIMEOUT_MS, 
                 }
                 if (line && line.result === 'failed') return fail(line.detail);
                 if (line && line.result === 'linked') return linked();
-                if (err) {
-                    const cleaned = stripRetryWarnings(stderr);
-                    if (cleaned) return fail(cleaned);
-                    if (!subAddTimedOut(err, timeoutMs) && !String(stderr || '').trim()) {
-                        return fail(stripRetryWarnings(err.message) || 'unknown error');
-                    }
+                // #4240, #4328: no per-child line, and the call failed or
+                // printed nothing — the outcome is unreported, and the
+                // tracker's list decides it, as in linkBatchToTracker. A
+                // stderr reason does not show the link did not land; only
+                // the sub-issue limit is decided without the read.
+                const fromTracker = () => {
                     const reason = unreportedReason(err, stderr, timeoutMs);
+                    if (subIssueLimitIn(reason)) return fail(reason);
                     return classifyFromTracker([issueNumber], tracker, reason, readTimeoutMs())
-                        .then(found => (found.linked.length > 0 ? linked() : fail(found.failed[issueNumber])));
-                }
+                        .then(found => (found.linked.length > 0 ? linked(' (read from its sub-issues)') : fail(found.failed[issueNumber])));
+                };
                 const output = (stdout || '').trim();
+                if (err || !output) return fromTracker();
                 if (output.includes('already') && (output.includes('parent') || output.includes('sub-issue'))) {
                     console.log(`    ⚠ #${issueNumber} already has a parent — skipped`);
                     return resolve({ result: 'failed', reason: output });

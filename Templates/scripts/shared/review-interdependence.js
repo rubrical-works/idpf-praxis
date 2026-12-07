@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
+ * @framework-script 0.128.0
  * @description Analyze interdependence between multiple issues.
  * Detects overlap, ordering dependencies, conflicts, and shared criteria
  * using config-driven evaluation dimensions.
@@ -21,7 +21,7 @@ const { parseDeclaredScope, matchesAny } = require('./scope-drift-check.js');
 const { loadConcurrency } = require('./lib/derived-artifacts.js');
 const { resolveIssueType } = require('./lib/issue-type.js');
 // The **Depends on:** parser /work orders by (#3128), reused for Step 3a (#4004).
-const { parseDependsOn, orderingEdges, proseEdges, addSoftEdges } = require('./lib/depends-on.js');
+const { parseDependsOn, orderingEdges, proseEdges, softEdge, addSoftEdges } = require('./lib/depends-on.js');
 
 const CONFIG_PATH = path.resolve(__dirname, '../../metadata/review-interdependence.json');
 
@@ -571,8 +571,9 @@ function detectDeclaredDependencies(issues, config) {
   const unreadable = [];
   // #4278: ordering reads the edges /work orders by (topo-order.js): the
   // list's edges, a malformed entry led by a member (orderingEdges), and a
-  // member named only in the prose after the list (proseEdges) unless that
-  // would close a cycle (addSoftEdges). The entries stay in `unreadable`.
+  // member named only in the prose after the list (proseEdges), in the
+  // direction its sentence states, unless that would close a cycle
+  // (addSoftEdges). The entries stay in `unreadable`.
   const edges = {};
   const listed = {};
   const soft = [];
@@ -586,17 +587,25 @@ function detectDeclaredDependencies(issues, config) {
     }
     listed[issue.number] = parsed.edges;
     edges[issue.number] = orderingEdges(parsed, issue.number).filter(n => members.has(n));
-    soft.push([issue.number, proseEdges(parsed).filter(n => members.has(n))]);
+    soft.push([issue.number, proseEdges(parsed).filter(([t]) => members.has(t))]);
   }
   const hard = Object.fromEntries(Object.entries(edges).map(([n, deps]) => [n, [...deps]]));
+  // #4285: a prose edge runs the way its sentence states; a reverse one
+  // (`#C depends on this issue`) has the named member wait on this one.
+  const reverseFrom = new Set();
+  for (const [n, targets] of soft) {
+    for (const [t, direction] of targets) if (direction === 'reverse') reverseFrom.add(`${t}<${n}`);
+  }
   // A prose edge skipped because it would close a cycle is said, as /work
   // warns it (addSoftEdges returns one warning per skip): its unreadable
   // entry names why it orders nothing.
   if (addSoftEdges(edges, soft).length > 0) {
     for (const [n, targets] of soft) {
-      for (const t of targets.filter(d => !edges[n].includes(d))) {
+      for (const [t, direction] of targets) {
+        const [waiter, waitedOn] = softEdge(n, t, direction);
+        if (edges[waiter].includes(waitedOn)) continue;
         const u = unreadable.find(x => x.issue === n && x.entry === `#${t}` && x.reason === 'named only in prose');
-        if (u) u.reason = `named only in prose — ordering #${n} after it would form a cycle, so it is not applied`;
+        if (u) u.reason = `named only in prose — ordering #${waiter} after #${waitedOn} would form a cycle, so it is not applied`;
       }
     }
   }
@@ -606,7 +615,9 @@ function detectDeclaredDependencies(issues, config) {
         ? `declares **Depends on:** #${dep}`
         : hard[issue.number].includes(dep)
           ? `declares **Depends on:** #${dep} in an unreadable entry`
-          : `names #${dep} in the prose of its **Depends on:** line`;
+          : reverseFrom.has(`${issue.number}<${dep}`)
+            ? `is named in #${dep}'s **Depends on:** prose as depending on it`
+            : `names #${dep} in the prose of its **Depends on:** line`;
       findings.push({
         dimension: 'ordering',
         source: 'declared',

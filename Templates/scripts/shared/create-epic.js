@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
+ * @framework-script 0.128.0
  * @description Shared epic-creation helper (#2408). Used by /add-story and
  * /split-story to create epics through a single, testable code path. Returns
  * the standard JSON envelope { ok, epicNumber, labelsVerified, branchAssigned,
@@ -18,8 +18,11 @@
  *
  * CLI:
  *   node create-epic.js --theme "<text>" [--source-issue N]
- *                       [--priority p0|p1|p2] [--assignee <login>]
+ *                       [--priority <p>] [--assignee <login>]
  *                       [--assign-branch] [--schema]
+ *
+ *   <p> is a level on the board's priority scale (.gh-pmu.json
+ *   fields.priority.values); omitted → the rubric's enhancementDefault.
  *
  * Output: JSON envelope on stdout. Exit 0 when ok, 1 on hard failure
  * (createIssue threw or post-create label check failed).
@@ -36,7 +39,9 @@ const { guardGhArgs } = require('./lib/gh.js');
 // No configuration file is consulted (see lib/gh-pmu-config.js).
 const { resolveAssignee, DEFAULT_ASSIGNEE } = require('./lib/gh-pmu-config.js');
 
-const VALID_PRIORITIES = ['p0', 'p1', 'p2'];
+// #4342: the priority scale is the board's (.gh-pmu.json), and the default is
+// the rubric's enhancementDefault setting — no literal list or level here.
+const { readRubricSettings, readPriorityScale } = require('./lib/priority-scale.js');
 /** Characters of `gh pmu create` output quoted in an unparseable-output error (#3672). */
 const RAW_OUTPUT_LIMIT = 500;
 
@@ -52,11 +57,15 @@ const ENVELOPE_SCHEMA = {
 
 // ─── Argument Parsing ───────────────────────────────────────
 
-function parseArgs(argv) {
+/**
+ * @param {string[]} argv
+ * @param {{projectDir?: string}} [opts] Where .gh-pmu.json is read; defaults to the working directory.
+ */
+function parseArgs(argv, { projectDir = process.cwd() } = {}) {
   const out = {
     theme: null,
     sourceIssue: null,
-    priority: 'p2',
+    priority: null,
     assignee: undefined,
     assignBranch: false,
     schema: false
@@ -77,11 +86,7 @@ function parseArgs(argv) {
       }
       out.sourceIssue = n;
     } else if (a === '--priority' && i + 1 < argv.length) {
-      const p = argv[++i];
-      if (!VALID_PRIORITIES.includes(p)) {
-        return { error: `Invalid --priority "${p}" (must be one of ${VALID_PRIORITIES.join(', ')}).` };
-      }
-      out.priority = p;
+      out.priority = argv[++i];
     } else if (a === '--assignee' && i + 1 < argv.length) {
       out.assignee = argv[++i];
     } else if (a === '--assign-branch') {
@@ -91,6 +96,27 @@ function parseArgs(argv) {
   if (out.schema) return out;
   if (out.theme === null || out.theme === '') {
     return { error: 'Missing or empty --theme <text> argument.' };
+  }
+  // An explicit --priority is checked for board membership only, as
+  // file-issue.js checks an entry; the rubric is read only when its
+  // enhancementDefault is needed, so a board narrower than the rubric's levels
+  // does not refuse a priority it declares.
+  if (out.priority === null) {
+    try {
+      out.priority = readRubricSettings(projectDir).enhancementDefault;
+    } catch (err) {
+      return { error: `Cannot resolve the default priority: ${err.message}` };
+    }
+    return out;
+  }
+  let scale;
+  try {
+    scale = readPriorityScale(projectDir);
+  } catch (err) {
+    return { error: `Cannot resolve the priority scale: ${err.message}` };
+  }
+  if (!scale.includes(out.priority)) {
+    return { error: `Invalid --priority "${out.priority}" (must be one of the board's ${scale.join(', ')}).` };
   }
   return out;
 }
@@ -159,7 +185,15 @@ function run(args, deps) {
   let branch = null;
 
   const theme = args.theme;
-  const priority = args.priority || 'p2';
+  let priority = args.priority;
+  if (!priority) {
+    try {
+      priority = readRubricSettings().enhancementDefault;
+    } catch (e) {
+      errors.push(`Cannot resolve the default priority: ${e.message}`);
+      return { ok: false, epicNumber, labelsVerified, branchAssigned, branch, errors, warnings };
+    }
+  }
 
   // 1. Create issue
   const body = buildEpicBody({ theme, sourceIssue: args.sourceIssue });

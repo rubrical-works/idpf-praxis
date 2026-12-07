@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
+ * @framework-script 0.128.0
  * concurrent-orchestration.js — The parent's step sequence for
  * `/work --concurrent` (#3129, PRD Concurrent-Work Story 1.12)
  *
@@ -77,6 +77,9 @@ const TEARDOWN_CLI = 'node .claude/scripts/shared/lib/worktree-teardown.js';
 const SUITE_REUSE_FLAGS = ' --member-tier1-sha <N>=<its tier1 --out sha256> per member [--clean-merge if no merge conflicted]';
 
 /** How a post-merge step reports the suite reuse (#3774). */
+// #4315: the run-level Step 4f sweep tests the merged tree after the last
+// batch, so a rolling batch's post-merge pass defers its suite runs to it.
+const DEFER_SUITES_NOTE = 'Report outcome.suitesDeferred: under --defer-suites the pass runs no suite — the suites deferred to Step 4f, which tests the merged tree after the last batch — except one whose testing.suites[] entry or named runner configuration this batch changed, which runs here; every mechanical check still runs, and the exclusive and cannot-narrow suites stay with the run-end deferred-suites step.';
 const SUITE_REUSE_NOTE = 'Report outcome.suiteReuse when present: the suites Tier 1 ran were reused, not re-run, over the tree it names; a conflict, a regenerated path or a different tree re-runs them (tier1.suiteReuse.reason), and deferred suites always run.';
 /**
  * A post-merge failure that belongs to a member's worktree (#4094, #4177):
@@ -137,7 +140,7 @@ const NONSTOP_FAILURE_CLASSES = Object.freeze({
     Object.freeze({ id: 'gh-pmu', description: 'A failed gh pmu call: retried once, unchanged; a second failure halts (gh-pmu-retry-failed).' }),
   ]),
   halt: Object.freeze([
-    Object.freeze({ id: 'second-review-gate-fail', description: 'A Step 4g or Merge-Back Review Gate fail after its fix cycles are spent (nonstopFixes.reviewCycles, default 2 — #4117), a failed post-review-fix re-review among them.' }),
+    Object.freeze({ id: 'second-review-gate-fail', description: 'A Step 4g or Merge-Back Review Gate fail after its fix cycles are spent (the top-level reviewCycles, default 2 — #4117, #4340), a failed post-review-fix re-review among them.' }),
     Object.freeze({ id: 'findings-pending', description: 'A Review-State Gate findings-pending verdict: unresolved review findings need /resolve-review, a human decision.' }),
     Object.freeze({ id: 'residual-merge-conflict', description: 'A merge conflict left after the json-merge driver and reconciliation: every worktree is kept for inspection.' }),
     Object.freeze({ id: 'worktree-creation-failed', description: 'A member worktree that could not be created: the run cannot place the member anywhere safe.' }),
@@ -194,7 +197,10 @@ const MEMBER_TEMPLATES = Object.freeze({
   'gate-tier1': `Run \`${GATE_CLI} tier1 --issue {{n}} --branch <#{{n}}'s wt/* branch> --worktree <#{{n}}'s worktree path> --tracker-tip {{tip}} --out .tmp-gate-{{n}}-tier1.json\` — it writes the Tier 1 document itself (#3225); record the sha256 its envelope's out reports, and do not redirect stdout into that file. Exit 1 is a Tier 1 failure: carry it to the outcome step, never merge past it.`,
   'gate-tier2': 'Read every file in .tmp-gate-{{n}}-tier1.json tier2.files, file by file, against #{{n}}\'s acceptance criteria, as tier2.instruction says. Record the read as pass or fail with the file and line of anything no AC asks for; the direct-work exemption never applies.',
   'gate-tier3': `Run \`${GATE_CLI} tier3-plan --issue {{n}} --tracker-tip {{tip}} --branch <#{{n}}'s wt/* branch>\`. tier3.skipped → report tier3.message (Tiers 1–2 still decide). tier3.restamp → record its note and run it after merge-back, before the post-merge pass (#4233): the member's minimize record is the parent's to stamp. Otherwise run \`${GATE_CLI} tree-snapshot --out .tmp-gate-{{n}}-tree-before.txt --clear .tmp-gate-{{n}}-tier3.json\` (it clears an earlier review) and record its sha256, then spawn the reviewer Agent in slot {{slot}} as tier3.request.subagent_type with tier3.request.prompt exactly (not found → tier3.request.onNotFound) — never the implementer's summary. The reviewer writes its own review to .tmp-gate-{{n}}-tier3.json (#3204); never re-word it. \`outcome --post-comment\` posts the comment; write no root file. A change in the running members' \`runPaths\` but this member's review, snapshot or a sibling's gate files fails Tier 3 (#3220); one outside is reported as \`external\`, not failed.`,
-  'gate-outcome': `Run \`${GATE_CLI} outcome --issue {{n}} --worktree <#{{n}}'s worktree path> --branch <#{{n}}'s wt/* branch> --tier1 .tmp-gate-{{n}}-tier1.json --tier1-sha <sha256 from #{{n}}'s tier1 --out envelope> --tier3 .tmp-gate-{{n}}-tier3.json --tree-before .tmp-gate-{{n}}-tree-before.txt --tree-before-sha <sha256 from #{{n}}'s tree-snapshot envelope>{{siblings}}{{ledger}}{{unswept}}{{nonstop}}{{selection}} --post-comment\` (decideOutcome; \`--no-review\` for the three Tier 3 flags if it was skipped; \`--fix-cycles <send-findings.fixCycle>\` on the re-run). A run ledger worktree spawned or torn down mid-review is tier3.runWorktrees, not a failure; an unledgered \`.tmp-wt-*\` still fails (#3729). action merge → it posted: report posted.url (postError → re-run; never a file); send-findings → SendMessage it to the same implementer (worktree intact), re-run every tier once — one fix cycle; re-review → a reviewer-process failure (#3222), not a fix cycle: when it carries outsideContract (#3226), first report and clear those paths — remove or restore this run's writes; another session's path clears when it settles, never by deleting or reverting it — and never re-snapshot over them; then run \`${GATE_CLI} tree-snapshot --out .tmp-gate-{{n}}-tree-before.txt --clear .tmp-gate-{{n}}-tier3.json\` again, re-spawn the reviewer in slot {{slot}} (same tier3.request.prompt) and re-run this outcome with the new sha and \`--review-retries 1\` (a second halts); scopeRecovery: tier3-plan first, no \`--review-retries\`; halt → print report: the --nonstop halt, worktree kept, never merged. After compaction add \`--resumed\`: the re-run IS the cycle.`,
+  // #4250: --work-root is fixed template text, so the groups and the rolling
+  // step both carry it — outcome counts the member's fix record in the run
+  // root's /work invocation, which is never recorded under a member issue.
+  'gate-outcome': `Run \`${GATE_CLI} outcome --issue {{n}} --work-root <root> --worktree <#{{n}}'s worktree path> --branch <#{{n}}'s wt/* branch> --tier1 .tmp-gate-{{n}}-tier1.json --tier1-sha <sha256 from #{{n}}'s tier1 --out envelope> --tier3 .tmp-gate-{{n}}-tier3.json --tree-before .tmp-gate-{{n}}-tree-before.txt --tree-before-sha <sha256 from #{{n}}'s tree-snapshot envelope> --classifications .tmp-gate-{{n}}-classifications.json --classifications-sha <sha256 from the hash --file .tmp-gate-{{n}}-classifications.json envelope>{{siblings}}{{ledger}}{{unswept}}{{selection}} --post-comment\` (decideOutcome; write the classifications first, as conditional § Step 4g directs (#4340): at or above the rubric's file threshold is filed, the rest logged; \`--no-review\` for the three Tier 3 flags if it was skipped; \`--fix-cycles <send-findings.fixCycle>\` on the re-run). <root>: the issue the run's work-invocation is recorded under — epic or tracker, a selection's tracker, never a member (#4250). A run ledger worktree spawned or torn down mid-review is tier3.runWorktrees, not a failure; an unledgered \`.tmp-wt-*\` still fails (#3729). action merge → it posted: report posted.url (postError → re-run; never a file); send-findings → SendMessage it to the same implementer (worktree intact), re-run every tier once — one fix cycle; re-review → a reviewer-process failure (#3222), not a fix cycle: when it carries outsideContract (#3226), first report and clear those paths — remove or restore this run's writes; another session's path clears when it settles, never by deleting or reverting it — and never re-snapshot over them; then run \`${GATE_CLI} tree-snapshot --out .tmp-gate-{{n}}-tree-before.txt --clear .tmp-gate-{{n}}-tier3.json\` again, re-spawn the reviewer in slot {{slot}} (same tier3.request.prompt) and re-run this outcome with the new sha and \`--review-retries 1\` (a second halts); scopeRecovery: tier3-plan first, no \`--review-retries\`; halt → print report: the --nonstop halt, worktree kept, never merged. After compaction add \`--resumed\`: the re-run IS the cycle.`,
   // #3774: a group's post-merge pass (#3141), one template for every group.
   // {{state}} and {{unswept}} are pre-rendered flags; {{members}} the --member list.
   'post-merge-pass': `Run \`${GATE_CLI} group-tier1{{state}} --base <tip recorded at group {{group}} start> {{members}} --group {{group}}{{unswept}}{{selection}} --epic <root>{{ledger}} [--own <the regenerated-commit sha> --regenerated <path> for each path it committed: the reconcile, deferred-skills and regenerateAfterSkills paths] [--own <sha>=<N> per 4d/4e commit]${SUITE_REUSE_FLAGS}\` — Tiers 1–2 once more, in the parent: Tier 1 over the tracker range, skipping the merge-back merges. Then read every path in postMergeSet({memberDiffs, regenerated}) yourself (Tier 2, every regenerated path too). outcome.action halt, or a failed read, halts on the second-review-fail terms; add --kept-worktree <path> for each worktree the teardown step kept, so the report names only those. ${WORKTREE_REPORT_NOTE} ${SUITE_REUSE_NOTE}`,
@@ -291,16 +297,17 @@ function minimizeSourceSteps(sources, where) {
  * names for the declared `CommandsSrc/` sources (the extension registry, and
  * the targets file for an untracked source) — that helper is the one owner of
  * the byproduct mapping, so no sidecar path is restated here. It reads the
- * minimize sidecars under `root`; a project without the minimize chain (a
- * user project, whose .claude/commands are hand-written) has no byproducts. Declaration order is kept in each list.
+ * minimize sidecars under `root`; a project that does not minimize commands (a
+ * user project, or one that minimizes only skills and has no `CommandsSrc/`,
+ * #4327 — its .claude/commands are hand-written) has no byproducts. Declaration order is kept in each list.
  *
  * @param {string[]} declaredScope
  * @param {{root?: string|null}} [opts] - The project root; default the cwd.
  * @returns {{edit: string[], byproducts: string[]}}
  */
 function splitDeclaredScope(declaredScope = [], { root = null } = {}) {
-  const { derivedOutputPaths, hasMinimizeChain } = require('../scope-drift-check.js');
-  if (!hasMinimizeChain(root || process.cwd())) return { edit: [...declaredScope], byproducts: [] };
+  const { derivedOutputPaths, hasCommandMinimizeChain } = require('../scope-drift-check.js');
+  if (!hasCommandMinimizeChain(root || process.cwd())) return { edit: [...declaredScope], byproducts: [] };
   const { resolveByproducts } = require('./minimize-byproducts.js');
   const sources = declaredScope.filter((p) => /^CommandsSrc\/.+\.md$/.test(p));
   const byproductSet = new Set([
@@ -1137,7 +1144,7 @@ function buildRun({ plan = {}, members = {}, nonstop = false, tddChecklist = nul
       steps.push({
         kind: 'gate-outcome', step: 'gate-outcome', owner: 'parent', issue: n, group,
         template: 'gate-outcome',
-        params: { n, slot: j + 1, siblings: groupMembers.filter((m) => m !== n).map((m) => ` --sibling ${m}`).join(''), ...ledgerParam(ledgerFile), unswept: unsweptFlags(), nonstop: nonstop ? ' --nonstop' : '', ...selectionParam(selectionFlags) },
+        params: { n, slot: j + 1, siblings: groupMembers.filter((m) => m !== n).map((m) => ` --sibling ${m}`).join(''), ...ledgerParam(ledgerFile), unswept: unsweptFlags(), ...selectionParam(selectionFlags) },
       });
     });
     steps.push({
@@ -1445,7 +1452,7 @@ function nextSteps(input = {}) {
     for (const n of fresh) for (const sid of PRE) steps.push({ kind: 'step', step: sid, owner: 'parent', issue: n, batch: id });
     steps.push({
       kind: 'post-merge-pass', step: 'post-merge-pass', owner: 'parent', batch: id, members: [...fresh],
-      instruction: `Run \`${GATE_CLI} batch-range ${fresh.map((n) => `--member ${n}`).join(' ')} --head <batch ${id}'s last commit: its last merge-back, or the regenerated-commit commit after it>\` with \`--base-of <N>=<tip>\` for every member started so far, in the order the tips were recorded; its base is the earliest worktree-creation tip among ${list(fresh)}. Then run \`${GATE_CLI} group-tier1${runState.stateFile ? ` --state ${runState.stateFile}` : ''} --base <earliest worktree-creation tip among ${list(fresh)}> --head <batch ${id}'s last commit> ${fresh.map((n) => `--member ${n}`).join(' ')} --group ${id}${priorFlags}${unswept}${selectionFlags} --epic <root>${runState.ledgerFile ? ` --ledger ${runState.ledgerFile}` : ''} [--own <the regenerated-commit sha> --regenerated <path> for each path it committed: the reconcile, deferred-skills and regenerateAfterSkills paths] [--own <sha>=<N> per 4d/4e commit]${SUITE_REUSE_FLAGS}\` — Tiers 1–2 over this batch's own range: a later commit is outside it, and an earlier batch's members (--prior) are skipped, never failed. Then read every path in postMergeSet({memberDiffs, regenerated}) yourself (Tier 2). outcome.action halt, or a failed read, halts on the second-review-fail terms; add --kept-worktree <path> for each worktree the teardown step kept, so the report names only those. ${WORKTREE_REPORT_NOTE} ${SUITE_REUSE_NOTE}`,
+      instruction: `Run \`${GATE_CLI} batch-range ${fresh.map((n) => `--member ${n}`).join(' ')} --head <batch ${id}'s last commit: its last merge-back, or the regenerated-commit commit after it>\` with \`--base-of <N>=<tip>\` for every member started so far, in the order the tips were recorded; its base is the earliest worktree-creation tip among ${list(fresh)}. Then run \`${GATE_CLI} group-tier1${runState.stateFile ? ` --state ${runState.stateFile}` : ''} --base <earliest worktree-creation tip among ${list(fresh)}> --head <batch ${id}'s last commit> ${fresh.map((n) => `--member ${n}`).join(' ')} --group ${id}${priorFlags}${unswept}${selectionFlags} --epic <root>${runState.ledgerFile ? ` --ledger ${runState.ledgerFile}` : ''} [--own <the regenerated-commit sha> --regenerated <path> for each path it committed: the reconcile, deferred-skills and regenerateAfterSkills paths] [--own <sha>=<N> per 4d/4e commit] --defer-suites\` — Tiers 1–2 over this batch's own range: a later commit is outside it, and an earlier batch's members (--prior) are skipped, never failed. Then read every path in postMergeSet({memberDiffs, regenerated}) yourself (Tier 2). outcome.action halt, or a failed read, halts on the second-review-fail terms; add --kept-worktree <path> for each worktree the teardown step kept, so the report names only those. ${WORKTREE_REPORT_NOTE} ${DEFER_SUITES_NOTE}`,
     });
     fresh.forEach((n, i) => {
       for (const sid of POST) steps.push({ kind: 'step', step: sid, owner: 'parent', issue: n, batch: id });
@@ -1543,7 +1550,7 @@ function nextSteps(input = {}) {
       : { kind: 'review-spawn', step: 'gate-tier3', owner: 'parent', issue: n, slot, template: 'gate-tier3', params: { n, tip, slot } });
     steps.push({
       kind: 'gate-outcome', step: 'gate-outcome', owner: 'parent', issue: n, template: 'gate-outcome',
-      params: { n, slot, siblings: ' --sibling <each other member running when the snapshot was taken>', ...ledgerParam(runState.ledgerFile), unswept, nonstop: ' --nonstop', ...selectionParam(selectionFlags) },
+      params: { n, slot, siblings: ' --sibling <each other member running when the snapshot was taken>', ...ledgerParam(runState.ledgerFile), unswept, ...selectionParam(selectionFlags) },
     });
     steps.push({
       kind: 'merge-back', step: 'merge-back', owner: 'parent', issue: n, order: [n],

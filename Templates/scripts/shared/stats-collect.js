@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
+ * @framework-script 0.128.0
  * @description Collects development statistics from git history using config-driven
  *   metric definitions. Returns structured JSON for the /idpf-stats command to render.
  * @checksum sha256:placeholder
@@ -900,8 +900,22 @@ function collectTimeToRestoreProxy(bugIssues) {
   if (closed.length === 0) {
     return { value: null, reason: 'no closed bug issues in range — not a restore time of zero' };
   }
-  const hours = closed.map((i) => (i.closedAt - i.createdAt) / 3600000);
-  return { value: { medianHours: round2(median(hours)), sampled: closed.length, isProxy: true }, reason: null };
+  // An unparseable timestamp makes the difference NaN. It is not a restore
+  // time, and a NaN in median()'s sort yields an arbitrary result, so only
+  // finite restore times are scored (#4248).
+  const hours = closed.map((i) => (i.closedAt - i.createdAt) / 3600000).filter(Number.isFinite);
+  const excludedUnparseable = closed.length - hours.length;
+  if (hours.length === 0) {
+    return {
+      value: null,
+      reason: 'every closed bug issue has an unparseable createdAt or closedAt timestamp (' +
+        excludedUnparseable + ' excluded) — not a restore time of zero'
+    };
+  }
+  return {
+    value: { medianHours: round2(median(hours)), sampled: hours.length, excludedUnparseable, isProxy: true },
+    reason: null
+  };
 }
 
 /**

@@ -20,7 +20,8 @@
           "startLine": { "type": "integer", "minimum": 1 },
           "endLine": { "type": "integer", "minimum": 1 },
           "category": { "type": "string", "minLength": 1, "description": "correctness, security, maintainability, naming, error-handling, documentation, or a --with domain name." },
-          "severity": { "type": "string", "enum": ["high", "medium", "low", "info"] },
+          "class": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$", "description": "The id of the .claude/metadata/priority-rubric.json class the finding matches, or fallback; the finding's priority and severity come from it (#4342). Optional so a result written before #4342 still validates." },
+          "severity": { "type": "string", "enum": ["high", "medium", "low", "info"], "description": "The matched class's severity (#4342)." },
           "description": { "type": "string", "minLength": 1 },
           "recommendation": { "type": "string", "minLength": 1 }
         }

@@ -1,5 +1,5 @@
 ---
-version: "v0.127.0"
+version: "v0.128.0"
 description: Verify and close a PRD tracker, using the IDPF framework.
 argument-hint: "<issue-number> (e.g., 151) [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -84,30 +84,10 @@ All epics and stories have been completed.
 
 PRD closed by \`/complete-prd\` on {date}."
 ```
-**Incomplete:**
-```
-⚠️ PRD #{issue_num} Not Ready for Closure
-
-## Incomplete Work
-
-### Open Epics ({open_epic_count})
-- #{epic1}: {title}
-- #{epic2}: {title}
-
-### Open Stories ({open_story_count})
-- #{story1}: {title} (Epic: #{epic})
-- #{story2}: {title} (Epic: #{epic})
-
-## Summary
-
-Epics: {closed_epics}/{total_epics} complete
-Stories: {closed_stories}/{total_stories} complete
-
-Complete the above items before running /complete-prd again.
-```
+**Incomplete:** report `⚠️ PRD #{issue_num} Not Ready for Closure` with `## Incomplete Work` listing Open Epics ({open_epic_count}) as `#{epic}: {title}` and Open Stories ({open_story_count}) as `#{story}: {title} (Epic: #{epic})`, then the same `## Summary` counts and `Complete the above items before running /complete-prd again.`
 **Do NOT close** if incomplete.
 ### Step 6: Move Proposal to Implemented (After Closure)
-**Only when Step 5 successfully closes PRD.**
+**Only when Step 5 successfully closes PRD.** Move the proposal to `Proposal/Implemented/`, set the PRD document status to `Complete` (6d), commit both together (6e).
 
 **6a: Find source proposal** — extract from PRD body: `**Source Proposal:** #NNN`. Read proposal issue:
 ```bash
@@ -131,12 +111,22 @@ git mv Proposal/{Name}.md Proposal/Implemented/{Name}.md
 | Proposal issue not found/closed | Use body from closed issue (`gh issue view` works on closed). |
 | `git mv` fails | Warn and continue — non-blocking. |
 
-**6d: Commit if moved**
-```bash
-git add Proposal/Implemented/{Name}.md
-git commit -m "Refs #$issue_num — move proposal to Implemented after PRD completion"
+**6d: Set PRD document status to Complete** — runs whether or not a proposal moved; nothing else writes `Complete` (`/create-backlog` leaves `Backlog Created`) (#4311).
+Store the tracker body's `**File:** PRD/{name}/PRD-{name}.md` path as `$prd_file`; replace that document's `**Status:**` value, whatever it is, with:
+```markdown
+**Status:** Complete
 ```
-If nothing moved, skip commit.
+| Situation | Response |
+|-----------|----------|
+| No `**File:**` line, or file not on disk | Warn: `"PRD document not found: {path}. Skipping status update."` Continue — non-blocking. Leave `$prd_file` out of 6e `--paths`. |
+| No `**Status:**` line | Add `**Status:** Complete` after the other metadata fields. |
+| Already `**Status:** Complete` | Leave it; helper reports nothing to commit for it. |
+
+**6e: Commit status change and proposal move** — **one** commit via the helper, naming both sides of the `git mv` (old path carries the deletion):
+```bash
+node .claude/scripts/shared/commit-artifacts.js --issue $issue_num --paths "$prd_file" "Proposal/{Name}.md" "Proposal/Implemented/{Name}.md" --message "PRD complete: status Complete, proposal moved to Implemented"
+```
+Run it even when 6a–6c moved nothing: a proposal already in Implemented or not on disk yields no change or a `missing` entry; with no `**Source Proposal:**`, omit both proposal paths — the commit holds the status change alone. No path left to name (6d dropped `$prd_file`, no proposal path) → skip the helper call. The helper stages named paths only, commits as `Refs #$issue_num — …`, never writes a closing keyword. Read JSON `status`: `committed` → report the `sha`; `noop` → nothing changed, continue; `failed` or `refused` → report its `error`, continue — never roll back the status write or the move, they stay on disk uncommitted.
 ---
 ## Verification Logic
 ```

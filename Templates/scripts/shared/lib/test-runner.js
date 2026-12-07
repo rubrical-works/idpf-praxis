@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
+ * @framework-script 0.128.0
  * test-runner.js — suite resolution, scoped routing, sweep sets, run
  * classification (#2852).
  *
@@ -1837,18 +1837,36 @@ function sweepReport({ root = process.cwd(), changedFiles = [], runSelector, run
  * (`classifyEnvironmentalFailure`) is retried once after a pause, as Tier 1
  * retries it (#4117). Required lazily: merge-back-gate.js requires this module.
  *
- * Not Tier 1's: the minimize-staleness deferral, which needs the dev-only
- * minimize chain and is applied by the gate alone. The parity is guarded by
- * tests/scripts/shared/lib/test-runner.test.js against runTier1 itself.
+ * Tier 1's two minimize deferrals too, through the gate's own functions and
+ * in runTier1's order. First the minimize-staleness deferral (#4336), the
+ * gate's `deferOwnStaleness` (#4000, #4014): when the selection holds
+ * minimize-staleness.test.js and a stale minimize-records.json entry is on a
+ * source or output among the changed files, the test is not run and is named
+ * in `deferred[]` (reason `minimize-staleness`, the note runTier1 gives it),
+ * and a stale entry on any other source, a record history over the cap or an
+ * output-unverified record fails the run (`minimizeStaleness`). Then, over
+ * what that left, the command-validation deferral (#4322), the gate's
+ * `deferOwnCommandValidation` (#4319): when the selection holds
+ * validate-minimized-commands.test.js and a Step-heading mismatch is on a
+ * `CommandsSrc/` source among the changed files, the test is not run and is
+ * named in `deferred[]` (reason `minimized-commands`), and a mismatch on any
+ * other command fails the run (`minimizedCommands`). Where the minimize chain
+ * is absent either check returns null and the selection is left alone. The
+ * parity is guarded by tests/scripts/shared/lib/test-runner.test.js against
+ * runTier1 itself.
  *
  * @param {{root?: string, changedFiles?: string[], platform?: string,
- *   runSelector: Function, runPhase: Function, settle?: Function}} input - the seams `sweepReport` takes, plus
+ *   runSelector: Function, runPhase: Function, settle?: Function, staleMirrors?: Function,
+ *   commandMismatches?: Function}} input - the seams `sweepReport` takes, plus
  *   `settle`, the pause before an environmental retry — by default merge-back-gate.js's
- *   `settleEnvironment` (its `ENV_SETTLE_MS`), read at call time, so the pause has one owner (#4147)
- * @returns {object} `runs[]`, `deferred[]`, `notRun` and `blocksReview`; `ok: false` for an unreadable config.
+ *   `settleEnvironment` (its `ENV_SETTLE_MS`), read at call time, so the pause has one owner (#4147),
+ *   `staleMirrors`, the minimize-staleness check — by default merge-back-gate.js's `defaultStaleMirrors`,
+ *   and `commandMismatches`, the Step-heading check — by default merge-back-gate.js's `defaultCommandMismatches`
+ * @returns {object} `runs[]`, `deferred[]`, `notRun`, `minimizeStaleness`, `minimizedCommands` and `blocksReview`; `ok: false` for an unreadable config.
  */
-function tier1Report({ root = process.cwd(), changedFiles = [], runSelector, runPhase, platform = process.platform, settle } = {}) {
-  const { notRunFailure, classifyEnvironmentalFailure, settleEnvironment, deferredNote } = require('./merge-back-gate.js');
+function tier1Report({ root = process.cwd(), changedFiles = [], runSelector, runPhase, platform = process.platform, settle, staleMirrors, commandMismatches } = {}) {
+  const gate = require('./merge-back-gate.js');
+  const { notRunFailure, classifyEnvironmentalFailure, settleEnvironment, deferredNote } = gate;
   const pause = settle || settleEnvironment;
   const resolved = resolveSuites(root);
   const files = changedFiles.map((f) => String(f).replace(/\\/g, '/'));
@@ -1858,7 +1876,18 @@ function tier1Report({ root = process.cwd(), changedFiles = [], runSelector, run
   const suites = resolved.suites;
   const selectorSet = selectorInvocations({ suites, changedFiles: files, platform });
   // #4271: a split selector's parts are merged into one result per suite.
-  const { selections } = collectSelections(selectorSet.runs, runSelector);
+  // #4336: Tier 1's minimize-staleness deferral (#4000, #4014), then (#4322)
+  // its command-validation deferral (#4319) over what staleness left, in
+  // runTier1's order, from the gate itself.
+  const staleness = gate.deferOwnStaleness({
+    selections: collectSelections(selectorSet.runs, runSelector).selections,
+    touched: files, root, staleMirrors: staleMirrors || gate.defaultStaleMirrors,
+  });
+  const validation = gate.deferOwnCommandValidation({
+    selections: staleness.selections,
+    touched: files, root, commandMismatches: commandMismatches || gate.defaultCommandMismatches,
+  });
+  const { selections } = validation;
   const fs = require('fs');
   const path = require('path');
   // A changed file absent from the worktree was deleted by the change (#4034).
@@ -1906,10 +1935,18 @@ function tier1Report({ root = process.cwd(), changedFiles = [], runSelector, run
     source: resolved.source,
     changedFiles: files,
     runs,
-    deferred: deferred.map((d) => ({ ...d, note: deferredNote(d.suiteId, d.cause || d.reason) })),
+    deferred: [
+      ...deferred.map((d) => ({ ...d, note: deferredNote(d.suiteId, d.cause || d.reason) })),
+      ...(staleness.deferred ? gate.stalenessDeferrals(staleness) : []),
+      ...(validation.deferred ? gate.commandValidationDeferrals(validation) : []),
+    ],
     ...(notRun ? { notRun: notRun.message } : {}),
+    // A stale entry on a source the change did not touch fails, as it fails Tier 1.
+    ...(staleness.failure ? { minimizeStaleness: staleness.failure.message } : {}),
+    // A Step-heading mismatch on a command source the change did not touch fails, as it fails Tier 1.
+    ...(validation.failure ? { minimizedCommands: validation.failure.message } : {}),
     warnings: [...(scoped.warnings || []), ...selectorSet.notRun.map((n) => `Selector for suite "${n.suiteId}" was not run: ${n.reason}`)],
-    blocksReview: runs.some((r) => r.blocksReview) || notRun !== null,
+    blocksReview: runs.some((r) => r.blocksReview) || notRun !== null || staleness.failure !== null || validation.failure !== null,
   };
 }
 
@@ -2058,7 +2095,9 @@ const SUBCOMMANDS = Object.freeze(['scoped', 'sweep', 'tier1']);
  * config included. `tier1 --files <changed...>` (#4134) runs the Merge-Back
  * Review Gate's Tier 1 selection and prints its report; exit 1 when any run
  * fails. `seams.runSelector`, `seams.runPhase`, `seams.platform` and
- * `seams.log` replace the spawns, the platform and stdout in tests.
+ * `seams.log` replace the spawns, the platform and stdout in tests;
+ * `seams.staleMirrors` replaces tier1's minimize-staleness check (#4336) and
+ * `seams.commandMismatches` its Step-heading check (#4322).
  */
 function cli(argv = process.argv.slice(2), seams = {}) {
   const log = seams.log || ((s) => console.log(s));
@@ -2097,7 +2136,7 @@ function cli(argv = process.argv.slice(2), seams = {}) {
     // its state read before the run and again after, so a mid-run commit never binds.
     const git = seams.git || defaultGit(root);
     const before = worktreeState(git);
-    const report = tier1Report({ root, changedFiles: files, runSelector, runPhase: seams.runPhase || defaultPhaseRunner(root), platform, ...(seams.settle ? { settle: seams.settle } : {}) });
+    const report = tier1Report({ root, changedFiles: files, runSelector, runPhase: seams.runPhase || defaultPhaseRunner(root), platform, ...(seams.settle ? { settle: seams.settle } : {}), ...(seams.staleMirrors ? { staleMirrors: seams.staleMirrors } : {}), ...(seams.commandMismatches ? { commandMismatches: seams.commandMismatches } : {}) });
     if (report.ok) report.runRecord = writeTier1Record({ report, git, root, before });
     print(report);
     return report.blocksReview ? 1 : 0;

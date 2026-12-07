@@ -76,7 +76,7 @@
       ],
       "type": "objective",
       "autoCheck": "Check if priority field is set in project board via `gh pmu view --json=priority`",
-      "description": "Priority level is assigned (P0/P1/P2)"
+      "description": "Priority level is assigned: a level on the board's priority scale (.gh-pmu.json fields.priority.values)"
     },
     "dependencies-identified": {
       "name": "Dependencies identified?",

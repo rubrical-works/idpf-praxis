@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
+ * @framework-script 0.128.0
  * @description Consolidate deterministic setup for the /work command into a single script invocation. Replaces 7-9 sequential tool round-trips. Fetches issue metadata, validates state and labels, detects epic vs story vs branch tracker, checks branch assignment, and returns structured JSON envelope for LLM workflow routing.
  * @checksum sha256:placeholder
  *
@@ -907,13 +907,29 @@ function parseLatestUnswept(comments) {
  * Test names are made safe for the comment: `-->` cannot close it early and
  * ` | `, the list separator, cannot split a name.
  *
- * @param {{verdict: 'passed'|'failed', issues: number[], failing?: string[]}} input
+ * #4316: `tree` (the `HEAD^{tree}` the sweep ran over) and `suites` (per run
+ * suite: its id, `full` when it ran unnarrowed or `selected`, and its `full`
+ * phase command) let `/done`'s pre-push test reuse a passing sweep over the
+ * same tree (`pre-push-tests.js`). Ids and commands are percent-encoded, so
+ * no character of a command can close the comment or split a field.
+ *
+ * @param {{verdict: 'passed'|'failed', issues: number[], failing?: string[], tree?: string,
+ *          suites?: Array<{id: string, mode: 'full'|'selected', command: string}>}} input
  * @returns {string}
  */
-function buildSweepVerdictMarker({ verdict, issues = [], failing = [] } = {}) {
+function buildSweepVerdictMarker({ verdict, issues = [], failing = [], tree, suites = [] } = {}) {
   if (verdict !== 'passed' && verdict !== 'failed') {
     throw new Error(`sweep verdict must be passed or failed, got ${JSON.stringify(verdict)}`);
   }
+  if (tree !== undefined && tree !== null && !SWEEP_TREE_RE.test(String(tree))) {
+    throw new Error(`sweep verdict tree must be a hex object name, got ${JSON.stringify(tree)}`);
+  }
+  const suiteEntries = (suites || []).map((s) => {
+    if (!s || typeof s.id !== 'string' || s.id === '') throw new Error('a sweep verdict suite needs an id');
+    if (s.mode !== 'full' && s.mode !== 'selected') throw new Error(`sweep verdict suite ${s.id}: mode must be full or selected, got ${JSON.stringify(s.mode)}`);
+    if (typeof s.command !== 'string' || s.command === '') throw new Error(`sweep verdict suite ${s.id}: a command is required`);
+    return `${encodeURIComponent(s.id)}=${s.mode}:${encodeURIComponent(s.command)}`;
+  });
   // A name stays on the marker's one line, cannot close the comment (`-->`)
   // and cannot split the list (` | `).
   const names = [...new Set((failing || []).map((f) => String(f).replace(/[\r\n]+/g, ' ').replace(/-->/g, '- ->').split('|').map((s) => s.trim()).join('/').trim()).filter(Boolean))].sort();
@@ -923,14 +939,34 @@ function buildSweepVerdictMarker({ verdict, issues = [], failing = [] } = {}) {
   const nums = [...new Set((issues || []).map(Number).filter((n) => Number.isInteger(n) && n > 0))].sort((a, b) => a - b);
   const issuePart = nums.length ? nums.map((n) => `#${n}`).join(', ') : 'none';
   const failingPart = verdict === 'failed' ? `; failing: ${names.join(' | ')}` : '';
-  return `<!-- sweep-verdict: ${verdict}; issues: ${issuePart}${failingPart} -->`;
+  // Before `failing`, whose names are free text: the parser splits at it.
+  const treePart = tree ? `; tree: ${String(tree).toLowerCase()}` : '';
+  const suitesPart = suiteEntries.length ? `; suites: ${suiteEntries.join(', ')}` : '';
+  return `<!-- sweep-verdict: ${verdict}; issues: ${issuePart}${treePart}${suitesPart}${failingPart} -->`;
+}
+
+/** A git object name, SHA-1 or SHA-256, as `git rev-parse HEAD^{tree}` prints it. */
+const SWEEP_TREE_RE = /^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$/;
+
+/** One `suites:` entry, `<id>=<mode>:<command>`, id and command percent-encoded; null when malformed. */
+function parseSweepSuite(entry) {
+  const m = /^([^=]+)=(full|selected):(.+)$/.exec(entry.trim());
+  if (!m) return null;
+  try {
+    return { id: decodeURIComponent(m[1]), mode: m[2], command: decodeURIComponent(m[3]) };
+  } catch {
+    return null;
+  }
 }
 
 /**
  * The latest sweep-verdict marker among a tracker's comments (#3775), or null
- * when there is none. Ordered by createdAt, like parseLatestUnswept.
+ * when there is none. Ordered by createdAt, like parseLatestUnswept. A marker
+ * that predates #4316 has `tree: null` and `suites: []`; a malformed `suites`
+ * entry is dropped, so it can only make a reuse less likely.
  * @param {Array<{body: string, createdAt?: string}>} comments
- * @returns {{verdict: string, issues: number[], failing: string[], createdAt: string|null}|null}
+ * @returns {{verdict: string, issues: number[], failing: string[], tree: string|null,
+ *            suites: Array<{id: string, mode: string, command: string}>, createdAt: string|null}|null}
  */
 function parseLatestSweepVerdict(comments) {
   // One lazy group, no nesting: the fields are split out of it below.
@@ -943,12 +979,23 @@ function parseLatestSweepVerdict(comments) {
   const m = MARKER.exec(latest.body);
   const rest = m[2];
   const at = rest.indexOf('; failing: ');
-  const issuePart = at < 0 ? rest : rest.slice(0, at);
+  const head = at < 0 ? rest : rest.slice(0, at);
   const failingPart = at < 0 ? '' : rest.slice(at + '; failing: '.length);
+  // The fields before `failing` never contain `; `: issues are `#N`, the tree
+  // is hex and suite ids and commands are percent-encoded.
+  const fields = head.split('; ');
+  const field = (name) => {
+    const f = fields.find((x) => x.startsWith(`${name}: `));
+    return f === undefined ? null : f.slice(name.length + 2);
+  };
+  const tree = field('tree');
+  const suites = field('suites');
   return {
     verdict: m[1],
-    issues: [...issuePart.matchAll(/#(\d+)/g)].map((x) => parseInt(x[1], 10)),
+    issues: [...(field('issues') || '').matchAll(/#(\d+)/g)].map((x) => parseInt(x[1], 10)),
     failing: m[1] === 'failed' ? failingPart.split(' | ').map((s) => s.trim()).filter(Boolean) : [],
+    tree: tree && SWEEP_TREE_RE.test(tree.trim()) ? tree.trim().toLowerCase() : null,
+    suites: suites ? suites.split(', ').map(parseSweepSuite).filter(Boolean) : [],
     createdAt: latest.createdAt || null,
   };
 }

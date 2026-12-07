@@ -1,5 +1,5 @@
 ---
-version: "v0.127.0"
+version: "v0.128.0"
 description: Create GitHub epics and stories from a PRD, using the IDPF framework.
 argument-hint: "<issue-number> (e.g., 151) [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -125,7 +125,7 @@ Read `PRD/{name}/PRD-{name}.md` and extract Epics, Stories, Acceptance criteria.
 | User stories under epic | Issues with `story` label |
 | Acceptance criteria | Story body checkboxes |
 | Story `**Depends on:**` statement | Story body `**Depends on:**` line (resolved in Phase 6b) |
-| Priority (P0/P1/P2) | Priority field |
+| Priority (a level on the board's priority scale) | Priority field |
 
 **Step 3: Charter scope check (#3001)** — Write PRD title, summary and epic names to `.tmp-charter-scope-{random}.txt` (suffix shelled out); run `node .claude/scripts/shared/lib/charter-scope.js --command create-backlog --text-file <file>`; `rm` after. `skipped` → one line why, continue. Otherwise make the **scope call** from the returned `inputs` as `scopeCall` in `.claude/metadata/charter-enforcement.json` directs — the helper decides nothing (#3645) — and report it in its one-line format, `Charter scope: <verdict> — "<bullet quoted>" — <reason in one sentence>`, with a stated reason; `boardThemes.available: false` → say the board themes were unavailable and decide on the bullets alone. When that verdict's `alignment.<verdict>.ask` is true (under `quiet`, only for `conflicts`), offer `resolutionOptions` from `.claude/metadata/charter-enforcement.json` via `AskUserQuestion` before any epic is created (`expand` follows its `expansionFlow`). Relay `warnings`. Advisory: never blocks the backlog.
 
@@ -170,7 +170,7 @@ gh pmu create --title "Epic: {Epic Name}" --label "epic" --status backlog \
   --priority {highest_story_priority} -F $EPIC_BODY_FILE
 ```
 
-**Priority rule:** Epic = highest priority among child stories (P0+P2 → P0). Default to PRD-level if no per-story priorities.
+**Priority rule:** Epic = the child story priority earliest on the board's priority scale (`resolvePriority`, `.claude/scripts/shared/lib/priority-scale.js`; scale = `.gh-pmu.json` `fields.priority.values`, most urgent first). Default to PRD-level if no per-story priorities.
 
 **Epic body** (`$EPIC_BODY_FILE`):
 
@@ -265,7 +265,7 @@ Link to epic: `gh pmu sub add {epic_number} {story_number} || true`. Cleanup: `r
 | **Documentation** | Standard checkboxes **verbatim** — closed set, see below |
 | **TDD Test Cases** | ⬇️ EXTENDED (replaces placeholder) |
 | **Definition of Done** | ⬇️ EXTENDED (replaces base) |
-| **Priority** | PRD priority (P0/P1/P2) |
+| **Priority** | PRD priority (a level on the board's priority scale) |
 
 **Files to modify — derivation (#2521).** Derive from the PRD’s `## Technical Notes` + codebase analysis. Format, marker, and empty case are defined in `/add-story` — do NOT restate them here.
 
@@ -354,6 +354,13 @@ Replace `/add-story` base DoD:
 ## Phase 7: Update PRD Status
 
 1. Update PRD doc: `**Status:** Backlog Created`
+
+**Step 1a: Commit the PRD status change (#4311)** — before anything else in this phase. `{epic_numbers}` = every Phase 5 epic number joined with `, #` (`101`; `101, #108`); `{first_story}`–`{last_story}` = the Phase 6 story range:
+```bash
+node .claude/scripts/shared/commit-artifacts.js --issue $issue_num --paths "PRD/{name}/PRD-{name}.md" --message "PRD status: Backlog Created (epic #{epic_numbers}, stories #{first_story}–#{last_story})"
+```
+The helper stages the named path only, commits as `Refs #$issue_num — …` (PRD tracker), never writes a closing keyword. Read JSON `status`: `committed` → report the `sha` in the Phase 8 summary; `noop` → already `Backlog Created`, continue; `failed` or `refused` → report its `error` and continue — never roll back the status write, it stays on disk uncommitted.
+
 2. Prepend banner to PRD tracker body:
 
 ```markdown

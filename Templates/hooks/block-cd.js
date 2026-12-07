@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
+ * @framework-script 0.128.0
  * block-cd.js
  *
  * PreToolUse hook that blocks working-directory changes in the Bash and
@@ -11,12 +11,19 @@
  * subdirectory silently corrupts all subsequent relative paths,
  * causing scripts and commands to fail with misleading errors.
  *
+ * Threat model (#4343): an accidental working-directory change — a `cd` an
+ * agent or user types as part of an ordinary command line. Inputs crafted to
+ * evade the hook (rare heredoc delimiter spellings, comments or quotes placed
+ * to hide a separator, nested substitutions) are out of scope: the hook is a
+ * guard rail, not a sandbox, and a command built to slip past it can change
+ * the cwd by other means anyway.
+ *
  * This hook reads tool_input.command, splits it into command segments
- * (at unquoted separators, skipping heredoc bodies), and returns a deny
- * decision when any segment's command word — past leading NAME=value
- * assignments, reserved words and the command / builtin prefixes — is a
- * cwd-changing command standing alone (not a substring) (#4119), directly
- * or as the command line a Bash `eval` re-reads (#4156).
+ * (at unquoted separators, skipping quoted text and heredoc bodies), and
+ * returns a deny decision when any segment's command word — past leading
+ * NAME=value assignments, reserved words and the command / builtin
+ * prefixes — is a cwd-changing command standing alone (not a substring)
+ * (#4119), directly or as the command line a Bash `eval` re-reads (#4156).
  *
  * One exception (#4178): a leading plain `cd <path>` whose target is already
  * the session's cwd is stripped through `updatedInput` instead of denied —
@@ -32,49 +39,17 @@ const DENY_REASON =
 
 const SEPARATORS = ['&&', '||', ';', '|', '&', '(', ')', '\n'];
 
-/**
- * The index after the quoted text that opens at `q` (a `'` or `"`), never
- * past `limit`. In double quotes a `\` escapes the next character.
- * @param {string} s
- * @param {number} q
- * @param {number} limit
- * @returns {number}
- */
-function skipQuoted(s, q, limit) {
-  let j = q + 1;
-  while (j < limit && s[j] !== s[q]) j += (s[q] === '"' && s[j] === '\\') ? 2 : 1;
-  return Math.min(j + 1, limit);
-}
+// A Bash heredoc opener: `<<EOF`, `<<-EOF`, `<<'EOF'`, `<<"EOF"`. Rarer spellings
+// (`<<\EOF`, `<<E"OF"`, `<<''`) open none, so their bodies are checked as lines.
+const HEREDOC = /^<<(-?)[ \t]*(['"]?)([A-Za-z_][\w.-]*)\2/;
 
 /**
- * The index after the `)` matching the `(` at `open`, read before `limit`
- * with quoted text skipped (#4276), or -1 when it is not closed there.
- * @param {string} s
- * @param {number} open
- * @param {number} limit
- * @returns {number}
- */
-function closeParen(s, open, limit) {
-  let depth = 0;
-  for (let j = open; j < limit;) {
-    if (s[j] === "'" || s[j] === '"') { j = skipQuoted(s, j, limit); continue; }
-    if (s[j] === '(') depth++;
-    else if (s[j] === ')' && --depth === 0) return j + 1;
-    j++;
-  }
-  return -1;
-}
-
-/**
- * Split a command line into the raw text of each command segment (#4119):
- * at unquoted `;`, `&&`, `||`, `|`, `&`, `(`, `)`, newlines, and `{` / `}`
- * standing as words. Quoted text, escapes and `${…}` stay inside their
- * segment; `#` comments are dropped. The shell decides the rest: Bash
- * escapes with `\`, and has heredocs (bodies dropped) and `(( … ))`
- * arithmetic; PowerShell escapes with a backtick and reads `\` as a path
- * character (`C:\; Set-Location x` is two commands). Vendored, not
- * `gh.js` `splitShell`: `gh.js` ships only where `enableGitHubWorkflow` is on,
- * and a hook requires only what every install has. Not a full shell parser.
+ * Split a command line into the raw text of each command segment (#4119) at
+ * unquoted `;`, `&&`, `||`, `|`, `&`, `(`, `)`, newlines and a word-start `{`
+ * or `}`. Quoted text and escaped characters are never split; a word-start
+ * `#` comments out the rest of its line. Bash escapes with `\` and drops
+ * heredoc bodies; PowerShell escapes with a backtick, so `\` is a path
+ * character. Not a shell parser (see the threat model).
  * @param {string} command
  * @param {'bash'|'powershell'} shell
  * @returns {string[]}
@@ -84,133 +59,49 @@ function splitSegments(command, shell) {
   const bash = shell !== 'powershell';
   const esc = bash ? '\\' : '`';
   const segments = [];
-  let current = '';
   const heredocs = [];
+  let current = '';
   const atWordStart = () => current === '' || /\s/.test(current[current.length - 1]);
   const endSegment = () => { segments.push(current); current = ''; };
   let i = 0;
   while (i < s.length) {
     const c = s[i];
-    if (c === "'" || c === '"') {
-      let j = i + 1;
-      while (j < s.length && s[j] !== c) j += (c === '"' && s[j] === esc) ? 2 : 1;
-      current += s.slice(i, j + 1);
-      i = j + 1;
-      continue;
-    }
     if (c === esc) { current += s.slice(i, i + 2); i += 2; continue; }
-    if (c === '$' && s[i + 1] === '{') {
-      const end = s.indexOf('}', i);
-      const j = end === -1 ? s.length : end + 1;
-      current += s.slice(i, j);
-      i = j;
-      continue;
+    if (c === "'" || c === '"') {
+      // Single-quoted text is verbatim; in double quotes the escape still applies.
+      let j = i + 1;
+      while (j < s.length && s[j] !== c) j += c === '"' && s[j] === esc ? 2 : 1;
+      current += s.slice(i, j + 1); i = j + 1; continue;
     }
     if (c === '#' && atWordStart()) {
       while (i < s.length && s[i] !== '\n') i++;
       continue;
     }
-    // Arithmetic `$(( … ))` / `(( … ))` is one word: its `<<` is a shift, never a heredoc.
-    // As in gh.js `splitShell` (#4276), `((` is arithmetic only when the `)` matching its
-    // second `(` is directly followed by `)`. Otherwise (`((cd x) )`, `$((cd x) )`) bash
-    // runs nested subshells, so the form falls through to the `(` separator.
-    if (bash && (s.startsWith('$((', i) || (s.startsWith('((', i) && atWordStart()))) {
-      const second = i + (c === '$' ? 2 : 1);
-      const j = closeParen(s, second, s.length);
-      if (j !== -1 && s[j] === ')') {
-        // Bash still runs a `$( … )` or backtick substitution inside the
-        // arithmetic, as gh.js reads it: its commands are segments of their own.
-        // Bash expands both inside double quotes, so only single-quoted text
-        // is skipped; a `'` inside double quotes is literal.
-        let inDouble = false;
-        for (let k = second + 1; k < j - 1; k++) {
-          if (s[k] === '\\') { k++; continue; }
-          if (s[k] === '"') { inDouble = !inDouble; continue; }
-          if (s[k] === "'" && !inDouble) {
-            k = skipQuoted(s, k, j - 1) - 1;
-            continue;
-          }
-          if (s[k] === '`') {
-            const close = s.indexOf('`', k + 1);
-            const end = close === -1 || close > j - 1 ? j - 1 : close;
-            segments.push(...splitSegments(s.slice(k + 1, end), shell));
-            k = end;
-            continue;
-          }
-          if (s[k] !== '$' || s[k + 1] !== '(') continue;
-          // The whole `$(…)` is split again, so a nested `$(( … ))` stays
-          // arithmetic and a `$( … )` yields the commands it runs.
-          const close = closeParen(s, k + 1, j - 1);
-          const end = close === -1 ? j - 1 : close;
-          segments.push(...splitSegments(s.slice(k, end), shell));
-          k = end - 1;
-        }
-        current += s.slice(i, j + 1);
-        i = j + 1;
-        continue;
-      }
-    }
     // A `<<<` here-string is one operator: never let its last two `<` read as a heredoc.
     if (bash && s.startsWith('<<<', i)) { current += '<<<'; i += 3; continue; }
-    if (bash && s.startsWith('<<', i)) {
-      let j = i + 2;
-      const strip = s[j] === '-';
-      if (strip) j++;
-      while (s[j] === ' ' || s[j] === '\t') j++;
-      // Quote removal on the delimiter word: `<<\EOF`, `<<E"OF"` and `<<'E'OF` all end at `EOF`.
-      // A quoted empty word (`<<''`, `<<""`) still opens a heredoc: bash ends it at the first empty line.
-      let delim = '';
-      let quoted = false;
-      while (j < s.length && !/[\s;&|()<>]/.test(s[j])) {
-        if (s[j] === "'") {
-          quoted = true;
-          const end = s.indexOf("'", j + 1);
-          const k = end === -1 ? s.length : end;
-          delim += s.slice(j + 1, k);
-          j = k + 1;
-        } else if (s[j] === '"') {
-          // In double quotes `\` escapes only `$`, `` ` ``, `"` and `\`; backslash-newline is a line continuation, dropped.
-          quoted = true;
-          j++;
-          while (j < s.length && s[j] !== '"') {
-            if (s[j] === '\\' && s[j + 1] === '\n') { j += 2; continue; }
-            if (s[j] === '\\' && /[$`"\\]/.test(s[j + 1] || '')) j++;
-            delim += s[j++];
-          }
-          j++;
-        } else if (s[j] === '\\' && j + 1 < s.length) {
-          // Backslash-newline is a line continuation: it contributes nothing.
-          quoted = true;
-          if (s[j + 1] !== '\n') delim += s[j + 1];
-          j += 2;
-        } else {
-          delim += s[j++];
-        }
-      }
-      if (delim || quoted) heredocs.push({ delim, strip });
-      current += ' ';
-      i = j;
-      continue;
+    const heredoc = bash && s.startsWith('<<', i) ? HEREDOC.exec(s.slice(i)) : null;
+    if (heredoc) {
+      heredocs.push({ delim: heredoc[3], strip: heredoc[1] === '-' });
+      current += heredoc[0]; i += heredoc[0].length; continue;
     }
     if (c === '\n' && heredocs.length) {
       endSegment();
       i++;
       for (const { delim, strip } of heredocs.splice(0)) {
-        while (i < s.length) {
+        // No closing line means it opened no heredoc (`(( 1 << n ))`): read its lines as commands.
+        const start = i; let closed = false;
+        while (!closed && i < s.length) {
           const nl = s.indexOf('\n', i);
           const end = nl === -1 ? s.length : nl;
           const line = s.slice(i, end).replace(/\r$/, '');
           i = end + 1;
-          if ((strip ? line.replace(/^\t+/, '') : line) === delim) break;
+          closed = (strip ? line.replace(/^\t+/, '') : line) === delim;
         }
+        if (!closed) { i = start; break; }
       }
       continue;
     }
-    if ((c === '{' || c === '}') && atWordStart() && (i + 1 >= s.length || /[\s;]/.test(s[i + 1]))) {
-      endSegment();
-      i++;
-      continue;
-    }
+    if ((c === '{' || c === '}') && atWordStart()) { endSegment(); i++; continue; }
     const op = SEPARATORS.find((o) => s.startsWith(o, i));
     if (op) { endSegment(); i += op.length; continue; }
     current += c;
@@ -220,103 +111,9 @@ function splitSegments(command, shell) {
   return segments;
 }
 
-/**
- * Drop a segment's leading `NAME=value` words; a value may join quoted and
- * unquoted parts (`W=".tmp-x"`, `A='two words'b`).
- * @param {string} segment
- * @returns {string}
- */
-function stripAssignments(segment) {
-  let rest = segment;
-  for (;;) {
-    const name = /^\s*[A-Za-z_][A-Za-z0-9_]*=/.exec(rest);
-    if (!name) return rest;
-    let i = name[0].length;
-    while (i < rest.length && !/\s/.test(rest[i])) {
-      const c = rest[i];
-      if (c === "'" || c === '"') {
-        let j = i + 1;
-        while (j < rest.length && rest[j] !== c) j += (c === '"' && rest[j] === '\\') ? 2 : 1;
-        i = j + 1;
-      } else {
-        i += c === '\\' ? 2 : 1;
-      }
-    }
-    rest = rest.slice(i);
-  }
-}
-
-/**
- * Check if a command line changes the working directory anywhere — at its
- * start, after a separator, or behind leading `NAME=value` words (#4119) —
- * in either shell the hook is registered for (#3017), or inside a Bash
- * `eval` (#4156).
- * Matched case-insensitively — PowerShell names are case-insensitive.
- * Must match: cd, cd /, cd .., cd "path", cd ~, Set-Location, sl, chdir,
- *   Push-Location, pushd, and the space-less built-ins cd.. and cd\
- * Must NOT match: abcd, lcd, cdir, echo cd, Get-Location, slack
- * `options.shell` picks how the line is read: `powershell` for the
- * PowerShell tool, otherwise `bash` (the Bash tool, and the default).
- * @param {string} command
- * @param {{shell?: 'bash'|'powershell'}} [options]
- * @returns {boolean}
- */
-function isCdCommand(command, { shell = 'bash' } = {}) {
-  return splitSegments(command, shell).some((segment) => {
-    const rest = stripLeadingWords(segment);
-    if (shell !== 'powershell') {
-      // Bash `eval` re-reads its arguments as a command line in the current
-      // shell, so `eval cd dir` / `eval "cd dir"` change its cwd (#4156); an
-      // end-of-options `--` after it is not part of that command line.
-      const evalWord = /^\s*eval(?=\s)/.exec(rest);
-      if (evalWord) {
-        const args = rest.slice(evalWord[0].length).replace(/^\s+--(?=\s)/, '');
-        return isCdCommand(unquoteWords(args), { shell });
-      }
-    }
-    return startsWithCd(rest);
-  });
-}
-
-/**
- * Remove one level of Bash quoting from a segment's text, as the shell does
- * before `eval` sees its arguments: single-quoted text is literal, a
- * double-quoted `\` escapes only `$`, `` ` ``, `"` and `\`, an unquoted `\`
- * escapes the next character.
- * @param {string} text
- * @returns {string}
- */
-function unquoteWords(text) {
-  let out = '';
-  let i = 0;
-  while (i < text.length) {
-    const c = text[i];
-    if (c === "'") {
-      const end = text.indexOf("'", i + 1);
-      const j = end === -1 ? text.length : end;
-      out += text.slice(i + 1, j);
-      i = j + 1;
-    } else if (c === '"') {
-      let j = i + 1;
-      while (j < text.length && text[j] !== '"') {
-        if (text[j] === '\\' && '$`"\\'.includes(text[j + 1])) j++;
-        out += text[j] ?? '';
-        j++;
-      }
-      i = j + 1;
-    } else if (c === '\\') {
-      out += text[i + 1] ?? '';
-      i += 2;
-    } else {
-      out += c;
-      i++;
-    }
-  }
-  return out;
-}
-
-// The shell each registered tool runs; any other tool name reads as Bash.
-const TOOL_SHELLS = { Bash: 'bash', PowerShell: 'powershell' };
+// A leading `NAME=value` word, its value joining quoted and unquoted parts (`A='two words'b`).
+// eslint-disable-next-line security/detect-unsafe-regex -- each alternative starts with a distinct character, so no backtracking blowup
+const ASSIGNMENT = /^\s*[A-Za-z_]\w*=(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\])*/;
 
 // Words that can stand before a command in its segment without being the
 // command: reserved words opening a body or condition, `!`, the `time`
@@ -324,28 +121,18 @@ const TOOL_SHELLS = { Bash: 'bash', PowerShell: 'powershell' };
 // which still run the built-in `cd`.
 const LEADING_WORD = /^\s*(?:do|then|else|elif|if|while|until|!|time(?: -p)?|command|builtin)(?=\s)/;
 
-/**
- * Drop a segment's leading `NAME=value` words and the reserved words and
- * prefixes in LEADING_WORD, in any order, up to the command word.
- * @param {string} segment
- * @returns {string}
- */
+// Bash `eval` re-reads its arguments as a command line in the current shell
+// (#4156); an end-of-options `--` after it is not part of that line.
+const EVAL = /^\s*eval\s+(?:--\s)?/;
+
+/** A segment from its command word on: ASSIGNMENT and LEADING_WORD words dropped, in any order. */
 function stripLeadingWords(segment) {
   let rest = segment;
-  for (;;) {
-    const next = stripAssignments(rest);
-    const word = LEADING_WORD.exec(next);
-    if (!word) return next;
-    rest = next.slice(word[0].length);
-  }
+  for (let m; (m = ASSIGNMENT.exec(rest) || LEADING_WORD.exec(rest));) rest = rest.slice(m[0].length);
+  return rest;
 }
 
-/**
- * Check if one command segment starts with a working-directory change as a
- * standalone command.
- * @param {string} segment
- * @returns {boolean}
- */
+/** Whether a segment's command word is a standalone working-directory change. */
 function startsWithCd(segment) {
   const trimmed = segment.trimStart();
   // A cwd-changing name at start, followed by end-of-string, whitespace, or shell operators
@@ -355,6 +142,28 @@ function startsWithCd(segment) {
   // PowerShell's space-less built-ins: `cd..` and `cd\`
   return /^cd(?:\.\.|\\)/i.test(trimmed);
 }
+
+/**
+ * Whether any segment of a command line changes the working directory, in
+ * either shell (#3017) or inside a Bash `eval`, whose arguments are re-read
+ * with their quotes removed (#4156). Names match case-insensitively, as
+ * PowerShell reads them. `options.shell` is `powershell` for the PowerShell
+ * tool, otherwise `bash` (the default).
+ * @param {string} command
+ * @param {{shell?: 'bash'|'powershell'}} [options]
+ * @returns {boolean}
+ */
+function isCdCommand(command, { shell = 'bash' } = {}) {
+  return splitSegments(command, shell).some((segment) => {
+    const rest = stripLeadingWords(segment);
+    const evalWord = shell !== 'powershell' && EVAL.exec(rest);
+    if (evalWord) return isCdCommand(rest.slice(evalWord[0].length).replace(/['"\\]/g, ''), { shell });
+    return startsWithCd(rest);
+  });
+}
+
+// The shell each registered tool runs; any other tool name reads as Bash.
+const TOOL_SHELLS = { Bash: 'bash', PowerShell: 'powershell' };
 
 // A plain `cd <path>` alone in a segment, its target one literal word (#4178):
 // single-quoted, double-quoted with no expansion, or unquoted with no shell
@@ -444,9 +253,7 @@ if (require.main === module) {
 
 async function main() {
   let input = '';
-  for await (const chunk of process.stdin) {
-    input += chunk;
-  }
+  for await (const chunk of process.stdin) input += chunk;
 
   let data;
   try {
@@ -458,9 +265,7 @@ async function main() {
 
   heartbeat.setCwd(data?.cwd);
   const command = data.tool_input?.command;
-  if (typeof command !== 'string') {
-    return;
-  }
+  if (typeof command !== 'string') return;
 
   const shell = TOOL_SHELLS[data.tool_name];
   if (isCdCommand(command, { shell })) {
@@ -479,10 +284,7 @@ async function main() {
       }));
       return;
     }
-    console.log(JSON.stringify({
-      decision: 'block',
-      reason: DENY_REASON
-    }));
+    console.log(JSON.stringify({ decision: 'block', reason: DENY_REASON }));
   }
   // Silent return = allow
 }

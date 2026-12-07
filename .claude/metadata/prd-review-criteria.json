@@ -55,7 +55,7 @@
       "name": "Story priorities assigned",
       "description": "Check for priority indicators",
       "type": "objective",
-      "autoCheckMethod": "Check if stories have priority indicators (P0/P1/P2) or priority ordering",
+      "autoCheckMethod": "Check if stories have priority indicators (levels on the board's priority scale, .gh-pmu.json fields.priority.values) or priority ordering",
       "requiresTestPlan": false
     },
     {

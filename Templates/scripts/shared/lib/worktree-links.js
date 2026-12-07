@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
+ * @framework-script 0.128.0
  * worktree-links.js — Hub link recreation in worktrees, and the platform
  * link/unlink helpers teardown shares (#3123, PRD Concurrent-Work Story 1.6)
  *
@@ -44,11 +44,15 @@
  * ONLY a link — a real directory is refused — so teardown can unlink first
  * and never delete through a link.
  *
- * Node built-ins only (deployed hooks and helpers resolve from the hub, #2418).
+ * Node built-ins and the dependency-free glob-grammar.js beside this file only
+ * (deployed hooks and helpers resolve from the hub, #2418).
  */
 
 const fs = require('fs');
 const path = require('path');
+// #4256: the glob grammar scope-drift-check.js matches with, shared rather than
+// mirrored here. Its own module, so loading this one does not load the drift gate.
+const { findClassEnd, findBraceGroup, classToRegex } = require('./glob-grammar.js');
 
 /** The hub-managed directories a PHM project links, as the manifest names them. */
 const DEFAULT_CANDIDATES = Object.freeze(['.claude/metadata', '.claude/recipes', '.claude/scripts/shared', '.claude/hooks']);
@@ -260,11 +264,18 @@ function detectLayout({ root, platform = process.platform }) {
  * repository, where these paths are authored) the set is empty and nothing
  * is a hit. Comparison is case-insensitive on win32.
  *
- * @param {{root: string, paths?: string[], platform?: string}} input
+ *
+ * `literal: true` (#4256) is for a caller passing concrete paths — the files a
+ * member's commits touched. Each is then compared as a path and never read as
+ * a glob, as scope-drift-check.js `globMatch` tries the literal path first: a
+ * real file named `pages/[id].js` or `.claude/{hooks,rules}/x.js` is a hit only
+ * at or under a link. Without it an entry is a declaration, read as a glob.
+ *
+ * @param {{root: string, paths?: string[], literal?: boolean, platform?: string}} input
  * @returns {{layout: string, source: string, reason: string, hubLinked: string[],
  *   hits: Array<{path: string, linkedDir: string}>}}
  */
-function hubLinkedPaths({ root, paths = [], platform = process.platform }) {
+function hubLinkedPaths({ root, paths = [], literal = false, platform = process.platform }) {
   const detected = detectLayout({ root, platform });
   const out = { layout: detected.layout, source: detected.source, reason: detected.reason, hubLinked: [], hits: [] };
   if (detected.layout !== 'phm') return out;
@@ -274,7 +285,25 @@ function hubLinkedPaths({ root, paths = [], platform = process.platform }) {
   );
   const key = platform === 'win32' ? (p) => p.toLowerCase() : (p) => p;
   for (const p of paths) {
-    const rel = norm(p);
+    // Whether the entry is a directory entry is read before norm strips the
+    // trailing "/" that says so (#4255). An empty entry names nothing.
+    const written = String(p).trim().replace(/\\/g, '/');
+    if (written === '') continue;
+    const isDirEntry = written.endsWith('/');
+    const rel = norm(written) === '.' ? '' : norm(written);
+    if (rel === '') {
+      // The repository root (`./`, `.`): a directory entry holding every link,
+      // reported as written — its normalized form is empty. A `literal` caller
+      // passes files, and no file is the root.
+      if (!literal && out.hubLinked.length > 0) out.hits.push({ path: written, linkedDir: out.hubLinked[0] });
+      continue;
+    }
+    // A glob directory entry (`.claude/*/`) means the files under each
+    // directory it matches, so it is tested as that glob with `/**` appended
+    // and reported as written: without its "/" it would read as the no-hit
+    // glob `.claude/*`.
+    const globDir = !literal && isDirEntry && GLOB_CHARS.test(rel);
+    const pattern = globDir ? `${rel}/**` : rel;
     // One rule (#4118 and its review): hub-linked-scope asks what a declared
     // entry points the work at, not what scope-drift-check.js globMatch
     // licenses. A wrongly flagged declaration is cheap (narrow it); a missed
@@ -286,11 +315,12 @@ function hubLinkedPaths({ root, paths = [], platform = process.platform }) {
     //   the `shared` junction, so it can only mean hub files.
     // - A glob means its match set: a hit only when it can match a path under
     //   a link (globReaches). `.claude/*` matches the real files directly in
-    //   `.claude/` and stops at a link's own name, so it is no hit.
+    //   `.claude/` and stops at a link's own name, so it is no hit. Skipped
+    //   for a `literal` caller (#4256), whose paths are files, never globs.
     const linkedDir = out.hubLinked.find((d) => key(rel) === key(d) || key(rel).startsWith(`${key(d)}/`)
       || key(d).startsWith(`${key(rel)}/`)
-      || (GLOB_CHARS.test(rel) && globReaches(key(rel), key(d))));
-    if (linkedDir) out.hits.push({ path: rel, linkedDir });
+      || (!literal && GLOB_CHARS.test(rel) && globReaches(key(pattern), key(d))));
+    if (linkedDir) out.hits.push({ path: globDir ? `${rel}/` : rel, linkedDir });
   }
   return out;
 }
@@ -300,72 +330,26 @@ const GLOB_CHARS = /[*?[{]/;
 /**
  * Expand the brace groups of a glob (`a/{b,c/d}` -> `a/b`, `a/c/d`) so each
  * alternative can be split into segments. A `{` with no top-level comma or
- * no closer stays literal, as scope-drift-check.js reads it.
+ * no closer stays literal: the group is read by glob-grammar.js
+ * `findBraceGroup`, the reader scope-drift-check.js matches with (#4256).
  */
 function expandBraces(pattern) {
-  // The first `{` outside a `[...]` class: a class is read before a brace.
-  let start = -1;
-  for (let j = 0; j < pattern.length && start === -1; j++) {
+  for (let j = 0; j < pattern.length; j++) {
     if (pattern[j] === '[') {
+      // A class is read before a brace: a `{` inside one is a member.
       const end = findClassEnd(pattern, j);
-      if (end !== -1 && classRegex(pattern.slice(j + 1, end)) !== null) j = end;
-    } else if (pattern[j] === '{') start = j;
-  }
-  if (start === -1) return [pattern];
-  let depth = 0;
-  let from = start + 1;
-  const alternatives = [];
-  for (let j = start; j < pattern.length; j++) {
-    const c = pattern[j];
-    if (c === '[') {
-      // A comma or brace inside a class is a member, not a separator.
-      const end = findClassEnd(pattern, j);
-      if (end !== -1) j = end;
-    } else if (c === '{') depth++;
-    else if (c === ',' && depth === 1) { alternatives.push(pattern.slice(from, j)); from = j + 1; }
-    else if (c === '}' && --depth === 0) {
-      if (alternatives.length === 0) break;
-      alternatives.push(pattern.slice(from, j));
-      const head = pattern.slice(0, start);
-      const tail = pattern.slice(j + 1);
-      return alternatives.flatMap((alt) => expandBraces(head + alt + tail));
+      if (end !== -1 && classToRegex(pattern.slice(j + 1, end)) !== null) j = end;
+    } else if (pattern[j] === '{') {
+      const group = findBraceGroup(pattern, j);
+      // No group: a literal `{`, kept, and the scan goes on to any later group.
+      if (group) {
+        const head = pattern.slice(0, j);
+        const tail = pattern.slice(group.end + 1);
+        return group.alternatives.flatMap((alt) => expandBraces(head + alt + tail));
+      }
     }
   }
-  // Literal `{`: keep it and expand any later group.
-  return expandBraces(pattern.slice(start + 1)).map((rest) => pattern.slice(0, start + 1) + rest);
-}
-
-/**
- * Index of the `]` closing a class opened at `start`, or -1 — read as
- * scope-drift-check.js `findClassEnd` reads it (mirrored: that module does not
- * export it). A `]` right after the opener, or after its `!`/`^`, is a member.
- */
-function findClassEnd(pattern, start) {
-  let j = start + 1;
-  if (pattern[j] === '!' || pattern[j] === '^') j++;
-  if (pattern[j] === ']') j++;
-  while (j < pattern.length && pattern[j] !== ']') {
-    if (pattern[j] === '/') return -1;
-    j++;
-  }
-  return j < pattern.length ? j : -1;
-}
-
-/**
- * A `[...]` body as a regex class, or null when the regex engine rejects it
- * (then the `[` is literal) — scope-drift-check.js `classToRegex`, mirrored.
- */
-function classRegex(body) {
-  let negate = false;
-  if (body[0] === '!' || body[0] === '^') { negate = true; body = body.slice(1); }
-  body = body.replace(/[\\\]^]/g, (m) => '\\' + m);
-  const cls = negate ? `[^${body}]` : `[${body}]`;
-  try {
-    new RegExp(cls);
-  } catch {
-    return null;
-  }
-  return cls;
+  return [pattern];
 }
 
 /** One glob segment (no `/`) as a regex body: `*`, `?` and `[...]` within the segment. */
@@ -374,7 +358,9 @@ function segmentRegexBody(seg) {
   for (let i = 0; i < seg.length; i++) {
     const c = seg[i];
     const end = c === '[' ? findClassEnd(seg, i) : -1;
-    const cls = end !== -1 ? classRegex(seg.slice(i + 1, end)) : null;
+    // A negated class comes back with a `(?!/)` guard, which scope-drift-check.js
+    // needs across segments and which changes nothing inside one.
+    const cls = end !== -1 ? classToRegex(seg.slice(i + 1, end)) : null;
     if (c === '*') re += '[^/]*';
     else if (c === '?') re += '[^/]';
     else if (cls) {

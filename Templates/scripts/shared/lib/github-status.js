@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.127.0
+ * @framework-script 0.128.0
  * github-status.js — Advisory GitHub service-status pre-flight (#4206)
  *
  * /done, /prepare-release, /prepare-beta and /merge-branch push, open PRs,

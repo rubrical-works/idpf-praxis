@@ -36,15 +36,15 @@ These commands operate entirely through the GitHub API. Multiple sessions can ru
 | Command | What It Does |
 |---------|--------------|
 | `/review-issue #N` | Fetches issue, evaluates criteria, posts review comment |
-| `/review-proposal #N` | Reads proposal file (read-only), evaluates, posts comment |
-| `/review-prd #N` | Reads PRD file (read-only), evaluates, posts comment |
-| `/review-test-plan #N` | Reads test plan file (read-only), evaluates, posts comment |
+| `/review-proposal #N` | Reads proposal file, evaluates, posts comment, logs the review in the file and commits that file |
+| `/review-prd #N` | Reads PRD file, evaluates, posts comment, logs the review in the file and commits that file |
+| `/review-test-plan #N` | Reads test plan file, evaluates, posts comment, logs the review in the file and commits that file |
 | `/resolve-review #N` | Reads review comment, applies fixes via API, re-reviews |
 | `/bug <title>` | Creates issue via API |
 | `/enhancement <title>` | Creates issue via API |
 | `/assign-branch #N` | Moves issue on project board via API |
 
-The review commands read local files (proposals, PRDs, test plans) but only for context — they don't modify them. The output goes to GitHub as a comment.
+`/review-issue` reads local files only for context — it doesn't modify them, and its output goes to GitHub as a comment. The document reviews (`/review-proposal`, `/review-prd`, `/review-test-plan`) also record the review in the document itself (the `**Reviews:** N` count and a Review Log row) and then commit that one file as `Refs #N` (#4311). The commit stages only the named document and commits it with `git commit -- <path>`, so a path the git session has staged stays out of it; a commit that fails is reported and the document is left on disk uncommitted, never rolled back. Running them beside the git session is still safe on different documents, but each one adds a commit to the shared branch.
 
 `/resolve-review` is the interesting case. For issue reviews, every fix is an API call: `gh issue edit` for titles and bodies, `gh pmu move` for priorities, `gh issue edit --add-label` for labels. No local files change. For proposal or PRD reviews, most findings are also API-fixable — but occasionally a finding asks the user to revise the document text itself. That edit touches a local file, which brings us to the next category.
 
@@ -55,8 +55,8 @@ These situations involve writing to files in the working tree. They're not dange
 | Situation | Risk |
 |-----------|------|
 | `/resolve-review` on a proposal/PRD with document-level findings | May edit the `.md` file |
-| `/proposal <title>` | Creates a new file in `Proposal/` |
-| `/create-prd` | Creates a new file in `PRD/` |
+| `/proposal <title>` | Creates a new file in `Proposal/` and commits it |
+| `/create-prd` | Creates a new file in `PRD/`, moves the proposal to `Proposal/Implemented/`, and commits both |
 
 **Mitigation:** If two sessions are resolving reviews on *different* proposals or PRDs, the file edits won't collide — they're writing to different files. Conflicts only arise if two sessions edit the *same* file.
 
@@ -83,7 +83,7 @@ Any task that involves writing code, running tests, or committing changes belong
 
 **Session A — The Git Session.** This session owns the working tree. It runs `/work`, writes code, commits, runs tests, and eventually runs `/prepare-release`. It is the only session that modifies files and interacts with git.
 
-**Sessions B, C, D... — Review Sessions.** These sessions run `/review-issue`, `/resolve-review`, and other API-only commands. They can operate on different issues simultaneously. They read the codebase for context but don't write to it.
+**Sessions B, C, D... — Review Sessions.** These sessions run `/review-issue`, `/resolve-review`, and other API-only commands. They can operate on different issues simultaneously. They read the codebase for context and write to it only when a document review logs and commits the reviewed proposal, PRD or test plan.
 
 ### Starting Concurrent Sessions
 
@@ -107,7 +107,7 @@ Session Initialized             Session Initialized             Session Initiali
   ...                            ...                             ...
 ```
 
-Each session loads the same `CLAUDE.md`, rules, and charter independently. Each gets its own context window. The review sessions will have access to the same files for read-only context. They simply won't create commits or modify files.
+Each session loads the same `CLAUDE.md`, rules, and charter independently. Each gets its own context window. The review sessions will have access to the same files for read-only context. They won't create commits or modify files, apart from a document review's commit of the document it reviewed.
 
 ### Coordination Pattern
 
@@ -213,7 +213,7 @@ But in IDPF workflows, review is often the bottleneck. A release with twenty sto
 
 | What | Where | How Many Sessions |
 |------|-------|-------------------|
-| Reviews (`/review-issue`, `/review-prd`, etc.) | GitHub API | As many as needed |
+| Reviews (`/review-issue`, `/review-prd`, etc.) | GitHub API; a document review also commits the reviewed document | As many as needed |
 | Review resolution (`/resolve-review`) | GitHub API (usually) | As many as needed, on different issues |
 | Issue creation (`/bug`, `/enhancement`) | GitHub API | As many as needed |
 | Board management (`/assign-branch`) | GitHub API | As many as needed |

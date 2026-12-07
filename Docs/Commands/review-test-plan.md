@@ -6,7 +6,7 @@ Review a TDD test plan against its source PRD for coverage completeness.
 
 | Argument | Required | Description |
 |----------|----------|-------------|
-| `#issue` | Yes | Issue number linked to the test plan (e.g., `#42` or `42`) |
+| `#issue` | Yes | Issue number linked to the test plan (e.g., `#42`, `42`, `owner/repo#42`, or an issue URL) |
 | `--mode` | No | Transient review mode override: `solo`, `team`, or `enterprise` |
 | `--force` | No | Force re-review even if issue already has the `reviewed` label |
 | `--help` | No | Open this page. Takes precedence over every other argument and performs no action. |
@@ -29,5 +29,6 @@ Review a TDD test plan against its source PRD for coverage completeness.
 - **Approval gates are rolled up from the findings, not checked by position.** A gate is checkable only when every review criterion backing it passed. Checkable gates are confirmed with you before anything is written; a blocked gate is shown with the criterion that blocked it and its evidence, and you are asked whether to accept the risk. Accepted gates are checked in both the approval issue's Review Checklist and the test plan's Approval Checklist, matched by text, and every decision is recorded verbatim in an `## Approval Decisions` section of the issue body. A blocked gate whose risk you accept has its box checked too, so the approval issue can close with `/done`; a declined or unanswered risk prompt leaves the box unchecked, and a gate whose text matches no checklist line is never written. Declining writes nothing.
 - **`testPlanGateConfirmation`** in `framework-config.json` controls the confirmation prompt. `always` (the default when the key is absent) confirms every checkable gate. `when-blocked` writes each checkable gate that is marked auto-checkable (one the review findings can decide) without asking, and records it as `auto-checked (testPlanGateConfirmation: when-blocked)` rather than as your answer; a gate that needs a human still gets the confirmation prompt, and a blocked gate still gets the risk prompt. An unrecognized value falls back to `always` with a warning. The prompt is the default because the session that generated a plan may also review it.
 - Updates `**Reviews:** N` and appends a row to the `## Review Log` table in the test plan file; never edits existing rows
+- **Commits the test plan document after the review** — the review log update and any Approval Checklist boxes the review checked. Only the test plan file is staged, and the commit references the approval issue (`Refs #N`), never a closing keyword. The commit SHA appears in the closing report; when nothing changed, no commit is made. If the commit fails, the error is reported and the review stays on disk uncommitted
 - Subjective criteria are skipped in `solo` mode; coverage gaps are reported as bullet points (not tables) for `/resolve-review` parser compatibility
 - Self-contained: handles document update and finalize script directly without delegating to a calling orchestrator
