@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.128.0
+ * @framework-script 0.129.0
  * @description Input validation utilities to prevent command injection, path traversal, and ReDoS from externally-sourced inputs. Exports validateIssueNumber(), validateBranchName(), validatePath(), and related guards. Used by all preamble scripts accepting user input.
  * @checksum sha256:placeholder
  *
@@ -276,16 +276,26 @@ function safePath(base, userPath) {
   return resolved;
 }
 
-// Reserved DOS device names (#3772). Matched against the part before the first
-// dot, since win32 reserves them with or without an extension (NUL.txt).
-const WIN32_DEVICE_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+// Reserved DOS device names (#3772), including COM/LPT with a superscript digit
+// (#4345). Matched against the part before the first dot with trailing ASCII
+// spaces removed, since win32 reserves them with or without an extension (NUL.txt)
+// and strips trailing spaces and dots ('NUL ', 'aux.', 'NUL .txt'). Other Unicode
+// whitespace is not stripped by win32, so it is kept ('NUL' + U+00A0 is a plain name).
+const WIN32_DEVICE_NAME = /^(con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3])$/i;
+
+// Characters win32 forbids in a file name: ':' (NTFS alternate data streams,
+// #3772) and < > " | ? * (#4345).
+const WIN32_FORBIDDEN_CHAR = /[:<>"|?*]/;
 
 /**
  * Validate a filename is a simple name (no path separators) that is safe to
  * create. Rejects the exact names `.` and `..` (a `..` inside a name such as
  * `v1..2.txt` is not a traversal once separators are rejected), NUL and other
- * control characters, and on win32 `:` (NTFS alternate data streams) and the
- * reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9).
+ * control characters, and on win32 `:` (NTFS alternate data streams), the other
+ * characters Windows forbids in file names (`<>"|?*`) and the
+ * reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9, and COM/LPT with a
+ * superscript 1-3), also when followed by trailing spaces or dots, which win32
+ * strips.
  * @param {string} name
  * @param {string} [platform=process.platform] - Platform whose filesystem rules apply
  * @returns {string} Validated filename
@@ -299,7 +309,7 @@ function validateFilename(name, platform = process.platform) {
     /[/\\]/.test(name) ||
     name === '.' || name === '..' ||
     /[\x00-\x1f\x7f]/.test(name) ||
-    (platform === 'win32' && (name.includes(':') || WIN32_DEVICE_NAME.test(name.split('.')[0])));
+    (platform === 'win32' && (WIN32_FORBIDDEN_CHAR.test(name) || WIN32_DEVICE_NAME.test(name.split('.')[0].replace(/ +$/, ''))));
   if (unsafe) {
     // JSON.stringify so a control character in the name cannot reach the message raw
     throw new Error(`Unsafe filename: ${JSON.stringify(name.substring(0, 30))}`);

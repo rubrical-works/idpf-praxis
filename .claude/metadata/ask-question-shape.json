@@ -11,5 +11,5 @@
     "header": "Shorten `header` to at most {maxHeaderLength} characters.",
     "options": "Offer at most {maxOptions} options: merge or drop the rest, or split the decision into two questions."
   },
-  "pointer": "Templates, the context table and previews: `{frameworkPath}/Reference/AskUserQuestion-Shape.md`."
+  "pointer": "Templates, the context table and changes in the question text: `{frameworkPath}/Reference/AskUserQuestion-Shape.md`."
 }

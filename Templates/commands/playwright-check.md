@@ -1,5 +1,5 @@
 ---
-version: "v0.128.0"
+version: "v0.129.0"
 description: Verify the Playwright installation and browser availability, using the IDPF framework.
 argument-hint: "[--fix] [--help]"
 copyright: "Rubrical Works (c) 2026"

@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.128.0
+ * @framework-script 0.129.0
  * @description GitHub CLI wrapper with retry logic, transient-error detection, and safe exec helpers. Exports ghExec(), ghQuery(), isTransientError(), and related utilities. Used by most preamble and workflow scripts.
  * @checksum sha256:placeholder
  *
@@ -492,7 +492,7 @@ function splitShell(text) {
     // The index after the quoted text that opens at `q` (a `'` or `"`); in double
     // quotes a `\` escapes the next character. A `$( … )` inside double quotes is
     // a fresh quoting context in bash, so its quotes never end the span: it is
-    // skipped whole. block-cd.js `skipQuoted` reads both the same way (#4290, #4308).
+    // skipped whole (#4290, #4308).
     const skipQuoted = (q) => {
         let j = q + 1;
         while (j < s.length && s[j] !== s[q]) {
@@ -507,8 +507,7 @@ function splitShell(text) {
     };
     // The index of the backtick closing the backtick substitution whose body
     // starts at `from`, or `s.length` when it is unterminated: a backslash-escaped
-    // character (`` \` ``) never ends the body. As block-cd.js `closeBacktick`
-    // (#4306, #4321).
+    // character (`` \` ``) never ends the body (#4306, #4321).
     const closeBacktick = (from) => {
         let j = from;
         while (j < s.length && s[j] !== '`') j += s[j] === '\\' ? 2 : 1;
@@ -518,8 +517,7 @@ function splitShell(text) {
     // or -1 when none does. A quoted paren is skipped; a backslash-escaped
     // character (`\'`, `\"`, `\)`) is literal, never a quote or paren. A backtick
     // substitution is skipped whole, to its next unescaped backtick, and a `#`
-    // starting a word comments out the rest of its line. block-cd.js `closeParen`
-    // reads all four the same way (#4290, #4308, #4321).
+    // starting a word comments out the rest of its line (#4290, #4308, #4321).
     const closeParen = (from) => {
         let depth = 1;
         let j = from;
@@ -547,8 +545,7 @@ function splitShell(text) {
     };
     // The body is pushed as bash runs it (#4321): inside backticks a backslash
     // before `` ` ``, `$` or `\` is removed, so a nested escaped pair is a
-    // substitution of its own; any other backslash stays. As block-cd.js
-    // `unescapeBacktickBody`.
+    // substitution of its own; any other backslash stays.
     const takeBacktick = (i) => {
         const j = closeBacktick(i + 1);
         nested.push(s.slice(i + 1, j).replace(/\\([`$\\])/g, '$1'));
@@ -571,7 +568,7 @@ function splitShell(text) {
             else k++;
         }
     };
-    // `$(( … ))` is arithmetic expansion, as in block-cd.js (#4276, #4293): returns
+    // `$(( … ))` is arithmetic expansion, as bash reads it (#4276, #4293): returns
     // its text as `arithmetic`. Any other `$(…)` is a command substitution.
     const takeDollarParen = (i) => {
         if (s[i + 2] === '(') {
@@ -591,7 +588,7 @@ function splitShell(text) {
         const strip = s[j] === '-';
         if (strip) j++;
         while (s[j] === ' ' || s[j] === '\t') j++;
-        // Quote removal on the delimiter word, as in block-cd.js (#4155, #4228):
+        // Quote removal on the delimiter word, as bash does it (#4155, #4228):
         // `<<\EOF`, `<<E"OF"` and `<<'E'OF` all end at `EOF`. A quoted empty word
         // (`<<''`, `<<""`) still opens a heredoc: bash ends it at the first empty line (#4227).
         let delim = '';
@@ -679,7 +676,7 @@ function splitShell(text) {
             continue;
         }
         if (c === '`') { endWord(); i = takeBacktick(i); continue; }
-        // A bare `(( … ))` arithmetic command is one word, as in block-cd.js (#4249):
+        // A bare `(( … ))` arithmetic command is one word, as bash reads it (#4249):
         // its `<<` is a shift, never a heredoc. `$(( … ))` goes through takeDollarParen.
         // When arithmeticClose finds no arithmetic, bash runs nested subshells, so the
         // form falls through to the `(` operator and its gh counts.

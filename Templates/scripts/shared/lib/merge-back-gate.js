@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.128.0
+ * @framework-script 0.129.0
  * merge-back-gate.js — The Merge-Back Review Gate for concurrent `/work`
  * (#3130, PRD Concurrent-Work Story 1.13)
  *
@@ -3252,13 +3252,28 @@ function settleCorrectness({ issue, decision, tier3, root = process.cwd(), git, 
     // never relabels an outside-the-ACs finding as outside the declared scope.
     // Matched on the line too: an outside-AC finding can share its criterion
     // and file with an in-AC one, and must not mark it (#4157 review).
+    // #4356: a finding held in toFile until the review admits keeps the
+    // parent's rubric class, and a low-impact one its floor, so a later
+    // cycle files or logs it even when the re-review does not repeat it.
     const findings = decision.correctness.map((f) => {
       const t = (decision.toFile || []).find((x) => sameFinding(x.finding, f) && x.finding.line === f.line);
-      return { ...f, outOfScope: !!t, ...(t && t.reason ? { fileReason: t.reason } : {}) };
+      const c = t ? classificationOf(f, classifications) : {};
+      const low = (decision.notFiled || []).find((n) => sameFinding(n.finding, f) && n.finding.line === f.line);
+      return {
+        ...f, outOfScope: !!t, ...(t && t.reason ? { fileReason: t.reason } : {}),
+        ...(c.entry ? { classification: c.entry } : {}),
+        ...(low ? { lowImpact: { source: low.source, ...(low.why ? { why: low.why } : {}) } } : {}),
+      };
     });
     // Numbers an earlier filing halt kept stay in the record (#3907 review).
     const priorRecord = readFixRecord(root, issue) || {};
     const kept = priorRecord.filed;
+    // #4356 review: an outside-scope finding an earlier fix decision deferred,
+    // which this re-review did not repeat, is still unfiled — carried into
+    // the record, so the cycle that finally admits files or logs it.
+    const priorList = Array.isArray(priorRecord.findings) ? priorRecord.findings : [];
+    const stillPaired = pairFindings(priorList, decision.correctness);
+    findings.push(...priorList.filter((p) => (p.outOfScope === true || p.outsideScope === true) && !stillPaired.has(p)));
     // #4021: the paths this cycle may expand into; Tier 1's re-run reads them.
     // #4117: a path an earlier scope-declared recovery carried stays carried.
     const expandedScope = [...new Set([
@@ -3284,12 +3299,40 @@ function settleCorrectness({ issue, decision, tier3, root = process.cwd(), git, 
   const priorOfNow = new Map([...paired].map(([p, now]) => [now, p]));
   const priorOf = (finding) => priorOfNow.get(finding)
     || priorFindings.find((p) => ![...paired.keys()].includes(p) && sameFinding(p, finding) && p.line === finding.line) || null;
-  const candidates = (decision.toFile || []).map((t) => {
+  const current = (decision.toFile || []).map((t) => {
     const was = priorOf(t.finding);
     return was && was.outOfScope && sameOutsideScope(was, t.finding) ?{ ...t, reason: was.fileReason || FILE_REASONS.outsideScope } : t;
   });
+  // #4356: an outside-scope finding is never fixed by design, so a re-review
+  // that does not repeat it has not resolved it. The earlier finding itself
+  // joins the filing set — filed or logged at its recorded class — and the
+  // table below pairs it with its own row.
+  const isOutside = (p) => p.outOfScope === true || p.outsideScope === true;
+  const handledNow = (p) => paired.has(p) || [...(decision.toFile || []), ...(decision.notFiled || [])].some((x) => priorOf(x.finding) === p);
+  const unrepeated = priorFindings.filter((p) => isOutside(p) && !handledNow(p));
+  const candidates = [...current, ...unrepeated.filter((p) => p.outOfScope).map((p) => ({ finding: p, reason: p.fileReason || FILE_REASONS.outsideScope }))];
   // #4340: classified against the rubric's file threshold — filed, or logged.
-  const notFiledList = decision.notFiled || [];
+  const notFiledList = [
+    ...(decision.notFiled || []),
+    ...unrepeated.filter((p) => !p.outOfScope && p.lowImpact).map((p) => ({ finding: p, source: p.lowImpact.source, ...(p.lowImpact.why ? { why: p.lowImpact.why } : {}) })),
+  ];
+  // The class the parent gave a deferred finding at the fix decision stands
+  // when this pass's classifications do not name it (#4356). The fix record
+  // carries no --classifications-sha, so a recalled class can only file: one
+  // below the file threshold is dropped and the finding files at the
+  // threshold, never logged on an unvouched word (#4356 review).
+  const recalled = unrepeated.filter((p) => p.classification).map((p) => ({ criterion: p.criterion, file: p.file, line: p.line, ...p.classification }));
+  const recallInto = (rub) => {
+    if (!recalled.length || !rub || !rub.ok) return;
+    const ps = require('./priority-scale.js');
+    const filing = recalled.filter((r) => {
+      const c = rub.classes.get(r.class);
+      return c && ps.isAtOrAbove(c.priority, rub.threshold, rub.scale);
+    });
+    if (!filing.length) return;
+    if (classifications === undefined || classifications === null) classifications = filing;
+    else if (Array.isArray(classifications)) classifications = [...classifications, ...filing];
+  };
   const cls = classes || loadCriterionClasses(root);
   let filingRubric = null;
   let toFile = candidates;
@@ -3305,6 +3348,7 @@ function settleCorrectness({ issue, decision, tier3, root = process.cwd(), git, 
       return { action: 'halt', issue, attributedTo: 'filing', findings: decision.findings || findingLines(null, tier3), filed: [], report };
     }
     const usable = filingRubric.ok ? filingRubric : { scale: [], threshold: null, classes: new Map() };
+    recallInto(filingRubric);
     const split = decideFiling({
       toFile: candidates, notFiled: notFiledList, classifications, rubric: usable,
       isDeployed: isDeployed || ((f) => deployedPerManifest(f, root)), securityCriteria: securityCriteriaOf(cls),
@@ -3405,20 +3449,23 @@ function settleCorrectness({ issue, decision, tier3, root = process.cwd(), git, 
   const filedShown = new Set();
   const loggedShown = new Set();
   for (const p of priorFindings) {
-    const commits = fixingCommits({ git, issue, from: prior.reviewedHead, head, file: p.file });
+    // #4356: an outside-scope finding is never fixed by the cycle, so no
+    // commit is credited to it and it is never listed as fixed.
+    const outside = isOutside(p);
+    const commits = outside ? [] : fixingCommits({ git, issue, from: prior.reviewedHead, head, file: p.file });
     const now = paired.get(p);
-    let fl = now ? filed.find((x) => x.finding === now) : null;
+    let fl = filed.find((x) => x.finding === (now || p)) || null;
     // A finding filed with no re-review match (outside scope at the first
     // review) pairs with its own earlier finding.
     if (!fl && !now) fl = filed.find((x) => !filedShown.has(x) && !nonPass.includes(x.finding) && sameFinding(x.finding, p) && x.finding.line === p.line) || null;
     if (fl) filedShown.add(fl);
-    const lg = !fl && now ? belowThreshold.find((x) => x.finding === now) : null;
+    const lg = fl ? null : (now ? belowThreshold.find((x) => x.finding === now) : logged.find((x) => x.finding === p)) || null;
     if (lg) loggedShown.add(lg);
-    let result = now ? 'still flagged' : 'resolved';
+    let result = now ? 'still flagged' : (outside ? 'not fixed — outside scope, not repeated by the re-review' : 'resolved');
     if (fl) result = `${now ? 'still flagged' : 'not fixed'} → ${filedResult(fl)}`;
-    else if (lg) result = `still flagged → logged (${lg.reason}) — ${lg.why}`;
+    else if (lg) result = `${now ? 'still flagged' : 'not fixed'} → logged (${lg.reason}) — ${lg.why}`;
     rows.push({ finding: p, commits, result });
-    if (!fl && !now) fixed.push({ criterion: p.criterion, file: p.file, line: p.line, commits });
+    if (!fl && !now && !outside) fixed.push({ criterion: p.criterion, file: p.file, line: p.line, commits });
   }
   for (const fl of filed) {
     if (filedShown.has(fl)) continue;

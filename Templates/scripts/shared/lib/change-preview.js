@@ -1,23 +1,30 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.128.0
- * @description Compose the AskUserQuestion preview for a proposed change as summary, then AFTER, then BEFORE: the whole change within the line budget, or AFTER clipped and BEFORE kept as one clipped line plus the complete change in a scratch file outside the repository root (#3859, #3848, #3909).
+ * @framework-script 0.129.0
+ * @description Compose a proposed change for an AskUserQuestion prompt as summary, then AFTER, then BEFORE: the whole change within the line budget, or AFTER clipped and BEFORE kept as one clipped line plus the complete change in a scratch file outside the repository root. Returned as questionText for the active question-field shape and as preview for the suspended preview shape (#3859, #3848, #3909, #4353).
  *
  * change-preview.js
  *
  * `/resolve-review` Step 3 (and `/review-issue` Step 3c, which runs it) asks
- * the user to accept a change in an AskUserQuestion whose preview pane clips
- * what does not fit. The user decides from that pane alone: text printed
- * above the call is not visible while the dialog is open. The format —
- * `{frameworkPath}/Reference/AskUserQuestion-Shape.md` § Previews that show a
- * change — was prose the model executed; this module makes it deterministic
+ * the user to accept a change in an AskUserQuestion. The user decides from
+ * the prompt itself: markdown printed before the call collapses once a tool
+ * call precedes it in the turn. The format —
+ * `{frameworkPath}/Reference/AskUserQuestion-Shape.md` § Changes shown in the
+ * question — was prose the model executed; this module makes it deterministic
  * and testable. The two summary lines (`Changes:` / `Effect:`) are Claude's;
  * the verbatim AFTER and BEFORE below them are built here.
+ *
+ * Two forms from one build (#4353): `questionText`, everything above the
+ * question sentence in the `question` field (the caller appends the
+ * sentence), and `preview`, the same text for an option `preview`. Claude
+ * Code 2.1.339 refuses every option `preview` in the terminal, so the preview
+ * shape is suspended; `preview` stays built and tested so restoring that
+ * shape is a spec change only.
  *
  *   node .claude/scripts/shared/lib/change-preview.js --issue N --summary-file <path> \
  *     --before-file <path> --after-file <path> --scratch-dir <dir> [--budget N]
  *
- * prints `{ ok, preview, description, scratchPath, condensed, lines }`, or
+ * prints `{ ok, questionText, preview, description, scratchPath, condensed, lines }`, or
  * `{ ok: false, error: { code, message } }`. Exit 0 / 1.
  *
  * The scratch directory is refused when it lies inside the repository root: a
@@ -34,8 +41,9 @@ const crypto = require('crypto');
 const { isIssueNumber } = require('./input-validation.js');
 
 /**
- * Preview lines visible before the pane clips in the smaller window measured
- * on 2026-11-23 (AskUserQuestion-Shape.md § Line budget, #3909).
+ * Change lines visible before the preview pane clips in the smaller window
+ * measured on 2026-11-23 (AskUserQuestion-Shape.md § Line budget, #3909); the
+ * question-field shape keeps the same budget (#4353).
  */
 const DEFAULT_BUDGET = 14;
 /**
@@ -105,7 +113,7 @@ function fullPreview(summary, before, after) {
 /**
  * Over the budget: the summary, AFTER clipped with a `… (+N more lines)`
  * marker when it overflows, then BEFORE as exactly one clipped line under
- * CLIPPED_HEADING. No blank separators — every line of the pane is content.
+ * CLIPPED_HEADING. No blank separators — every line within the budget is content.
  */
 function clippedPreview(summary, before, after, budget) {
   let oneLine = before === '' ? ABSENT : before.split('\n').map((l) => l.trim()).filter(Boolean).join(' ');
@@ -123,7 +131,7 @@ function fail(code, message) {
 }
 
 /**
- * Build the preview for one proposed change.
+ * Build the question text and the preview for one proposed change.
  *
  * @param {object} input
  * @param {number} input.issue - the issue the change is for (names the scratch file)
@@ -135,7 +143,7 @@ function fail(code, message) {
  * @param {string} [input.repoRoot] - defaults to the git root above the cwd
  * @param {object} [input.fs] - injectable `{ writeFileSync, existsSync }`
  * @param {Function} [input.random] - injectable suffix generator
- * @returns {{ ok: true, preview: string, description: string, scratchPath: ?string, condensed: boolean, lines: number }
+ * @returns {{ ok: true, questionText: string, preview: string, description: string, scratchPath: ?string, condensed: boolean, lines: number }
  *   | { ok: false, error: { code: string, message: string } }}
  */
 function buildChangePreview(input = {}) {
@@ -162,7 +170,7 @@ function buildChangePreview(input = {}) {
   const whole = fullPreview(summary, before, after);
   const wholeLines = whole.split('\n').length;
   if (wholeLines <= budget) {
-    return { ok: true, preview: whole, description: 'Apply the change shown', scratchPath: null, condensed: false, lines: wholeLines };
+    return { ok: true, questionText: whole, preview: whole, description: 'Apply the change shown', scratchPath: null, condensed: false, lines: wholeLines };
   }
 
   if (!scratchDir) {
@@ -175,15 +183,17 @@ function buildChangePreview(input = {}) {
   } catch (e) {
     return fail('SCRATCH_UNWRITABLE', `Cannot write ${scratchPath}: ${e.code || e.message}`);
   }
-  const preview = clippedPreview(summary, before, after, budget);
+  const clipped = clippedPreview(summary, before, after, budget);
   return {
     ok: true,
-    preview,
-    // The scratch path is named here only, never in the preview (#3909).
-    description: `Clipped preview — full change in ${scratchPath}`,
+    questionText: clipped,
+    preview: clipped,
+    // The scratch path is named here only, never in the change text (#3909);
+    // no "preview" in it, so it reads the same in either shape (#4353).
+    description: `Change clipped — complete change in ${scratchPath}`,
     scratchPath,
     condensed: true,
-    lines: preview.split('\n').length,
+    lines: clipped.split('\n').length,
   };
 }
 

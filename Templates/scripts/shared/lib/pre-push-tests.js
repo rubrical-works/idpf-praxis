@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.128.0
+ * @framework-script 0.129.0
  *
  * The pre-push test run (#3973): the tests covering every file a push would
  * publish, run locally before the push. One implementation for `/done` Step 0
