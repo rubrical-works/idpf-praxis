@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description List available CI features with enabled/disabled status. Detects active features by scanning workflow YAML files and formats output with status indicators. Part of the /ci --list subcommand.
  * @checksum sha256:placeholder
  *
@@ -37,6 +37,7 @@ function listCIFeatures(projectDir = process.cwd()) {
 function loadFeatureRegistry(overridePath) {
   const registryPath = overridePath || path.join(__dirname, '..', '..', 'metadata', 'ci-features.json');
 
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   if (!fs.existsSync(registryPath)) {
     throw new Error('CI features registry not found. Please reinstall the framework.');
   }

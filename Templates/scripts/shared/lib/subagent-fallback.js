@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Fall back to general-purpose when a framework agent type is not found, and report it once per run (#3500)
  *
  * An Agent call naming an unregistered type fails loudly — `Agent type
@@ -18,8 +18,11 @@
  *
  * CLI (for a parent session acting on one failed spawn):
  *   node subagent-fallback.js decide --error "<Agent error text>" [--seen <file>]
- *     → { fallback, role, reason, report } ; report is null when <file>
- *       already names the role, so a run reports each role once.
+ *     → { ok, fallback, role, reason, report[, warning] } ; report is null when
+ *       <file> already names the role or the per-role marker <file>.<role>
+ *       exists (created exclusively, so concurrent calls report a role once).
+ *       A failed append to <file> adds `warning`; a failed read of <file> or a
+ *       failed marker create returns { ok: false, error }.
  *
  * Runtime dependencies: Node built-ins only.
  */
@@ -136,9 +139,38 @@ function cli(argv, root = process.cwd()) {
   // Resolved once, so the path checked is the path written.
   const seenFile = seenArg ? path.resolve(root, seenArg) : null;
   if (seenFile) {
-    const seen = fs.existsSync(seenFile) ? fs.readFileSync(seenFile, 'utf8').split('\n').filter(Boolean) : [];
-    if (seen.includes(role)) report = null;
-    else fs.appendFileSync(seenFile, `${role}\n`);
+    // Read it directly rather than check first (#4363): a missing file is an empty one,
+    // and any other read failure is reported in the JSON envelope, never thrown.
+    let text = '';
+    try {
+      text = fs.readFileSync(seenFile, 'utf8');
+    } catch (e) {
+      if (!e || e.code !== 'ENOENT') {
+        return { ok: false, error: `--seen could not be read: ${(e && (e.code || e.message)) || 'unknown error'}` };
+      }
+    }
+    const seen = text.split('\n').filter(Boolean);
+    if (seen.includes(role)) {
+      report = null;
+    } else {
+      // Two calls can both read the file before either appends (#4363), so the
+      // first is decided by an exclusive create of a per-role marker beside it:
+      // only one call can create it, and the loser reports nothing.
+      try {
+        fs.writeFileSync(`${seenFile}.${role}`, '', { flag: 'wx' });
+      } catch (e) {
+        if (e && e.code === 'EEXIST') report = null;
+        else return { ok: false, error: `--seen could not be written: ${(e && (e.code || e.message)) || 'unknown error'}` };
+      }
+      if (report !== null) {
+        // The marker already records the role, so a failed append is a warning, not an error.
+        try {
+          fs.appendFileSync(seenFile, `${role}\n`);
+        } catch (e) {
+          return { ok: true, fallback: true, role, reason, report, warning: `--seen could not be written: ${(e && (e.code || e.message)) || 'unknown error'}` };
+        }
+      }
+    }
   }
   return { ok: true, fallback: true, role, reason, report };
 }

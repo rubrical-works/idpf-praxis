@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * glob-grammar.js — how a declared-scope glob reads `[...]` classes and
  * `{a,b}` groups (#4256).
  *

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Analyze interdependence between multiple issues.
  * Detects overlap, ordering dependencies, conflicts, and shared criteria
  * using config-driven evaluation dimensions.
@@ -91,11 +91,17 @@ function extractTokens(text) {
   // start with a letter, and a version-shaped token is dropped outright
   // (#3256): `0.110.0` and `v0.110.0` matched `\.\w{1,4}`, so every pair of
   // bugs filed on one release "shared a file" and add/remove keywords anywhere
-  // escalated them to severity-error conflicts.
-  const filePattern = /[\w./-]+\.[a-z]\w{0,3}/g;
-  const files = [...new Set((lower.match(filePattern) || []).filter(f =>
-    !f.startsWith('e.g') && !f.startsWith('i.e') && f.length > 3 && !isVersionLike(f)
-  ))];
+  // escalated them to severity-error conflicts. Read from the original text so
+  // a finding names the file as the issue spells it (#4358); one entry per
+  // file regardless of case, the first spelling kept.
+  const filePattern = /[\w./-]+\.[a-z]\w{0,3}/gi;
+  const seenFiles = new Set();
+  const files = (text.match(filePattern) || []).filter((f) => {
+    const key = f.toLowerCase();
+    if (key.startsWith('e.g') || key.startsWith('i.e') || f.length <= 3 || isVersionLike(key) || seenFiles.has(key)) return false;
+    seenFiles.add(key);
+    return true;
+  });
 
   // Extract significant words (5+ chars, not common English)
   const stopWords = new Set(['about', 'above', 'after', 'again', 'being', 'below',
@@ -132,11 +138,31 @@ function jaccardSimilarity(setA, setB) {
 }
 
 /**
+ * The files two issues share, for the overlap and conflicts dimensions (#4358).
+ *
+ * When both issues declare Files to modify, only the paths both declare count,
+ * as for ordering (#4199): a file one issue merely cites in its prose — the
+ * location of a review finding, say — is not scope it changes. The file tokens
+ * found anywhere in the title and body are the fallback for a pair where
+ * either issue declares nothing, the only signal such a pair has.
+ *
+ * @returns {{ files: string[], declared: boolean }}
+ */
+function sharedFilesOf(i, j, tokens, declared) {
+  if (declared[i].length > 0 && declared[j].length > 0) {
+    return { files: sharedDeclaredPaths(declared[i], declared[j]), declared: true };
+  }
+  const lowerJ = new Set(tokens[j].files.map(f => f.toLowerCase()));
+  return { files: tokens[i].files.filter(f => lowerJ.has(f.toLowerCase())), declared: false };
+}
+
+/**
  * Detect scope overlap between issue pairs.
  */
 function detectOverlap(issues, tokens, config) {
   const findings = [];
   const severity = (config.dimensions.overlap && config.dimensions.overlap.severity) || 'warning';
+  const declared = issues.map((iss) => declaredPathsOf(iss.body));
 
   for (let i = 0; i < issues.length; i++) {
     for (let j = i + 1; j < issues.length; j++) {
@@ -144,7 +170,8 @@ function detectOverlap(issues, tokens, config) {
       const b = tokens[j];
 
       // File overlap
-      const sharedFiles = a.files.filter(f => b.files.includes(f));
+      const shared = sharedFilesOf(i, j, tokens, declared);
+      const sharedFiles = shared.files;
       if (sharedFiles.length > 0) {
         findings.push({
           dimension: 'overlap',
@@ -154,8 +181,10 @@ function detectOverlap(issues, tokens, config) {
         });
       }
 
-      // Significant word overlap (high Jaccard = similar scope)
-      if (sharedFiles.length === 0) {
+      // Significant word overlap (high Jaccard = similar scope). Two issues
+      // that both declare their files and share none are disjoint by their own
+      // declaration; common wording does not relate them (#4358).
+      if (sharedFiles.length === 0 && !shared.declared) {
         const wordSim = jaccardSimilarity(a.words, b.words);
         if (wordSim > 0.3) {
           const shared = a.words.filter(w => b.words.includes(w)).slice(0, 5);
@@ -209,19 +238,28 @@ function wholeWord(term) {
   return new RegExp('\\b' + escaped + '(?:s|es|d|ed|ing)?\\b', 'i');
 }
 
-/** An issue's authored Files to modify, lowercased, forward slashes (#4199). */
+/**
+ * An issue's authored Files to modify, forward slashes (#4199), in the case the
+ * author wrote them: findings name them so (#4358), and every comparison
+ * lowercases its own copies.
+ */
 function declaredPathsOf(body) {
-  return (parseDeclaredScope(body || '').authoredPaths || []).map((p) => String(p).replace(/\\/g, '/').toLowerCase());
+  return (parseDeclaredScope(body || '').authoredPaths || []).map((p) => String(p).replace(/\\/g, '/'));
 }
 
 /**
- * Declared paths two issues share. A declared directory (trailing `/`) covers
- * the paths under it, and a declared glob covers the paths it matches, read as
- * scope-drift-check.js reads `**Files to modify:**`.
+ * Declared paths two issues share, as `a` spells them. A declared directory
+ * (trailing `/`) covers the paths under it, and a declared glob covers the
+ * paths it matches, read as scope-drift-check.js reads `**Files to modify:**`.
+ * Compared case-insensitively.
  */
 function sharedDeclaredPaths(a, b) {
   const covers = (x, y) => (x.endsWith('/') && y.startsWith(x)) || matchesAny(y, [x]);
-  return [...new Set([...a.filter((p) => b.some((q) => covers(p, q) || covers(q, p)))])];
+  const lowerB = b.map((q) => q.toLowerCase());
+  return [...new Set(a.filter((p) => {
+    const lp = p.toLowerCase();
+    return lowerB.some((q) => covers(lp, q) || covers(q, lp));
+  }))];
 }
 
 /**
@@ -320,7 +358,7 @@ function loadAccumulatorPaths(cwd) {
  * path, or the bare filename a body often uses instead.
  */
 function isAccumulatorToken(token, accumulatorPaths) {
-  const t = token.replace(/^\.\//, '');
+  const t = token.toLowerCase().replace(/^\.\//, '');
   return accumulatorPaths.some((p) => p === t || p.endsWith('/' + t));
 }
 
@@ -339,15 +377,16 @@ function detectConflicts(issues, tokens, config, accumulatorPaths = []) {
   const addRemove = (config.dimensions.conflicts &&
     config.dimensions.conflicts.conflictPatterns &&
     config.dimensions.conflicts.conflictPatterns.addRemove) || { add: [], remove: [] };
+  const declared = issues.map((iss) => declaredPathsOf(iss.body));
 
   for (let i = 0; i < issues.length; i++) {
     for (let j = i + 1; j < issues.length; j++) {
       const textA = ((issues[i].title || '') + ' ' + (issues[i].body || '')).toLowerCase();
       const textB = ((issues[j].title || '') + ' ' + (issues[j].body || '')).toLowerCase();
 
-      // Check shared scope first
-      const sharedFiles = tokens[i].files.filter(f =>
-        tokens[j].files.includes(f) && !isAccumulatorToken(f, accumulatorPaths));
+      // Check shared scope first: declared paths when both declare (#4358)
+      const sharedFiles = sharedFilesOf(i, j, tokens, declared).files.filter(f =>
+        !isAccumulatorToken(f, accumulatorPaths));
       if (sharedFiles.length === 0) continue;
 
       // Add/remove conflict: one adds to a file, the other removes it
@@ -458,6 +497,29 @@ function declaresCreationOf(body, sharedPaths, creationTerms) {
 }
 
 /**
+ * Whether a declared path can be one an issue creates (#4358): it resolves
+ * inside the working tree and nothing exists there yet. The path comes from an
+ * issue body, so one that escapes the tree (`..`, absolute) is never probed —
+ * and never read as a creation.
+ *
+ * A glob (`*`, `?`, `[`, `{`) is never creatable either (#4380): it never
+ * exists as a literal file, so the existence probe would always call it
+ * creatable, and a creation verb on its line would assert a provider.
+ *
+ * @param {string} declaredPath
+ * @param {string} cwd
+ * @returns {boolean}
+ */
+function isCreatable(declaredPath, cwd) {
+  if (/[*?[{]/.test(declaredPath)) return false;
+  const root = path.resolve(cwd);
+  const resolved = path.resolve(root, declaredPath);
+  const rel = path.relative(root, resolved);
+  if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) return false;
+  return !fs.existsSync(resolved);
+}
+
+/**
  * Detect ordering dependencies from DECLARED scope rather than body mentions.
  *
  * Emits `dimension: 'ordering'` so the findings feed computeSuggestedOrder,
@@ -472,11 +534,17 @@ function declaresCreationOf(body, sharedPaths, creationTerms) {
  * with more confidence than the evidence supports is worse than one that
  * declines to assert.
  *
+ * A shared path that already exists in the working tree is never "created"
+ * (#4358): a creation verb on its line is prose wording — "add a case to
+ * `x.test.js`" — and reading it as a new file asserted a provider that is not
+ * one.
+ *
  * @param {Array<{number: number, body?: string}>} issues - sorted by number
  * @param {object} config
+ * @param {string} [cwd] - working tree the shared paths are checked against
  * @returns {Array<object>} ordering findings
  */
-function detectDeclaredScopeOrdering(issues, config) {
+function detectDeclaredScopeOrdering(issues, config, cwd = process.cwd()) {
   const dimension = (config && config.dimensions && config.dimensions.declaredScope) || {};
   if (dimension.enabled === false) return [];
 
@@ -503,8 +571,9 @@ function detectDeclaredScopeOrdering(issues, config) {
       const shared = intersectDeclaredScopes(scopes[i], scopes[j]);
       if (shared.length === 0) continue;
 
-      const aCreates = declaresCreationOf(issues[i].body, shared, creationTerms);
-      const bCreates = declaresCreationOf(issues[j].body, shared, creationTerms);
+      const creatable = shared.filter(p => isCreatable(p, cwd));
+      const aCreates = declaresCreationOf(issues[i].body, creatable, creationTerms);
+      const bCreates = declaresCreationOf(issues[j].body, creatable, creationTerms);
 
       const pathList = shared.join(', ');
       if (aCreates && !bCreates) {
@@ -735,7 +804,8 @@ function isEligibleForInterdependence(labels) {
  * Analyze interdependence between multiple issues.
  * @param {Array<{number, title, type, labels, body}>} issues
  * @param {{cwd?: string}} [opts] - `cwd` locates framework-config.json, whose
- *   declared accumulators are exempt from the conflicts dimension
+ *   declared accumulators are exempt from the conflicts dimension, and is the
+ *   working tree a declared-scope "creates" claim is checked against (#4358)
  * @returns {{ issues: number[], findings: Array, suggestedOrder: number[] }}
  */
 function analyzeInterdependence(issues, opts = {}) {
@@ -778,7 +848,7 @@ function analyzeInterdependence(issues, opts = {}) {
   // unlike the four above, an absent config entry still enables it, so a
   // deployed project on an older config file gains the dimension rather than
   // silently losing the collision detection it was added for.
-  findings.push(...detectDeclaredScopeOrdering(sorted, config));
+  findings.push(...detectDeclaredScopeOrdering(sorted, config, opts.cwd || process.cwd()));
   // Declared **Depends on:** (#4004). Always read: it is the author's own
   // statement of order, not an inference a project might tune off.
   const declared = detectDeclaredDependencies(sorted, config);

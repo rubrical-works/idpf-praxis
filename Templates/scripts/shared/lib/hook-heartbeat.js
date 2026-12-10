@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Hook heartbeats (#2917): a per-hook, project-local health record of each framework hook's last success, last error and consecutive-failure count, the process-exit recorder hooks install, the load check the startup self-test runs, and the assessment the startup Hook Health row is rendered from.
  * @checksum sha256:placeholder
  *
@@ -362,12 +362,24 @@ function loadCheck(hookFile, { timeoutMs = LOAD_TIMEOUT_MS } = {}) {
   return { ok: true, stage: null, reason: null };
 }
 
-/** The `.js` entries of the manifest's deployed hook list; `null` when the list is absent. */
+/**
+ * Modules the manifest deploys beside the hooks because hooks require them,
+ * but which are never registered as hooks and so never write a heartbeat
+ * (#4390). Each one listed here would otherwise read as a no-record hook.
+ */
+const HOOK_HELPER_MODULES = new Set([
+  'hook-text-sanitizer.js', // shared by startup-hook.js and workflow-trigger.js (#4390)
+]);
+
+/**
+ * The `.js` entries of the manifest's deployed hook list, helper modules left
+ * out; `null` when the list is absent.
+ */
 function hookFilesFromManifest(manifest) {
   const files = manifest && manifest.deploymentFiles && manifest.deploymentFiles.scripts
     && manifest.deploymentFiles.scripts.hooks && manifest.deploymentFiles.scripts.hooks.files;
   if (!Array.isArray(files)) return null;
-  return files.filter((f) => typeof f === 'string' && f.endsWith('.js'));
+  return files.filter((f) => typeof f === 'string' && f.endsWith('.js') && !HOOK_HELPER_MODULES.has(f));
 }
 
 /**

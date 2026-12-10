@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Step 4c state-drift gate (#2404). Compares the files touched by
  * the current sub-issue's commits against a declared scope parsed from the
  * issue body, and against an always-protected paths list from
@@ -292,6 +292,19 @@ function isDelimiterRow(line) {
   return cells.length >= 2 && cells.every((c) => /^:?-+:?$/.test(c.trim()));
 }
 
+/**
+ * A markdown table cell (#4362): one line, `\` escaped before `|`. Escaping
+ * `|` alone let a value ending in `\` write `\\|` — an escaped backslash and a
+ * bare pipe that ends the cell and splits the row. The one escaper every
+ * table writer shares; extractBacktickedPaths reads a cell back by its inverse.
+ */
+function escapeTableCell(value) {
+  return String(value == null ? '' : value)
+    .replace(/\\/g, '\\\\')
+    .replace(/\|/g, '\\|')
+    .replace(/\r?\n/g, ' ');
+}
+
 function extractBacktickedPaths(chunk) {
   const out = [];
   const lines = chunk.split('\n');
@@ -309,7 +322,9 @@ function extractBacktickedPaths(chunk) {
     let m;
     while ((m = re.exec(line)) !== null) {
       let candidate = m[1].trim();
-      if (inTable) candidate = candidate.replace(/\\\|/g, '|');
+      // #4362: escapeTableCell also escapes `\` as `\\`; one left-to-right pass
+      // undoes both, and a lone `\` before any other character is kept.
+      if (inTable) candidate = candidate.replace(/\\([\\|])/g, '$1');
       // Skip obvious non-paths (URLs, code fragments without slashes/dots are tolerated)
       if (candidate) out.push(candidate);
     }
@@ -1095,6 +1110,7 @@ module.exports = {
   parseArgs,
   parseDeclaredScope,
   extractFilesToModifySection,
+  escapeTableCell,
   matchesAny,
   DERIVED_OUTPUT_PATTERNS,
   derivedOutputPaths,

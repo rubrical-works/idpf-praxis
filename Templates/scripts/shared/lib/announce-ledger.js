@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  *
  * Sender-side record of peer announcements, and the opener/closer
  * reconciliation over it (#2790).
@@ -1053,6 +1053,7 @@ function purgeStale(options = {}) {
   let lock = null;
   try {
     file = ledgerPath(options.cwd || process.cwd(), { git: options._git });
+    // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
     if (!fs.existsSync(file)) return { ok: true, purged: 0, path: file };
     lock = acquireLock(file, { waitMs: options._lockWaitMs });
     if (!lock) throw new Error('the ledger lock is held by another writer; left unchanged');

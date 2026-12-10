@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Switch between branch contexts with interactive selection or direct branch name. Lists open branch trackers, validates target branch exists, performs git checkout, and updates active label. Used by /switch-branch command.
  * @checksum sha256:placeholder
  *
@@ -117,6 +117,7 @@ function fetchRemoteRef(remote, branch) {
 // local-only lookup reported it nonexistent while the no-argument listing
 // showed it as available (#2512).
 function branchExists(branch) {
+    // nosemgrep: child-process-exec-interpolated -- exec is this file's execFileSync wrapper (no shell); branch passed validateBranchName
     if (exec(`git rev-parse --verify ${branch}`) !== null) {
         return true;
     }
@@ -125,6 +126,7 @@ function branchExists(branch) {
     if (!remote) return false;
 
     fetchRemoteRef(remote, branch);
+    // nosemgrep: child-process-exec-interpolated -- exec is this file's execFileSync wrapper (no shell); branch passed validateBranchName, remote is a git remote name
     return exec(`git rev-parse --verify refs/remotes/${remote}/${branch}`) !== null;
 }
 
@@ -215,6 +217,7 @@ function main() {
         console.log(`Already on branch '${targetBranch}'.`);
     } else {
         console.log(`Switching to branch '${targetBranch}'...`);
+        // nosemgrep: child-process-exec-interpolated -- exec is this file's execFileSync wrapper (no shell); targetBranch passed validateBranchName
         const switchResult = exec(`git checkout ${targetBranch}`);
         if (switchResult !== null) {
             console.log(`✓ Switched to ${targetBranch}`);

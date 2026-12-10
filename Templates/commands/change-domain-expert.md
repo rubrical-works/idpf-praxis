@@ -1,5 +1,5 @@
 ---
-version: "v0.129.0"
+version: "v0.130.0"
 description: Change this project's IDPF domain specialist.
 argument-hint: "[specialist-name] (optional) [--help]"
 copyright: "Rubrical Works (c) 2026"

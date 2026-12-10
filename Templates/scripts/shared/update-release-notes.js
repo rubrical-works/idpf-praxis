@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Extract CHANGELOG section and update GitHub Release page with formatted notes. Transforms raw CHANGELOG entries into standardized release page format with title, date, summary, and category sections. Used by /prepare-release post-tag phase.
  * @checksum sha256:placeholder
  *
@@ -595,6 +595,7 @@ async function main() {
         // Read project name from CHARTER.md
         const charterPath = path.join(process.cwd(), 'CHARTER.md');
         let projectName = null;
+        // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
         if (fs.existsSync(charterPath)) {
             const charterContent = fs.readFileSync(charterPath, 'utf8');
             projectName = getProjectName(charterContent);

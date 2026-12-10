@@ -1,7 +1,7 @@
 {
   "$schema": "./.claude/scripts/framework/manifest-schema.json",
   "name": "IDPF Framework",
-  "version": "0.129.0",
+  "version": "0.130.0",
   "description": "Interactive Development Process Frameworks for AI-assisted software development",
   "consumerCompatibility": {
     "praxisHubManager": {
@@ -778,6 +778,7 @@
           "ask-question-shape-hook.js",
           "task-phase-hook.js",
           "startup-hook.js",
+          "hook-text-sanitizer.js",
           "clear-hook.js",
           "resume-hook.js",
           "compact-hook.js",

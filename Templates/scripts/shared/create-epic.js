@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Shared epic-creation helper (#2408). Used by /add-story and
  * /split-story to create epics through a single, testable code path. Returns
  * the standard JSON envelope { ok, epicNumber, labelsVerified, branchAssigned,
@@ -29,7 +29,6 @@
  */
 
 const fs = require('fs');
-const path = require('path');
 // Spawns bounded via lib/exec.js (#2469) — aliased to the original names
 // so call sites are unchanged.
 const { execFileTimed: execFileSync } = require('./lib/exec.js');
@@ -233,9 +232,7 @@ function run(args, deps) {
   //    the createIssue return, since the whole point of the gate is to catch
   //    silent label-miss after gh pmu create).
   let labels = [];
-  if (epicNumber) {
-    try { labels = deps.verifyLabels(epicNumber); } catch (_e) { labels = []; }
-  }
+  try { labels = deps.verifyLabels(epicNumber); } catch (_e) { labels = []; }
   labelsVerified = hasEpicLabel(labels);
   if (!labelsVerified) {
     errors.push(
@@ -244,7 +241,7 @@ function run(args, deps) {
   }
 
   // 4. Branch assignment (optional)
-  if (args.assignBranch && epicNumber) {
+  if (args.assignBranch) {
     try { branch = deps.currentBranch(); } catch (_e) { branch = null; }
     if (!branch) {
       warnings.push('--assign-branch requested but no current branch detected; skipped.');

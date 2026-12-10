@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Filter review criteria based on project reviewMode configuration (solo, team, enterprise). Exports getReviewMode(), filterCriteria(), getEnabledCriteria(), and shouldEvaluate(). Used by review-preamble.js and code-review-preamble.js.
  * @checksum sha256:placeholder
  *
@@ -26,13 +26,19 @@ function loadCriteriaMapping() {
 
   const criteriaPath = path.join(__dirname, '..', '..', '..', 'metadata', 'review-mode-criteria.json');
 
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   if (!fs.existsSync(criteriaPath)) {
     console.warn('Warning: review-mode-criteria.json not found. All criteria will be evaluated.');
     return { modes: {}, criteria: {} };
   }
 
-  const content = fs.readFileSync(criteriaPath, 'utf8');
-  _criteriaCache = JSON.parse(content);
+  try {
+    _criteriaCache = JSON.parse(fs.readFileSync(criteriaPath, 'utf8'));
+  } catch (err) {
+    // Not cached: a later call reads the file again once it is fixed
+    console.warn(`Warning: review-mode-criteria.json could not be read (${err.message}). All criteria will be evaluated.`);
+    return { modes: {}, criteria: {} };
+  }
   return _criteriaCache;
 }
 
@@ -44,14 +50,17 @@ function loadCriteriaMapping() {
 function loadFrameworkConfig(projectDir = process.cwd()) {
   const configPath = path.join(projectDir, 'framework-config.json');
 
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   if (!fs.existsSync(configPath)) {
     return { reviewMode: 'solo' }; // Default
   }
 
-  const content = fs.readFileSync(configPath, 'utf8');
-  const config = JSON.parse(content);
-
-  return config;
+  try {
+    return JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  } catch (err) {
+    console.warn(`Warning: framework-config.json could not be read (${err.message}). Defaulting reviewMode to "solo".`);
+    return { reviewMode: 'solo' };
+  }
 }
 
 /**

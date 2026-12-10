@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Interactive issue-to-branch assignment. Lists unassigned issues and open branches, supports direct assignment via arguments, and --add-ready flag for bulk-assigning all unassigned 'ready' status issues to the current branch. Used by /assign-branch command.
  * @checksum sha256:placeholder
  *
@@ -278,14 +278,14 @@ async function fetchLabelChunk(numbers, repo) {
 async function fetchLabelMap(issueNumbers, options = {}) {
     startTimer('fetchLabelMap');
     const map = new Map();
-    const unique = [...new Set(issueNumbers)];
-    const repo = unique.length > 0 ? readRepoSlug(options.root) : null;
+    const uniqueIssues = [...new Set(issueNumbers)];
+    const repo = uniqueIssues.length > 0 ? readRepoSlug(options.root) : null;
     const fallback = [];
     if (!repo) {
-        fallback.push(...unique);
+        fallback.push(...uniqueIssues);
     } else {
-        for (let i = 0; i < unique.length; i += LABEL_BATCH_CAP) {
-            const chunk = unique.slice(i, i + LABEL_BATCH_CAP);
+        for (let i = 0; i < uniqueIssues.length; i += LABEL_BATCH_CAP) {
+            const chunk = uniqueIssues.slice(i, i + LABEL_BATCH_CAP);
             const answered = await fetchLabelChunk(chunk, repo);
             for (const num of chunk) {
                 if (answered && answered.has(num)) map.set(num, answered.get(num));

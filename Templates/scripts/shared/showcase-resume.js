@@ -1,5 +1,5 @@
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  *
  * Living Style Guide showcase resume helper (#2432, Story 1.3).
  *
@@ -37,6 +37,7 @@ const MOCKUPS_APPLIED = 'Mockups/.showcase-applied.jsonl';
 // ─── decisions.json reader ────────────────────────────────────────────────
 
 function readDecisions(decisionsPath) {
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   if (!fs.existsSync(decisionsPath)) return [];
   const raw = fs.readFileSync(decisionsPath, 'utf8');
   const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
@@ -54,6 +55,7 @@ function readDecisions(decisionsPath) {
 // ─── applied-cursor sidecar ───────────────────────────────────────────────
 
 function readAppliedCursor(appliedPath) {
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   if (!fs.existsSync(appliedPath)) return { lastAppliedIndex: 0, lastAppliedAt: null };
   try {
     const parsed = JSON.parse(fs.readFileSync(appliedPath, 'utf8'));
@@ -104,6 +106,7 @@ function shouldResume(decisionsPath, appliedPath) {
 // name when category maps unambiguously.
 function applyDesignSystem(decision, opts) {
   const tokensPath = opts && opts.tokensPath ? opts.tokensPath : path.resolve((opts && opts.projectRoot) || process.cwd(), TOKENS_PATH);
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   if (!fs.existsSync(tokensPath)) {
     return { ok: false, action: 'stale', reason: 'tokens-file-missing', tokensPath };
   }

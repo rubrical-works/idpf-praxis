@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Charter scope inputs shared by the commands that create work (#3001, #3645).
  * @checksum sha256:placeholder
  *
@@ -129,7 +129,12 @@ function boardRepo(root) {
  * @param {{run?: (args: string[]) => string}} [opts] injectable gh runner
  */
 function readBoardThemes(root, opts = {}) {
-  const run = opts.run || ((args) => guardGhArgs(args, { cwd: root, spawnFns: [execFileSync], source: 'charter-scope.js' }) || execFileSync('gh', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: BOARD_TIMEOUT_MS }));
+  // guardGhArgs returns nothing and throws on a refusal, so it runs as its own
+  // statement before the spawn (#4364).
+  const run = opts.run || ((args) => {
+    guardGhArgs(args, { cwd: root, spawnFns: [execFileSync], source: 'charter-scope.js' });
+    return execFileSync('gh', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: BOARD_TIMEOUT_MS });
+  });
   const repo = boardRepo(root);
   const titles = (label) => {
     const args = ['issue', 'list', '--state', 'open', '--label', label, '--json', 'title', '--limit', '100'];

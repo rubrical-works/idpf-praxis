@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description UserPromptSubmit hook that enforces branch-gated work requirements. Blocks 'work #N' commands when the target issue lacks branch assignment and provides branch context awareness for branch-aware workflows. Registered as a Claude Code hook.
  * @checksum sha256:placeholder
  *
@@ -41,8 +41,9 @@ process.stdin.on('end', () => {
         try {
             // Query issue's Branch field via gh pmu view
             guardGhArgs(['pmu', 'view', String(issueNumber), '--json=fieldValues'], { spawnFns: [execSync], source: 'validate-release.js' });
+            // nosemgrep: child-process-exec-interpolated -- issueNumber is digits from ^work\s+#?(\d+)
             const result = execSync(
-                `gh pmu view ${issueNumber} --json=fieldValues`,
+                `gh pmu view ${issueNumber} --json=fieldValues`, // nosemgrep: detect-child-process -- issueNumber is digits from ^work\s+#?(\d+)
                 { encoding: 'utf-8', timeout: 10000 }
             );
 

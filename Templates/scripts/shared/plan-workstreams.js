@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Concurrent workstream planning — argument parsing, analysis, and execution. Handles deterministic operations for /plan-workstreams: argument validation, directory scanning, module boundary detection, conflict risk matrix computation, workstream grouping via union-find, and branch creation with .workstreams.json metadata.
  * @checksum sha256:placeholder
  *
@@ -11,7 +11,10 @@
 
 // Spawns bounded via lib/exec.js (#2469) — aliased to the original names
 // so call sites are unchanged.
-const { execTimed: execSync } = require('./lib/exec.js');
+const { execTimed: execSync, execFileTimed: execFileSync } = require('./lib/exec.js');
+// Branch names and epic numbers are interpolated into the command strings this
+// script returns for the caller to run (#4375), so each is validated first.
+const { validateBranchName, validateIssueNumber } = require('./lib/input-validation.js');
 
 // gh.js ships only with enableGitHubWorkflow and this script may ship without it,
 // so the implementer guard (#4090, #4109) is loaded at call time and skipped
@@ -86,6 +89,11 @@ function parseArgs(args) {
       if (!args[i]) {
         return { error: '--prefix requires a value' };
       }
+      try {
+        validateBranchName(args[i]);
+      } catch (err) {
+        return { error: '--prefix is not a safe branch prefix: ' + err.message };
+      }
       result.prefix = args[i];
       i++;
       continue;
@@ -136,6 +144,7 @@ async function validateEpics(epics) {
   for (const num of epics) {
     try {
       guardGhArgs(['issue', 'view', String(num), '--json', 'number,title,labels,state'], { spawnFns: [execSync], source: 'plan-workstreams.js' });
+      // nosemgrep: child-process-exec-interpolated -- num is a parseInt-checked epic number (parseArgs)
       const output = execSync(
         `gh issue view ${num} --json number,title,labels,state`,
         { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }
@@ -556,11 +565,14 @@ function buildWorkstreamsMetadata(plan, sourceBranch, sourceCommit) {
  *
  * @param {object} plan - Plan from buildPlanOutput()
  * @returns {object[]} Array of { type, command, branch?, epic? }
+ * @throws {Error} When a branch name or epic number is unsafe for a shell command (#4375)
  */
 function generateExecutionCommands(plan) {
   const commands = [];
 
   for (const ws of plan.workstreams) {
+    validateBranchName(ws.branch);
+    ws.epics.forEach(validateIssueNumber);
     // Branch creation
     commands.push({
       type: 'branch-start',
@@ -590,6 +602,7 @@ function generateExecutionCommands(plan) {
  *
  * @param {object} metadata - From buildWorkstreamsMetadata()
  * @returns {string} Formatted guide text
+ * @throws {Error} When a stream branch is unsafe for the git worktree command it prints (#4375)
  */
 function formatWorktreeGuide(metadata) {
   const lines = [];
@@ -603,7 +616,8 @@ function formatWorktreeGuide(metadata) {
   lines.push('');
 
   for (const stream of metadata.streams) {
-    const worktreePath = `../${stream.branch.replace(/\//g, '-')}`;
+    validateBranchName(stream.branch);
+    const worktreePath =`../${stream.branch.replace(/\//g, '-')}`;
     lines.push(`# ${stream.branch}`);
     const epicSummary = stream.epicDetails
       .map(e => `#${e.number}: ${e.title} (${e.storyCount} stories)`)
@@ -627,6 +641,35 @@ function formatWorktreeGuide(metadata) {
 }
 
 /**
+ * Name the first branch field of .workstreams.json metadata that fails
+ * validateBranchName (#4375): the file is committed, and its branch names
+ * reach the command strings the cancel builders return. Fields that are
+ * absent (older metadata) are skipped.
+ *
+ * @param {object} metadata - Parsed .workstreams.json
+ * @returns {string|null} "<field>: <reason>", or null when every name is safe
+ */
+function findUnsafeBranchField(metadata) {
+  const checks = [];
+  if (metadata && metadata.sourceBranch !== undefined) checks.push(['sourceBranch', metadata.sourceBranch]);
+  if (metadata && metadata.prefix !== undefined) checks.push(['prefix', metadata.prefix]);
+  if (metadata && Array.isArray(metadata.mergeOrder)) {
+    metadata.mergeOrder.forEach(branch => checks.push(['mergeOrder', branch]));
+  }
+  if (metadata && Array.isArray(metadata.streams)) {
+    metadata.streams.forEach(stream => checks.push(['streams[].branch', stream && stream.branch]));
+  }
+  for (const [field, value] of checks) {
+    try {
+      validateBranchName(value);
+    } catch (err) {
+      return `${field}: ${err.message}`;
+    }
+  }
+  return null;
+}
+
+/**
  * Load and parse .workstreams.json metadata.
  *
  * @param {string} filePath - Path to .workstreams.json
@@ -636,6 +679,10 @@ function loadWorkstreamsMetadata(filePath) {
   try {
     const content = require('fs').readFileSync(filePath, 'utf8');
     const metadata = JSON.parse(content);
+    const unsafe = findUnsafeBranchField(metadata);
+    if (unsafe) {
+      return { found: false, error: `Unsafe branch name in .workstreams.json ${unsafe}` };
+    }
     return { found: true, metadata };
   } catch (err) {
     if (err.code === 'ENOENT') {
@@ -656,8 +703,13 @@ function loadWorkstreamsMetadata(filePath) {
  */
 function checkBranchCommits(branch, sourceCommit) {
   try {
-    const output = execSync(
-      `git log --oneline ${sourceCommit}..${branch}`,
+    // git runs with an argument list and no shell (#4366): branch names are
+    // read back from .workstreams.json, and a caller can pass any string here
+    // (the loader's validation, #4375, does not cover a direct call).
+    // A ref never starts with `-`; one that does would be read as an option.
+    if ([branch, sourceCommit].some(ref => String(ref).startsWith('-'))) throw new Error('not a ref');
+    const output = execFileSync(
+      'git', ['log', '--oneline', `${sourceCommit}..${branch}`],
       { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }
     );
     const lines = output.trim().split('\n').filter(l => l.length > 0);
@@ -709,14 +761,19 @@ function buildCancelPlan(metadata, commitChecks) {
  * @param {string} disposition - 'return' | 'backlog' | 'reassign'
  * @param {string} [targetBranch] - Required when disposition is 'reassign'
  * @returns {object[]} Array of { type, command, epic }
+ * @throws {Error} When the branch the disposition moves epics to, or an epic number, is unsafe for a shell command (#4375)
  */
 function buildEpicDispositionCommands(metadata, disposition, targetBranch) {
   const commands = [];
+
+  if (disposition === 'return') validateBranchName(metadata.sourceBranch);
+  if (disposition === 'reassign') validateBranchName(targetBranch);
 
   // Collect all epics from all streams
   const allEpics = [];
   for (const stream of metadata.streams) {
     for (const epicNum of stream.epics) {
+      validateIssueNumber(epicNum);
       if (!allEpics.includes(epicNum)) {
         allEpics.push(epicNum);
       }
@@ -751,10 +808,12 @@ function buildEpicDispositionCommands(metadata, disposition, targetBranch) {
  *
  * @param {object} metadata - From loadWorkstreamsMetadata()
  * @returns {object[]} Array of { type, command, branch? }
+ * @throws {Error} When a mergeOrder entry is unsafe for a shell command (#4375)
  */
 function buildBranchCleanupCommands(metadata) {
   const commands = [];
   const reversedBranches = [...metadata.mergeOrder].reverse();
+  reversedBranches.forEach(validateBranchName);
 
   for (const branch of reversedBranches) {
     // Close branch tracker via gh pmu

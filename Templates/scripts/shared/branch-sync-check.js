@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Check branch sync status with upstream. Detects behind, ahead,
  *   diverged, and no-upstream states, and reports the post-fetch upstream tip.
  *   On diverged, derives the analysis a person needs to pick a recovery path
@@ -162,6 +162,7 @@ function detectConflictingPaths(range = 'HEAD..@{upstream}') {
     const dirty = parsePorcelainPaths(execSync('git status --porcelain', EXEC_OPTS));
     if (dirty.length === 0) return [];
 
+    // nosemgrep: child-process-exec-interpolated -- range is one of the two literal ranges its callers pass
     const incoming = new Set(splitLines(execSync(`git diff --name-only ${range}`, EXEC_OPTS)));
 
     return dirty.filter((p) => incoming.has(p));
@@ -268,6 +269,7 @@ function lookupIssueStatuses(numbers) {
   const statuses = wanted.map((number) => {
     try {
       guardGhArgs(['pmu', 'view', String(number), '--json=status', '--jq=.status'], { spawnFns: [execSync], source: 'branch-sync-check.js' });
+      // nosemgrep: child-process-exec-interpolated -- number is an integer from extractIssueRefs (#(\d+))
       const raw = execSync(`gh pmu view ${number} --json=status --jq=.status`, EXEC_OPTS).trim();
       const status = raw.replace(/^"(.*)"$/, '$1');
       return { number, status: status || null };
@@ -306,6 +308,7 @@ function analyzeDivergence() {
   try {
     const sha = execSync('git merge-base HEAD @{upstream}', EXEC_OPTS).trim();
     if (sha) {
+      // nosemgrep: child-process-exec-interpolated -- sha is git merge-base output
       const subject = execSync(`git log -1 --format=%s ${sha}`, EXEC_OPTS).trim();
       out.forkPoint = { sha, subject };
     }
@@ -313,9 +316,11 @@ function analyzeDivergence() {
 
   const FORMAT = '--format=%H%x1f%s%x1f%aI';
   try {
+    // nosemgrep: child-process-exec-interpolated -- FORMAT is a literal
     out.localCommits = parseCommitLog(execSync(`git log @{upstream}..HEAD ${FORMAT}`, EXEC_OPTS));
   } catch { /* stays [] */ }
   try {
+    // nosemgrep: child-process-exec-interpolated -- FORMAT is a literal
     out.remoteCommits = parseCommitLog(execSync(`git log HEAD..@{upstream} ${FORMAT}`, EXEC_OPTS));
   } catch { /* stays [] */ }
 

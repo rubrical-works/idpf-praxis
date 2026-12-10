@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Analyze an issue to determine what /issue-reset would do without performing changes. Returns structured JSON with issue type, current state, reset scope (body, labels, status), and planned actions for LLM confirmation display.
  * @checksum sha256:placeholder
  *
@@ -20,6 +20,8 @@ const { scanCheckboxes } = require('./lib/checkbox-scan.js');
 const { REVIEWS_MARKER_PATTERN } = require('./lib/review-format.js');
 
 const execAsync = execTimedAsync;
+/** A GitHub owner or repository name: letters, digits, `-`, `_` and `.`. */
+const GITHUB_NAME = /^[A-Za-z0-9_.-]+$/;
 const SCHEMA_VERSION = 1;
 const EXEC_OPTS = { encoding: 'utf-8' };
 
@@ -34,6 +36,7 @@ const REVIEW_PATTERNS = [
 
 async function ghExec(cmd) {
   try {
+    // nosemgrep: child-process-exec-interpolated -- callers pass literals, the parseInt issue number, and an owner/repo findReviewComments checks against GITHUB_NAME (^[A-Za-z0-9_.-]+$)
     const { stdout } = await execAsync(`gh ${cmd}`, EXEC_OPTS);
     return stdout.trim();
   } catch (err) {
@@ -108,6 +111,14 @@ function analyzeBody(body) {
 async function findReviewComments(issueNumber, owner, repo, fetchJSON = ghJSON) {
   if (!owner || !repo) {
     return { comments: null, error: '.gh-pmu.json names no repositories[0] (owner/name)' };
+  }
+  // The pair joins a command ghExec runs through a shell (#4366): only the
+  // characters a GitHub owner or repository name can hold pass.
+  if (!GITHUB_NAME.test(owner) || !GITHUB_NAME.test(repo)) {
+    return { comments: null, error: `.gh-pmu.json repositories[0] is not an owner/name GitHub repository: ${JSON.stringify(`${owner}/${repo}`)}` };
+  }
+  if (!Number.isInteger(Number(issueNumber)) || Number(issueNumber) <= 0) {
+    return { comments: null, error: `not an issue number: ${JSON.stringify(issueNumber)}` };
   }
   try {
     const comments = await fetchJSON(

@@ -45,4 +45,8 @@ These stay with the parent session and you never do them: gates and verdict deci
 
 ## Return
 
-Write ONE JSON document, valid against `.claude/skills/diff-review/output-schema.json`, to your output file, and nothing else into it. Then reply with only that path. The parent validates the document against the schema before it uses your verdict; a document that does not validate, or no document at all, is an error for your review — never read as a pass.
+Write ONE JSON document, valid against `.claude/skills/diff-review/output-schema.json`, to your output file, and nothing else into it.
+
+**Self-check before you write:** a `findings[].title` is optional, and the parent lifts it off before validating the document; when you give one, keep it within 120 characters and count every title you give against that limit. Rewrite any title over the limit as a shorter plain sentence that still names the defect, never by clipping it. A title the parent finds over the limit is dropped and the finding is named by its file, line and evidence instead.
+
+Then reply with only that path. The parent validates the document against the schema before it uses your verdict; a document that does not validate, or no document at all, is an error for your review — never read as a pass.

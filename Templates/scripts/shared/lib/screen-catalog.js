@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * Screen Catalog Registry helper.
  *
  * Reads/writes Mockups/screen-catalog.json — the master inventory of
@@ -53,7 +53,20 @@ const STATUS_TRANSITIONS = {
   removed: []
 };
 
+/**
+ * Read the screen catalog from disk.
+ *
+ * A missing file is not an error: it yields an empty catalog. The result is
+ * parsed but not schema-validated — validation happens on saveCatalog().
+ *
+ * @param {string} [catalogPath=DEFAULT_CATALOG_PATH] Path to screen-catalog.json.
+ * @returns {{version: number, screens: Object<string, Object>}} The parsed
+ *   catalog, or `{ version: 1, screens: {} }` when the file does not exist.
+ * @throws {Error} When the file exists but is not valid JSON (the message names
+ *   the path); an error from reading the file propagates unchanged.
+ */
 function loadCatalog(catalogPath = DEFAULT_CATALOG_PATH) {
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   if (!fs.existsSync(catalogPath)) {
     return { version: 1, screens: {} };
   }
@@ -65,6 +78,20 @@ function loadCatalog(catalogPath = DEFAULT_CATALOG_PATH) {
   }
 }
 
+/**
+ * Validate the catalog against screen-catalog-schema.json and write it atomically.
+ *
+ * Stamps `lastModified` with the current ISO time on a copy; the argument is
+ * not mutated. Nothing is written when validation fails.
+ *
+ * @param {Object} catalog The catalog to write.
+ * @param {string} [catalogPath=DEFAULT_CATALOG_PATH] Destination path.
+ * @returns {void}
+ * @throws {Error} `Invalid catalog — refusing to write: <detail>` when the
+ *   catalog fails schema validation, `<detail>` listing each failing field
+ *   and keyword. Errors from reading the schema or from the atomic write
+ *   propagate unchanged.
+ */
 function saveCatalog(catalog, catalogPath = DEFAULT_CATALOG_PATH) {
   const out = { ...catalog, lastModified: new Date().toISOString() };
   const validate = getValidator();
@@ -75,6 +102,18 @@ function saveCatalog(catalog, catalogPath = DEFAULT_CATALOG_PATH) {
   atomicWriteSync(catalogPath, JSON.stringify(out, null, 2) + '\n');
 }
 
+/**
+ * Insert a screen or merge fields into an existing one.
+ *
+ * Pure: returns a new catalog and leaves the argument untouched. Fields are
+ * shallow-merged over the existing entry; no validation or status-transition
+ * check is applied (use setStatus() for status changes).
+ *
+ * @param {Object} catalog The current catalog.
+ * @param {string} name Screen name (key under `catalog.screens`).
+ * @param {Object} fields Fields to set on the entry.
+ * @returns {Object} A new catalog with the merged entry.
+ */
 function upsertScreen(catalog, name, fields) {
   const next = { ...catalog, screens: { ...catalog.screens } };
   const existing = next.screens[name] || {};
@@ -82,6 +121,21 @@ function upsertScreen(catalog, name, fields) {
   return next;
 }
 
+/**
+ * Change a screen's status, enforcing STATUS_TRANSITIONS.
+ *
+ * Pure: returns a new catalog and leaves the argument untouched.
+ *
+ * @param {Object} catalog The current catalog.
+ * @param {string} name Screen name (key under `catalog.screens`).
+ * @param {('planned'|'active'|'deprecated'|'removed')} newStatus Target status.
+ * @returns {Object} A new catalog with the entry's status updated.
+ * @throws {Error} `Screen not found: <name>` when no entry has that name.
+ * @throws {Error} `Invalid status transition for <name>: <from> → <to>` when
+ *   STATUS_TRANSITIONS does not allow the move — including a same-status
+ *   "transition", any move back to `planned`, any move out of the terminal
+ *   `removed`, and any move from a status the table does not list.
+ */
 function setStatus(catalog, name, newStatus) {
   const entry = catalog.screens[name];
   if (!entry) {
@@ -96,6 +150,13 @@ function setStatus(catalog, name, newStatus) {
   return upsertScreen(catalog, name, { status: newStatus });
 }
 
+/**
+ * Build the screen navigation adjacency list from each entry's `navigatesTo`.
+ *
+ * @param {Object} catalog The catalog to read.
+ * @returns {Object<string, string[]>} Map of screen name to a copy of its
+ *   `navigatesTo` array; `[]` when the entry has none or it is not an array.
+ */
 function getNavigationGraph(catalog) {
   const graph = {};
   for (const [name, entry] of Object.entries(catalog.screens)) {
@@ -104,6 +165,20 @@ function getNavigationGraph(catalog) {
   return graph;
 }
 
+/**
+ * Compare the catalog's `source` paths with the source files found on disk.
+ *
+ * Only entries with a `source` take part. Not yet implemented: `changed` is
+ * always `[]` — no navigation or source-path difference is computed, even
+ * though formatDriftReport() renders a Changed section for it.
+ *
+ * @param {Object} catalog The catalog to check.
+ * @param {string[]} [sourcesOnDisk=[]] Source paths present on disk, in the
+ *   same form as the entries' `source` values.
+ * @returns {{missing: string[], new: string[], changed: string[]}}
+ *   `missing` — screen names whose `source` is absent from disk;
+ *   `new` — disk paths no entry claims; `changed` — always `[]`.
+ */
 function detectDrift(catalog, sourcesOnDisk = []) {
   const registrySources = new Set();
   const sourceToName = new Map();
@@ -124,6 +199,14 @@ function detectDrift(catalog, sourcesOnDisk = []) {
   return { missing, new: fresh, changed: [] };
 }
 
+/**
+ * Render a detectDrift() result as a Markdown report.
+ *
+ * @param {{missing?: string[], new?: string[], changed?: string[]}} [drift]
+ *   The drift result; absent or missing keys count as empty.
+ * @returns {string} A one-line in-sync message when every list is empty,
+ *   otherwise a `## Drift Report` with Missing, New and Changed sections.
+ */
 function formatDriftReport(drift) {
   const { missing = [], new: fresh = [], changed = [] } = drift || {};
   if (missing.length === 0 && fresh.length === 0 && changed.length === 0) {

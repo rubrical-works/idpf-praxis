@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Charter shape analysis for the /charter --refresh shape step (#3418).
  * @checksum sha256:placeholder
  *
@@ -752,8 +752,8 @@ function proposeForRoot(root, text, { maxPinningWalkFiles } = {}) {
   const cuts = shaped.cuts.map((c) => ({ ...c, pinnedBy: pinnedBy(c, tests) }));
   const existing = {};
   for (const dest of Object.values(RELOCATION_TARGETS)) {
-    const abs = path.join(root, dest);
-    if (fs.existsSync(abs)) existing[dest] = fs.readFileSync(abs, 'utf8');
+    const content = readText(path.join(root, dest));
+    if (content !== null) existing[dest] = content;
   }
   const relocations = planRelocations(cuts, existing);
   const destinations = { ...existing, ...relocations };
@@ -1969,8 +1969,7 @@ function runCli(argv) {
   // Consented like the table rewrite: run only after the user agrees (#3711).
   if (opts.reorderSections) return emit(applySectionOrder(opts.root, { consent: true }));
   if (opts.del) return emit(applyDeletions(opts.root, { consent: opts.del }));
-  const file = path.join(opts.root, 'CHARTER.md');
-  const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
+  const text = readText(path.join(opts.root, 'CHARTER.md'));
   const latestTag = opts.latestTag === undefined ? latestGitTag(opts.root) : opts.latestTag;
   const report = analyzeCharterShape(text, { latestTag });
   // --propose adds the proposal; still writes nothing — the spec applies it

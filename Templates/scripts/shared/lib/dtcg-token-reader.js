@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description DTCG token reader for integration with /mockups and /catalog-screens.
  *   Loads design tokens from Design-System/, supports theme merging,
  *   provides token value extraction by path, and returns structured palettes.
@@ -35,6 +35,7 @@ const DESIGN_DIR = 'Design-System';
 function loadDesignTokens(projectRoot, options = {}) {
   const tokenPath = path.join(projectRoot, DESIGN_DIR, TOKEN_FILE);
 
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   if (!fs.existsSync(tokenPath)) {
     return { found: false, tokens: null, theme: null };
   }
@@ -49,6 +50,7 @@ function loadDesignTokens(projectRoot, options = {}) {
   // Apply theme if requested
   if (options.theme) {
     const themePath = path.join(projectRoot, DESIGN_DIR, 'themes', `${options.theme}.tokens.json`);
+    // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
     if (fs.existsSync(themePath)) {
       try {
         const themeTokens = JSON.parse(fs.readFileSync(themePath, 'utf8'));

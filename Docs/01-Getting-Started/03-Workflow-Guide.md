@@ -213,7 +213,7 @@ Where `#42` is the proposal's tracking issue number.
 ```
 /resolve-review #42
 ```
-This reads the latest review findings and systematically resolves each one in the proposal document, then triggers a re-review.
+This reads the latest review findings and systematically resolves each one in the proposal document, then triggers a re-review. Each finding it cannot fix alone is asked as a question: the question sentence first, then a two-line summary of the proposed change, then the text being replaced (BEFORE) and the text that replaces it (AFTER).
 
 **Next step:** Once the review says "Ready for implementation", optionally run `/paths` for scenario discovery, then promote to PRD with `/create-prd #42`.
 

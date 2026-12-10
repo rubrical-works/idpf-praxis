@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Collects development statistics from git history using config-driven
  *   metric definitions. Returns structured JSON for the /idpf-stats command to render.
  * @checksum sha256:placeholder
@@ -522,6 +522,7 @@ function round2(n) {
 function getRepoSlug(dir) {
   // Try .gh-pmu.json first
   const pmuPath = path.join(dir, '.gh-pmu.json');
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   if (fs.existsSync(pmuPath)) {
     try {
       const pmu = JSON.parse(fs.readFileSync(pmuPath, 'utf8'));
@@ -569,6 +570,7 @@ function validateRepoDir(dir) {
  */
 function readRepoCache() {
   // Try new location first
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   if (fs.existsSync(CACHE_PATH)) {
     try {
       const data = JSON.parse(fs.readFileSync(CACHE_PATH, 'utf8'));
@@ -576,6 +578,7 @@ function readRepoCache() {
     } catch (e) { /* fall through */ }
   }
   // Fall back to old location
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   if (fs.existsSync(OLD_CACHE_PATH)) {
     try {
       const data = JSON.parse(fs.readFileSync(OLD_CACHE_PATH, 'utf8'));

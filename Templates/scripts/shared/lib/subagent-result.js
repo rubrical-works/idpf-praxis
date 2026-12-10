@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Validate a framework subagent's returned result against its role's schema before the parent uses it (#3499)
  *
  * The role contract (`Reference/Agent-Architecture.md` § Role Contract,
@@ -212,6 +212,7 @@ function cli(argv, root = process.cwd()) {
     return { ok: false, error: 'usage', errors: ['usage: subagent-result.js validate --role <role> --file <.tmp- file inside the project root>'] };
   }
   const abs = path.resolve(root, file);
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   const text = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : '';
   return validateResult({ role, text, root, instance: file });
 }

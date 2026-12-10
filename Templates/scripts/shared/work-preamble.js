@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Consolidate deterministic setup for the /work command into a single script invocation. Replaces 7-9 sequential tool round-trips. Fetches issue metadata, validates state and labels, detects epic vs story vs branch tracker, checks branch assignment, and returns structured JSON envelope for LLM workflow routing.
  * @checksum sha256:placeholder
  *
@@ -930,9 +930,10 @@ function buildSweepVerdictMarker({ verdict, issues = [], failing = [], tree, sui
     if (typeof s.command !== 'string' || s.command === '') throw new Error(`sweep verdict suite ${s.id}: a command is required`);
     return `${encodeURIComponent(s.id)}=${s.mode}:${encodeURIComponent(s.command)}`;
   });
-  // A name stays on the marker's one line, cannot close the comment (`-->`)
-  // and cannot split the list (` | `).
-  const names = [...new Set((failing || []).map((f) => String(f).replace(/[\r\n]+/g, ' ').replace(/-->/g, '- ->').split('|').map((s) => s.trim()).join('/').trim()).filter(Boolean))].sort();
+  // A name stays on the marker's one line, cannot close the comment (`-->`,
+  // or `--!>`, which ends an HTML comment too: #4361) and cannot split the
+  // list (` | `).
+  const names = [...new Set((failing || []).map((f) => String(f).replace(/[\r\n]+/g, ' ').replace(/--(!?)>/g, '- -$1>').split('|').map((s) => s.trim()).join('/').trim()).filter(Boolean))].sort();
   if (verdict === 'failed' && names.length === 0) {
     throw new Error('a failed sweep verdict must name at least one failing test');
   }
@@ -1872,6 +1873,7 @@ async function resolveTracker() {
  */
 function readFrameworkConfig() {
   try {
+    // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
     if (!fs.existsSync('framework-config.json')) {
       return { framework: null, frameworkPath: null };
     }
@@ -1916,21 +1918,29 @@ async function getCurrentBranch() {
  * @returns {Promise<{ assignable: boolean, alreadyAssigned?: boolean, error?: { code: string, message: string } }>}
  */
 /**
- * Parsed `.workstreams.json` for the WORKSTREAM_CONFLICT check, or null when
- * absent or unparseable. Shared by the single and batch paths (#3260): the
- * batch path called checkAssignability without it, so the check never ran.
- * @returns {object|null}
+ * Parsed `.workstreams.json` for the WORKSTREAM_CONFLICT check. Shared by the
+ * single and batch paths (#3260): the batch path called checkAssignability
+ * without it, so the check never ran. An absent file is `{ workstreams: null }`
+ * with no warning; a file that cannot be read or parsed is
+ * `{ workstreams: null, warning }`, so the skipped check is reported, never
+ * silent (#4379).
+ * @returns {{ workstreams: object|null, warning?: { code: string, message: string } }}
  */
 function loadWorkstreams() {
+  const wsPath = path.join(process.cwd(), '.workstreams.json');
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail and is warned (#4366 triage)
+  if (!fs.existsSync(wsPath)) return { workstreams: null };
   try {
-    const wsPath = path.join(process.cwd(), '.workstreams.json');
-    if (fs.existsSync(wsPath)) {
-      return JSON.parse(fs.readFileSync(wsPath, 'utf-8'));
-    }
-  } catch (_e) {
-    // No workstreams file or parse error — proceed without conflict check
+    return { workstreams: JSON.parse(fs.readFileSync(wsPath, 'utf-8')) };
+  } catch (err) {
+    return {
+      workstreams: null,
+      warning: {
+        code: 'WORKSTREAMS_UNREADABLE',
+        message: `Could not read .workstreams.json (${err && err.message ? err.message : String(err)}); the WORKSTREAM_CONFLICT check was skipped, so --assign did not check the issue against the branch /plan-workstreams allocated it to.`
+      }
+    };
   }
-  return null;
 }
 
 async function checkAssignability(issueNum, targetBranch, workstreams) {
@@ -2121,7 +2131,9 @@ async function runSingleIssue(issueNum, options) {
       return buildErrorEnvelope([{ code: 'NO_CURRENT_BRANCH', message: 'Could not determine current git branch.' }]);
     }
 
-    const assignCheck = await checkAssignability(issueNum, currentBranch, loadWorkstreams());
+    const ws = loadWorkstreams();
+    if (ws.warning) warnings.push(ws.warning);
+    const assignCheck = await checkAssignability(issueNum, currentBranch, ws.workstreams);
     if (!assignCheck.assignable) {
       return buildErrorEnvelope([assignCheck.error]);
     }
@@ -2139,9 +2151,13 @@ async function runSingleIssue(issueNum, options) {
 
   // #3273: once --assign has moved the issue, every later error envelope says
   // so — buildErrorEnvelope alone reported gates:{} and hid the mutation.
+  // The warnings the assignment raised (#4379) travel with it.
   const failAfterAssign = (errors) => {
     const envelope = buildErrorEnvelope(errors);
-    if (assignGate) envelope.gates = { assigned: true };
+    if (assignGate) {
+      envelope.gates = { assigned: true };
+      envelope.warnings = warnings;
+    }
     return envelope;
   };
 
@@ -2605,7 +2621,9 @@ async function runSingleIssueWithShared(issueNum, shared, options) {
       return { ok: false, issueNum, errors: [{ code: 'NO_CURRENT_BRANCH', message: 'Could not determine current git branch.' }], warnings: [], roundTrips };
     }
 
-    const assignCheck = await checkAssignability(issueNum, currentBranch, loadWorkstreams());
+    const ws = loadWorkstreams();
+    if (ws.warning) warnings.push(ws.warning);
+    const assignCheck = await checkAssignability(issueNum, currentBranch, ws.workstreams);
     if (!assignCheck.assignable) {
       return { ok: false, issueNum, errors: [assignCheck.error], warnings: [], roundTrips };
     }
@@ -2625,7 +2643,8 @@ async function runSingleIssueWithShared(issueNum, shared, options) {
   const branchResult = await gatherBranchData(issueNum);
   if (branchResult.error) {
     // #3273: an assignment that already happened is reported, not hidden.
-    return { ok: false, issueNum, errors: [branchResult.error], warnings: [], roundTrips, ...(assignGate ? { gates: { assigned: true } } : {}) };
+    // #4379: so are the warnings the assignment raised.
+    return { ok: false, issueNum, errors: [branchResult.error], warnings: assignGate ? warnings : [], roundTrips, ...(assignGate ? { gates: { assigned: true } } : {}) };
   }
 
   const type = detectIssueType(issueResult.issue);
@@ -2665,7 +2684,8 @@ async function runSingleIssueWithShared(issueNum, shared, options) {
         ok: false,
         issueNum,
         errors: [finishedWorkError(issueNum, priorStatus, priorNorm)],
-        warnings: [],
+        // #4379: the warnings the assignment raised travel with it.
+        warnings: assignGate ? warnings : [],
         roundTrips,
         ...(assignGate ? { gates: { assigned: true } } : {})
       };

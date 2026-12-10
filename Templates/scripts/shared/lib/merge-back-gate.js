@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * merge-back-gate.js — The Merge-Back Review Gate for concurrent `/work`
  * (#3130, PRD Concurrent-Work Story 1.13)
  *
@@ -66,6 +66,8 @@ const { extractAcceptanceCriteria } = require('./checkbox-scan.js');
 const { scopedInvocations, selectorInvocations, collectSelections, classifyRunResult, sweepInvocations } = require('./test-runner.js');
 // A path as git wrote it, unquoted (#3377); shared since #3382.
 const { unquoteGitPath } = require('./git-path.js');
+// The one suite-cwd containment rule (#4374), shared with pre-push-tests.js.
+const { containedCwd } = require('./runner-probe.js');
 
 const refPattern = (issue) => new RegExp(`\\bRefs #${issue}(?!\\d)`);
 
@@ -525,6 +527,27 @@ function commandValidationDeferrals({ deferred, deferredTests }) {
 /** A Tier 1 suite run's record, carrying the selection report when the run has one (#3880). */
 function suiteRunRecord(run, fields) {
   return { ...fields, ...(run.selection ? { selection: run.selection.report } : {}) };
+}
+
+/**
+ * A suite run's working directory under `base` (#4374). A suite `cwd` is
+ * config-declared and reaches a spawn, so it is contained with runner-probe.js
+ * containedCwd, the rule pre-push-tests.js applies: one that resolves outside
+ * `base` is `{ cwd: null, refused }`, the refusal naming the escape, and the
+ * caller records a failed run and spawns nothing. The run spawns at the
+ * directory containedCwd validated — its path relative to `base`, joined back
+ * with `join` to keep each caller's path form (Tier 1 joins POSIX-style onto
+ * the worktree path) — so an absolute in-root cwd is that directory, never
+ * nested under `base` (#4374 review).
+ */
+function suiteRunCwd(base, runCwd, join = path.join) {
+  if (!runCwd || runCwd === '.') return { cwd: base, refused: null };
+  const resolved = containedCwd(base, runCwd);
+  if (resolved === null) {
+    return { cwd: null, refused: `suite cwd ${JSON.stringify(runCwd)} resolves outside ${base}` };
+  }
+  const rel = path.relative(path.resolve(base), resolved).split(path.sep).join('/');
+  return { cwd: rel ? join(base, rel) : base, refused: null };
 }
 
 /**
@@ -1088,9 +1111,14 @@ function runTier1({
   const testedTree = treeOf(git, branch);
   const suiteReuse = decideMemberSuiteReuse({ readRunRecord, tree: testedTree, planned: scoped.runs.filter((r) => r.narrowed), uncommitted });
   for (const run of scoped.runs.filter((r) => r.narrowed)) {
-    const cwd = run.cwd && run.cwd !== '.' ? path.posix.join(worktreePath, run.cwd) : worktreePath;
+    const { cwd, refused } = suiteRunCwd(worktreePath, run.cwd, path.posix.join);
     const suiteIds = run.suiteIds || [run.suiteId];
     const files = [...(run.files || [])];
+    if (refused) {
+      // #4374: refused, never run — and a refused suite is not a pass.
+      suiteRuns.push(suiteRunRecord(run, { suiteIds, command: run.command, cwd, files, exitCode: null, ok: false, verdict: refused }));
+      continue;
+    }
     if (suiteReuse.reused) {
       suiteRuns.push(suiteRunRecord(run, { suiteIds, command: run.command, cwd, files, exitCode: 0, ok: true, reused: { from: 'implementer', tree: testedTree } }));
       continue;
@@ -1482,6 +1510,10 @@ const memberScratch = (n) => [`.tmp-gate-${n}-tier1.json`, `.tmp-gate-${n}-tier3
  * test-runner.js TIER1_RECORD_FILE); one that does not refuses the whole
  * call, and nothing is removed. A path already gone is reported absent.
  *
+ * No existence check precedes a stat or an unlink (#4382): a concurrent run
+ * can remove a file between any two calls, so each call is tried and ENOENT
+ * read as gone. Any other error propagates.
+ *
  * @param {{root: string, files: string[], fs?: object}} input
  * @returns {{ok: boolean, removed: string[], absent: string[], refused: string[]}}
  *   removed/absent name each file relative to `root`; refused, as given.
@@ -1492,18 +1524,31 @@ function clearScratch({ root, files = [], fs = require('fs') } = {}) {
   const refused = resolved.filter(({ abs }) => {
     const rel = path.relative(base, abs);
     if (rel !== path.basename(abs) || !(SCRATCH_FILE.test(rel) || isRunRecord(rel))) return true;
-    return fs.existsSync(abs) && !fs.statSync(abs).isFile();
+    // A missing path is not a directory: it passes, and the loop reports it absent.
+    return !ignoreEnoent(() => fs.statSync(abs).isFile(), true);
   }).map((r) => r.given);
   if (refused.length) return { ok: false, removed: [], absent: [], refused };
   const removed = [];
   const absent = [];
   for (const { abs } of resolved) {
     const name = path.basename(abs);
-    if (!fs.existsSync(abs)) { absent.push(name); continue; }
-    fs.unlinkSync(abs);
-    removed.push(name);
+    if (ignoreEnoent(() => { fs.unlinkSync(abs); return true; }, false)) removed.push(name);
+    else absent.push(name);
   }
   return { ok: true, removed, absent, refused: [] };
+}
+
+/**
+ * Run `fn`; an ENOENT it raises returns `onMissing` instead (#4382). Any other
+ * error propagates.
+ */
+function ignoreEnoent(fn, onMissing) {
+  try {
+    return fn();
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return onMissing;
+    throw e;
+  }
 }
 
 /**
@@ -1775,6 +1820,35 @@ function liftImpacts(text) {
   return changed ? { text: JSON.stringify({ ...doc, findings }), impacts } : { text, impacts };
 }
 
+/**
+ * The review text with every finding's string `title` lifted off, and the
+ * titles within FINDING_TITLE_MAX by finding index (#4371). Validation then
+ * never sees a title: the installed diff-review output schema declares no
+ * `findings[].title` and closes the finding items, while the upstream one
+ * caps it at FINDING_TITLE_MAX, so a lifted review reads the same under both.
+ * A title within the cap is put back after validation; a longer one is
+ * dropped, never clipped, and findingTitle() names the finding by its
+ * construction. A non-string title is left in place, for the validator to
+ * judge. Text that is not one JSON object with a findings array is returned
+ * unchanged.
+ */
+function liftTitles(text) {
+  const titles = new Map();
+  let doc;
+  try { doc = JSON.parse(String(text)); } catch (_e) { return { text, titles }; }
+  if (!doc || typeof doc !== 'object' || !Array.isArray(doc.findings)) return { text, titles };
+  let changed = false;
+  const findings = doc.findings.map((f, i) => {
+    if (!f || typeof f !== 'object' || typeof f.title !== 'string') return f;
+    const rest = { ...f };
+    delete rest.title;
+    if (f.title.length <= FINDING_TITLE_MAX) titles.set(i, f.title);
+    changed = true;
+    return rest;
+  });
+  return changed ? { text: JSON.stringify({ ...doc, findings }), titles } : { text, titles };
+}
+
 function parseReview(text, { issue, schema, root = process.cwd() } = {}) {
   const fail = (errors) => ({ tier: 3, skipped: false, ok: false, verdict: null, findings: [], errors });
   // One validator for every framework role's return (#3499): an empty reply,
@@ -1784,14 +1858,24 @@ function parseReview(text, { issue, schema, root = process.cwd() } = {}) {
   // no such field yet (requested upstream); without this, a reviewer that
   // gives one fails the document, and the gate's reviewer path is unreachable.
   // Any other `impact` value is left in place, so the schema still rejects it.
-  const { text: body, impacts } = liftImpacts(text);
+  // #4371: a string `title` is lifted the same way, whatever the installed
+  // schema says of it; one within FINDING_TITLE_MAX is put back, a longer
+  // one dropped, never clipped.
+  const lifted = liftTitles(text);
+  const { text: body, impacts } = liftImpacts(lifted.text);
   const checked = require('./subagent-result.js').validateResult({ role: 'idpf-diff-reviewer', text: body, schema, root });
-  if (!checked.ok) return fail(checked.errors);
+  // #4371: a document that fails the schema is the review file's problem,
+  // never the code's — tagged, so the outcome re-reviews it.
+  if (!checked.ok) return { ...fail(checked.errors), error: 'tier-3-schema-invalid' };
   const doc = checked.result;
   if (doc.issue !== issue) {
     return fail([`Review is of #${doc.issue}, not #${issue}.`]);
   }
-  const findings = (doc.findings || []).map((f, i) => (impacts.has(i) ? { ...f, impact: impacts.get(i) } : f));
+  const findings = (doc.findings || []).map((f, i) => ({
+    ...f,
+    ...(lifted.titles.has(i) ? { title: lifted.titles.get(i) } : {}),
+    ...(impacts.has(i) ? { impact: impacts.get(i) } : {}),
+  }));
   return { tier: 3, skipped: false, ok: true, verdict: doc.verdict, findings, budget: doc.budget, errors: [] };
 }
 
@@ -1830,12 +1914,20 @@ const unsweptOf = (opts) => (opts['--unswept'] || []).map(Number).filter(Number.
 
 /**
  * Tier 3 errors that describe the reviewer process rather than the member's
- * code (#3222): `evaluateTier3`'s pre-parse failures. A document the reviewer
- * wrote that fails to parse is still the review's own content, so it is not
- * listed here.
+ * code (#3222): `evaluateTier3`'s pre-parse failures, and (#4371, reversing
+ * #3222's exclusion) a review file that fails schema validation — nothing in
+ * the code is wrong, so a fix cycle cannot clear it.
  */
-const REVIEWER_PROCESS_ERRORS = new Set(['tier-3-snapshot-changed', 'tier-3-missing', 'tier-3-stale-output', 'tier-3-wrote-outside-contract']);
+const REVIEWER_PROCESS_ERRORS = new Set(['tier-3-snapshot-changed', 'tier-3-missing', 'tier-3-stale-output', 'tier-3-wrote-outside-contract', 'tier-3-schema-invalid']);
 const isReviewerProcessFailure = (tier3) => !!(tier3 && !tier3.skipped && REVIEWER_PROCESS_ERRORS.has(tier3.error));
+/**
+ * What failed, for a reviewer-process failure's re-review message and halt
+ * report (#4371): a schema-invalid file is named as a review-file problem,
+ * any other error as the reviewer's. `times` is '' or ' twice'.
+ */
+const reviewerFailureLead = (issue, tier3, times = '') => (tier3.error === 'tier-3-schema-invalid'
+  ? `the review file for #${issue} (.tmp-gate-${issue}-tier3.json) failed schema validation${times} (${tier3.error}) — a review-file problem, not a finding in #${issue}'s code`
+  : `the reviewer for #${issue} failed${times} (${tier3.error}) — a reviewer-process failure, not a finding in #${issue}'s code`);
 
 // ─── Correctness criteria (#3907) ───
 //
@@ -2455,14 +2547,20 @@ function decideOutcome({ member = {}, tier1, tier3, fixCycles = 0, reviewCycles 
       // The stray paths travel as data (#3226), so the parent can report and
       // clear them before re-snapshotting — never absorb them into the baseline.
       const stray = tier3.error === 'tier-3-wrote-outside-contract' && Array.isArray(tier3.outsideContract) ? { outsideContract: [...tier3.outsideContract] } : {};
-      return { action: 're-review', issue, fixCycles: cycles, reviewRetry: 1, error: tier3.error, findings, ...stray };
+      const message = `Re-review: ${reviewerFailureLead(issue, tier3)}; re-spawn the reviewer once, the fix cycle unspent.`;
+      return { action: 're-review', issue, fixCycles: cycles, reviewRetry: 1, error: tier3.error, findings, message, ...stray };
     }
+    const schemaInvalid = tier3.error === 'tier-3-schema-invalid';
     const report = [
-      `Halted: the Tier 3 reviewer for #${issue} failed twice (${tier3.error}) — a reviewer-process failure, not a finding in #${issue}'s code; the implementer's fix cycle was not spent on it.`,
+      schemaInvalid
+        ? `Halted: ${reviewerFailureLead(issue, tier3, ' twice')}; the implementer's fix cycle was not spent on it.`
+        : `Halted: the Tier 3 reviewer for #${issue} failed twice (${tier3.error}) — a reviewer-process failure, not a finding in #${issue}'s code; the implementer's fix cycle was not spent on it.`,
       ...findings.map((l) => `  ${l}`),
       `  Worktree kept: ${member.worktreePath}${member.branch ? ` (${member.branch})` : ''} — never merged.`,
       ...unsweptLines(unswept),
-      `  Resume: check what wrote outside the reviewer's contract (or why no review was written), then ${resumeOf(epic, selection)}.`,
+      schemaInvalid
+        ? `  Resume: check the schema errors above in the review file, then ${resumeOf(epic, selection)}.`
+        : `  Resume: check what wrote outside the reviewer's contract (or why no review was written), then ${resumeOf(epic, selection)}.`,
     ].join('\n');
     return { action: 'halt', issue, attributedTo: 'reviewer', worktreeKept: member.worktreePath, findings, report };
   }
@@ -2702,10 +2800,13 @@ function decideReviewOutcome({ issue, tier3, fixCycles = 0, reviewCycles = 1, re
   }
   const findings = findingLines(null, tier3);
   if (isReviewerProcessFailure(tier3)) {
-    if (reviewRetries === 0) return { action: 're-review', issue, fixCycles, reviewRetry: 1, error: tier3.error, findings };
+    if (reviewRetries === 0) {
+      const message = `Re-review: ${reviewerFailureLead(issue, tier3)}; re-spawn the reviewer once, the fix cycle unspent.`;
+      return { action: 're-review', issue, fixCycles, reviewRetry: 1, error: tier3.error, findings, message };
+    }
     return {
       action: 'halt', issue, attributedTo: 'reviewer', findings,
-      report: [`Halted before in_review: the reviewer for #${issue} failed twice (${tier3.error}) — a reviewer-process failure, not a finding in #${issue}'s code; the fix cycle was not spent on it.`, ...findings.map((l) => `  ${l}`)].join('\n'),
+      report: [`Halted before in_review: ${reviewerFailureLead(issue, tier3, ' twice')}; the fix cycle was not spent on it.`, ...findings.map((l) => `  ${l}`)].join('\n'),
     };
   }
   if (fixCycles < limit) {
@@ -3043,7 +3144,8 @@ function decideFiling({ toFile = [], notFiled = [], classifications, rubric, isD
 /** The below-threshold log of one reviewed issue (#4340), relative to the project root. */
 const reviewLogPath = (issue, today) => `Construction/Code-Reviews/${today}-work-review-${issue}.md`;
 
-const cellOf = (v) => String(v === null || v === undefined || v === '' ? '—' : v).replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+// #4362: scope-drift-check's escapeTableCell escapes `\` before `|`, so a value ending in `\` cannot split the row.
+const cellOf = (v) => scopeDrift.escapeTableCell(v === null || v === undefined || v === '' ? '—' : v);
 
 /** A log row's identity: its criterion, location and evidence cells. */
 const logRowKey = (row) => row.split(' | ').slice(0, 3).join(' | ');
@@ -3086,7 +3188,7 @@ function formatFixCycleRecord(rows = [], unclassified = []) {
     lines.push('| Finding | Fixing commit | Re-review |', '|---|---|---|');
     for (const r of rows) {
       const commits = r.commits && r.commits.length ? r.commits.map((c) => `\`${c.slice(0, 8)}\``).join(', ') : '—';
-      lines.push(`| ${mdAt(r.finding)} — ${String(r.finding.evidence || '').replace(/\|/g, '\\|')} | ${commits} | ${r.result} |`);
+      lines.push(`| ${mdAt(r.finding)} — ${scopeDrift.escapeTableCell(r.finding.evidence || '')} | ${commits} | ${r.result} |`);
     }
   }
   lines.push(...unclassifiedLines(unclassified).map((l) => `\n${l}`));
@@ -3119,7 +3221,7 @@ function recordedExpandedScope(root, issue) {
 // record with its `fixCycle` and the /work invocation it belongs to; a
 // re-run in the same invocation counts that cycle as spent. The concurrent
 // `outcome` subcommand does the same for its send-findings decisions (#4250);
-// both sites read the count through runCli's spentFixCycles().
+// both sites read the count through cliSpentFixCycles() (runCli's context spentFixCycles, #4383).
 
 /** The marker currentWorkInvocation() places after each work-invocation row. */
 const INVOCATION_START_MARK = 'work-invocation-start-mark';
@@ -3778,13 +3880,18 @@ function runGroupTier1({
   const deferredToSweep = [];
   const ranHere = [];
   for (const run of scoped.runs) {
-    const runCwd = run.cwd && run.cwd !== '.' ? path.join(cwd, run.cwd) : cwd;
     const suiteIds = run.suiteIds || [run.suiteId];
     const files = [...(run.files || [])];
     if (deferSuites) {
       const changed = suiteIds.filter((id) => configChanged.has(id));
       if (changed.length === 0) { deferredToSweep.push(...suiteIds); continue; }
       ranHere.push(...changed.map((suiteId) => ({ suiteId, reasons: configChanged.get(suiteId) })));
+    }
+    const { cwd: runCwd, refused } = suiteRunCwd(cwd, run.cwd);
+    if (refused) {
+      // #4374: refused, never run — and a refused suite is not a pass.
+      suiteRuns.push(suiteRunRecord(run, { suiteIds, command: run.command, cwd: runCwd, files, exitCode: null, ok: false, verdict: refused }));
+      continue;
     }
     const from = suiteReuse.reused ? reusableRun(run, suiteReuse.sources) : null;
     if (from) {
@@ -3824,7 +3931,13 @@ function runGroupTier1({
       }
       ranHere.push({ suiteId, reasons });
       for (const run of plan.runs) {
-        const runCwd = run.cwd && run.cwd !== '.' ? path.join(cwd, run.cwd) : cwd;
+        const { cwd: runCwd, refused } = suiteRunCwd(cwd, run.cwd);
+        if (refused) {
+          // #4374: refused, never run — no phase of it spawns.
+          const command = (run.phases || []).map((p) => p.command).join(' && ');
+          suiteRuns.push(suiteRunRecord(run, { suiteIds: [suiteId], command, cwd: runCwd, files: [], exitCode: null, ok: false, verdict: refused }));
+          continue;
+        }
         // Every phase in order, as Step 4f runs them: a failed prepare runs
         // no tests and is the run's failure.
         for (const phase of run.phases || []) {
@@ -4333,6 +4446,7 @@ function cliGit(root) {
 /** Runs a declared suite command verbatim — the project's command, never one composed here. */
 function cliRunSuite({ command, cwd }) {
   const { spawnSync } = require('child_process');
+  // nosemgrep: detect-child-process -- runs the project's declared suite command verbatim, by design
   const r = spawnSync(command, { cwd, shell: true, encoding: 'utf8', maxBuffer: 1e8, stdio: ['ignore', 'pipe', 'pipe'], timeout: CLI_SUITE_TIMEOUT_MS });
   process.stderr.write(`$ ${command}  (cwd ${cwd})\n${r.stdout || ''}${r.stderr || ''}`);
   // #4117: the signal, spawn error and output tail let Tier 1 tell an
@@ -4425,6 +4539,7 @@ function classificationsTrust(root, opts) {
     return invalid('the classifications path is outside the project');
   }
   const fs = require('fs');
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   if (!fs.existsSync(abs)) return { classifications: undefined, vouched: null };
   const given = opts['--classifications-sha'];
   if (!given) return invalid('no --classifications-sha was given, so the file is not trusted');
@@ -4714,11 +4829,6 @@ function reclaimMerged({ root, members = [], merged = [], git, teardown, holdTie
 const teardownOf = (seams) => seams.teardown || ((input) => require('./worktree-teardown.js').teardownWorktree(input));
 
 /**
- * @param {string[]} argv
- * @param {{git?: Function, runSuite?: Function, readBody?: Function, ghExec?: Function, teardown?: Function}} [seams]
- * @returns {{code: number, envelope: object}}
- */
-/**
  * The review fix-cycle limit a CLI decision runs under (#4117, #4340), with
  * its source: the top-level `reviewCycles` through framework-config.js
  * resolveReviewCycles() — the resolver the `/nonstop-config` command reports,
@@ -4741,604 +4851,688 @@ function memberTouched(git, range) {
   }
 }
 
+/**
+ * The fix cycles review-outcome and outcome count as spent (#4223, #4250),
+ * read one way at both sites — the run's /work invocation, the fix record's
+ * count in it, and that count reconciled with --fix-cycles (null when
+ * omitted). The invocation is the run root's (rule 08 Step 1): --work-root,
+ * the issue, epic or tracker /work was given, else `givenRoot` (outcome's
+ * --epic). --work-root is validated as --issue is (isIssueNumber): '1e2' or
+ * '7 ' is refused, never read as #100 or #7 — a refusal comes back as
+ * `{ error }`.
+ *
+ * Given no root at all, the reader uses the root the writer stamped on the
+ * record (`workRoot`), so both resolve the same invocation: the issue's own
+ * ledger row from an earlier /work never makes this run's record look stale.
+ * The issue itself is the root only without a stamped one, or when a /work
+ * on the issue started after the stamp — that later run's record is not this one.
+ *
+ * @param {{root: string, opts: object, seams: object}} ctx - runCli's context
+ */
+function cliSpentFixCycles({ root, opts, seams }, issue, givenRoot) {
+  const { isIssueNumber } = require('./input-validation.js');
+  if (opts['--work-root'] !== undefined && !isIssueNumber(opts['--work-root'])) return { error: '--work-root takes the issue number /work was given' };
+  const sessionPid = seams.sessionPid !== undefined ? seams.sessionPid : require('./announce-ledger.js').normalizeSessionPid(process.env.CLAUDE_PID);
+  let workRoot = issue;
+  if (opts['--work-root'] !== undefined) workRoot = Number(opts['--work-root']);
+  else if (givenRoot !== undefined) workRoot = givenRoot;
+  else {
+    const record = readFixRecord(root, issue);
+    const stamped = record && Number.isInteger(record.workRoot) && record.workRoot >= 1 ? record.workRoot : null;
+    if (stamped !== null && stamped !== issue) {
+      const own = currentWorkInvocation({ root, workRoot: issue, sessionPid });
+      const ownIsLater = !!own && !!record.invocation && invocationRecordedAfter({ root, later: own.id, earlier: record.invocation });
+      if (!ownIsLater) workRoot = stamped;
+    }
+  }
+  const invocation = currentWorkInvocation({ root, workRoot, sessionPid });
+  const fromRecord = recordedFixCycles({ root, issue, invocation });
+  const given = opts['--fix-cycles'] === undefined ? null : (cliNum(opts['--fix-cycles']) || 0);
+  return { workRoot, invocation, fromRecord, fixCyclesSpent: reconcileFixCycles({ given, recorded: fromRecord.recorded }) };
+}
+
+/** A numeric option as runCli reads it: undefined stays undefined. */
+const cliNum = (v) => (v === undefined ? undefined : Number(v));
+
+/**
+ * The one context every subcommand handler is given (#4383): the parsed
+ * subcommand and options, the --root, the seams, and what runCli used to
+ * build inline from them — the git, suite and selector runners, the body
+ * reader, and the shared fail/num/isIssueNumber/spentFixCycles helpers.
+ */
+function cliContext(sub, opts, seams) {
+  const root = path.resolve(opts['--root'] || process.cwd());
+  const ctx = {
+    sub, opts, seams, root,
+    git: seams.git || cliGit(root),
+    runSuite: seams.runSuite || cliRunSuite,
+    // #3880: Tier 1 runs each suite's selector; the spawn is runner-probe.js's.
+    runSelector: seams.runSelector || ((run, o) => require('./runner-probe.js').runSelectorCommand(run, o)),
+    bodyOf: seams.readBody || ((n, files) => readBody(root, n, files)),
+    num: cliNum,
+    // #3668: a positive integer written as one — Number('') is 0 and Number('7 ')
+    // is 7, so the text is tested, not the conversion. One rule, shared with
+    // validateIssueNumber (#3675).
+    isIssueNumber: require('./input-validation.js').isIssueNumber,
+    fail: (message, code = 2) => ({ code, envelope: { ok: false, subcommand: sub || null, error: message, usage: USAGE } }),
+  };
+  ctx.spentFixCycles = (issue, givenRoot) => cliSpentFixCycles(ctx, issue, givenRoot);
+  return ctx;
+}
+
+/** The `tier1` subcommand (#4383: one handler per subcommand, given runCli's context). */
+function cliTier1(ctx) {
+  const { sub, root, git, opts, fail, runSuite, runSelector, bodyOf, num } = ctx;
+  const miss = requireOpts(opts, ['--issue', '--branch', '--worktree', '--tracker-tip']);
+  if (miss) return fail(miss);
+  const issue = num(opts['--issue']);
+  const { resolveSuites } = require('./test-runner.js');
+  // #4021: a fix cycle sent into a path outside the declared scope recorded
+  // it in the member's fix record; the re-run accepts it for that cycle.
+  const tier1 = runTier1({
+    issue, body: bodyOf(issue, bodyFileMap(opts['--body-file'], issue)), trackerTip: opts['--tracker-tip'],
+    branch: opts['--branch'], worktreePath: path.resolve(root, opts['--worktree']), git,
+    suites: resolveSuites(root).suites, runSuite, runSelector,
+    derivedOutputCheck: scopeDrift.hasCommandMinimizeChain(root),
+    scopeExpansion: recordedExpandedScope(root, issue),
+    root, // #4088: the hub-linked layout is the main checkout's
+  });
+  const tier2 = buildTier2({ issue, files: tier1.scope.touched, acceptanceCriteria: tier1.acceptanceCriteria.items });
+  const doc = { ok: tier1.ok, subcommand: sub, tier1, tier2 };
+  if (!opts['--out']) return { code: tier1.ok ? 0 : 1, envelope: doc };
+  // --out writes the document itself and reports the sha256 of the bytes it
+  // wrote (#3225), as tree-snapshot does: the file sits in the root reviewers
+  // write to, so outcome --tier1-sha verifies it rather than trusting it.
+  const text = JSON.stringify(doc, null, 2);
+  require('fs').writeFileSync(path.resolve(root, opts['--out']), text);
+  return { code: tier1.ok ? 0 : 1, envelope: { ...doc, out: { path: opts['--out'], sha256: sha256(text) } } };
+}
+
+/** The `tier3-plan` subcommand (#4383: one handler per subcommand, given runCli's context). */
+function cliTier3Plan(ctx) {
+  const { sub, root, git, opts, fail, bodyOf, num } = ctx;
+  const miss = requireOpts(opts, ['--issue', '--tracker-tip', '--branch']);
+  if (miss) return fail(miss);
+  const issue = num(opts['--issue']);
+  const body = bodyOf(issue, bodyFileMap(opts['--body-file'], issue));
+  const filesToModify = scopeDrift.parseDeclaredScope(body).paths;
+  // #4083: the fix record tier1 reads (#4021) also reaches the reviewer prompt.
+  const range = `${memberBase({ git, trackerTip: opts['--tracker-tip'], branch: opts['--branch'] })}..${opts['--branch']}`;
+  // #4340: workReview, resolved as review-plan resolves it.
+  const workReview = require('./framework-config.js').resolveWorkReview(root);
+  const tier3 = planTier3({
+    issue, acceptanceCriteria: extractAcceptanceCriteria(body).items.map((i) => i.text), filesToModify,
+    expandedScope: recordedExpandedScope(root, issue),
+    range, noReview: !!opts['--no-review'], workReview: workReview.mode,
+    skillPresent: diffReviewSkillPresent(root), ...projectContext(root), root, touched: memberTouched(git, range),
+  });
+  return { code: 0, envelope: { ok: true, subcommand: sub, workReview, tier3 } };
+}
+
+/** The `outcome` subcommand (#4383: one handler per subcommand, given runCli's context). */
+function cliOutcome(ctx) {
+  const { sub, root, git, opts, seams, fail, bodyOf, num, isIssueNumber, spentFixCycles } = ctx;
+  const miss = requireOpts(opts, ['--issue', '--worktree', '--tier1']);
+  if (miss) return fail(miss);
+  if (!opts['--tier1-sha']) return fail('give --tier1-sha <the sha256 the tier1 --out envelope reported> with --tier1');
+  // #4340: workReview off skips this Tier 3 as tier3-plan did — no reviewer
+  // ran, so nothing is read from --tier3 even when one is given.
+  const workReview = require('./framework-config.js').resolveWorkReview(root);
+  const reviewOff = workReview.mode === 'off';
+  if (!reviewOff && !opts['--tier3'] && !opts['--no-review']) return fail('give --tier3 <reviewer output file> or --no-review');
+  if (!reviewOff && opts['--tier3'] && !opts['--tree-before']) return fail('give --tree-before <the tree-snapshot taken before the reviewer spawned> with --tier3');
+  if (!reviewOff && opts['--tier3'] && !opts['--tree-before-sha']) return fail('give --tree-before-sha <the sha256 the tree-snapshot envelope reported> with --tier3');
+  const classTrust = classificationsTrust(root, opts);
+  const issue = num(opts['--issue']);
+  // #4250: the cycles spent come from the fix record too, never --fix-cycles
+  // alone — as review-outcome reads them (#4223). The invocation is the run
+  // root's: --work-root, else the --epic root, else the issue. --epic keys
+  // the invocation, so it takes --work-root's rule (isIssueNumber): '1e2'
+  // is refused, never read as #100, and 'abc' never dropped for the issue.
+  if (opts['--epic'] !== undefined && !isIssueNumber(opts['--epic'])) return fail('--epic takes the issue number of the run root');
+  const spent = spentFixCycles(issue, opts['--epic'] === undefined ? undefined : Number(opts['--epic']));
+  if (spent.error) return fail(spent.error);
+  const t1text = require('fs').readFileSync(path.resolve(root, opts['--tier1']), 'utf8');
+  if (sha256(t1text) !== String(opts['--tier1-sha']).toLowerCase()) {
+    // The Tier 1 document sits in the reviewer-writable root (#3225): an edit
+    // could turn a failing member into a merge, so a mismatch never merges.
+    const report = [
+      `Halted: ${opts['--tier1']} no longer matches the sha256 tier1 reported (tier-1-document-changed) — #${issue}'s Tier 1 result cannot be trusted, so it is never merged.`,
+      `  Worktree kept: ${opts['--worktree']}${opts['--branch'] ? ` (${opts['--branch']})` : ''}.`,
+      ...unsweptLines(unsweptOf(opts)),
+      '  Resume: find what rewrote the file, re-run tier1 --out for the member, then outcome with the new sha.',
+    ].join('\n');
+    return { code: 1, envelope: { ok: false, subcommand: sub, action: 'halt', issue, error: 'tier-1-document-changed', file: opts['--tier1'], worktreeKept: opts['--worktree'], report } };
+  }
+  const t1doc = JSON.parse(t1text);
+  const tier1 = t1doc.tier1 || t1doc;
+  // #4021: the paths every other running member declares — the fix cycle
+  // never expands into one (it would collide). #4096/#4176: each --sibling's
+  // scope is read once, through runningMemberScope() — its Tier 1 document,
+  // else (its implementer still running) its brief, else its issue body's
+  // `Files to modify:` — and both the peer set and the runPaths read below
+  // use that one read. A sibling whose scope is still unknown makes the peer
+  // set unknown (null), and an unknown set expands nothing.
+  const siblings = (opts['--sibling'] || []).map(Number).filter(Number.isInteger);
+  const scopeOf = (doc) => ((doc && (doc.tier1 || doc).scope) || {}).declaredScope;
+  const bodyFiles = bodyFileMap(opts['--body-file'], issue);
+  const siblingScopes = siblings.map((m) => runningMemberScope({ root, issue: m, scopeOf, readBody: () => bodyOf(m, bodyFiles) }));
+  const peerScopes = siblingScopes.every(Array.isArray) ? siblingScopes.flat() : null;
+  let tier3;
+  if (reviewOff || opts['--no-review']) {
+    tier3 = planTier3({ issue, range: '', noReview: true, workReview: workReview.mode });
+  } else {
+    const fs = require('fs');
+    const out = path.resolve(root, opts['--tier3']);
+    const exists = fs.existsSync(out);
+    const treeBefore = fs.readFileSync(path.resolve(root, opts['--tree-before']), 'utf8');
+    // The run's paths (#3263): the declared scope each running member's
+    // Tier 1 document recorded. A tree change outside them during the review
+    // is another session's — reported, never failed. None readable: strict.
+    // #4096: a sibling whose implementer is still running has no Tier 1
+    // document yet; its scope is the siblingScopes read above (brief, else
+    // issue body). Still unknown: strict.
+    const runPaths = [];
+    let scopesRead = Array.isArray(scopeOf(t1doc)) ? 1 : 0;
+    if (scopesRead) runPaths.push(...scopeOf(t1doc));
+    for (const d of siblingScopes) {
+      if (d) { runPaths.push(...d); scopesRead += 1; }
+    }
+    // #3729: the run ledger's worktrees — a member spawned or torn down by
+    // the rolling schedule during this review is the run's, not the reviewer's.
+    const ledger = opts['--ledger'] ? readLedgerWorktrees(root, opts['--ledger']) : { worktrees: [], error: null };
+    tier3 = evaluateTier3({
+      issue, outputPath: rootRelative(root, opts['--tier3']), exists, text: exists ? fs.readFileSync(out, 'utf8') : '',
+      treeBefore, treeBeforeIntact: sha256(treeBefore) === String(opts['--tree-before-sha']).toLowerCase(),
+      treeAfter: git(TREE_STATUS_ARGS), root, siblings, runWorktrees: ledger.worktrees, ownClassifications: classTrust.vouched,
+      ...(scopesRead === 1 + siblings.length ? { runPaths } : {}),
+    });
+    if (ledger.error) tier3 = { ...tier3, ledgerError: ledger.error };
+    // #4243: the plan's restamp note, from the files tier3-plan read — touched, else declared.
+    const t1scope = tier1.scope || {};
+    tier3 = withPlanRestamp(tier3, { files: Array.isArray(t1scope.touched) && t1scope.touched.length ? t1scope.touched : (t1scope.declaredScope || []), root });
+  }
+  const reviewCycles = reviewCycleLimitOf(root);
+  const decided = {
+    ...decideOutcome({
+      member: { issue, worktreePath: opts['--worktree'], branch: opts['--branch'] },
+      tier1, tier3, fixCycles: spent.fixCyclesSpent.used, reviewCycles: reviewCycles.reviewCycles, reviewRetries: num(opts['--review-retries']) || 0, resumedFromCompaction: !!opts['--resumed'], epic: num(opts['--epic']), unswept: unsweptOf(opts), selection: selectionOf(opts),
+      root, peerScopes, recordedScope: recordedExpandedScope(root, issue),
+    }),
+    reviewCycles,
+    fixCyclesSpent: spent.fixCyclesSpent,
+    ...(spent.fromRecord.stale ? { staleFixRecord: spent.fromRecord.stale } : {}),
+  };
+  // #4117: a recovered scope-declared path reaches the re-review through the
+  // fix record — the next tier3-plan's prompt and tier1's re-run read it.
+  if (decided.scopeRecovery) {
+    recordScopeRecovery({ root, issue, paths: decided.expandedScope, head: opts['--branch'] || 'HEAD' });
+    return { code: 0, envelope: { ok: true, subcommand: sub, tier3, ...decided, fixRecord: fixRecordFile(issue) } };
+  }
+  // #3907: the fix record on a fix cycle; the filing fallback and the record
+  // section on a merge — read against the member branch, not HEAD.
+  // #4340: the parent session's rubric classifications decide file vs log.
+  let decision = settleCorrectness({ issue, decision: decided, tier3, root, git, head: opts['--branch'] || 'HEAD', fileIssues: seams.fileIssues, classifications: classTrust.classifications, ...filingSeams(seams) });
+  // #4250: every fix decision is stamped, so a re-run in this invocation
+  // counts the cycle — a plain fail leaves no record of its own to count.
+  if (decision.action === 'send-findings') {
+    stampFixDecision({ root, issue, fixCycle: decision.fixCycle, invocation: spent.invocation, head: opts['--branch'] || 'HEAD', workRoot: spent.workRoot });
+    decision = { ...decision, fixRecord: fixRecordFile(issue) };
+  }
+  if (decision.action === 'halt' && decision.attributedTo === 'filing') {
+    return { code: 1, envelope: { ok: true, subcommand: sub, tier3, ...decision, worktreeKept: opts['--worktree'] } };
+  }
+  if (opts['--post-comment'] && decision.action === 'merge') {
+    try {
+      const posted = postComment({ issue, body: decision.comment.body, root, ghExec: seams.ghExec || cliGhExec });
+      if (!decision.skipped) clearFixRecord(root, issue); // #3913: only once its table is posted
+      // #4110: the comment named the member's refused gh commands; only now
+      // is the log cleared, so a failed post or an earlier halt keeps them.
+      // A log left in place is named, never dropped: a later Tier 1 would report it again.
+      // Resolved against --root, exactly as tier1 read the log (worktreePath).
+      const cleared = (seams.clearRefusals || defaultClearRefusals)(opts['--worktree'] ? path.resolve(root, opts['--worktree']) : opts['--worktree']);
+      return { code: 0, envelope: { ok: true, subcommand: sub, tier3, ...decision, posted, ...(cleared ? {} : { refusalLogKept: opts['--worktree'] }) } };
+    } catch (e) {
+      return { code: 1, envelope: { ok: true, subcommand: sub, tier3, ...decision, posted: null, postError: String(e.stderr || e.message).trim() } };
+    }
+  }
+  return { code: 0, envelope: { ok: true, subcommand: sub, tier3, ...decision } };
+}
+
+/** The `review-plan` subcommand (#4383: one handler per subcommand, given runCli's context). */
+function cliReviewPlan(ctx) {
+  const { sub, root, git, opts, fail, bodyOf, num } = ctx;
+  const miss = requireOpts(opts, ['--issue']);
+  if (miss) return fail(miss);
+  const issue = num(opts['--issue']);
+  let base = opts['--base'];
+  // #3468: the base reaches git as `${base}..HEAD`, where a value starting
+  // with '-' is read as an option — only a hex SHA may be one, the rule
+  // log-changed-files.js applies to --since-commit (#3290).
+  if (base !== undefined && !BASE_SHA_PATTERN.test(base)) return fail('--base takes a 4-40 character hex commit SHA');
+  if (!base) {
+    const r = require('./branch-diff.js').resolveBranchBase({ cwd: root });
+    if (!r.ok) return fail(`cannot resolve the branch base: ${r.error || r.reason || 'unknown'} — pass --base SHA`, 1);
+    base = r.sha;
+  }
+  const workReview = require('./framework-config.js').resolveWorkReview(root);
+  const review = planSequentialReview({
+    issue, body: bodyOf(issue, bodyFileMap(opts['--body-file'], issue)), base, git,
+    workReview: workReview.mode, noReview: !!opts['--no-review'], skillPresent: diffReviewSkillPresent(root),
+    root, // #3560: the brief's domains and frameworkPath come from --root, not process.cwd()
+  });
+  return { code: 0, envelope: { ok: true, subcommand: sub, workReview, base, review } };
+}
+
+/** The `review-outcome` subcommand (#4383: one handler per subcommand, given runCli's context). */
+function cliReviewOutcome(ctx) {
+  const { sub, root, git, opts, seams, fail, bodyOf, num, spentFixCycles } = ctx;
+  const miss = requireOpts(opts, ['--issue', '--tier3', '--tree-before', '--tree-before-sha']);
+  if (miss) return fail(miss);
+  const issue = num(opts['--issue']);
+  const classTrust = classificationsTrust(root, opts);
+  const fs = require('fs');
+  const out = path.resolve(root, opts['--tier3']);
+  const exists = fs.existsSync(out);
+  const treeBefore = fs.readFileSync(path.resolve(root, opts['--tree-before']), 'utf8');
+  // The issue's declared scope is the run (#3263): another session's write
+  // outside it during the review is reported, never failed.
+  const runPaths = scopeDrift.parseDeclaredScope(bodyOf(issue, bodyFileMap(opts['--body-file'], issue))).paths;
+  // #4243: the plan's restamp note, from the declared scope review-plan read.
+  const tier3 = withPlanRestamp(evaluateTier3({
+    issue, outputPath: rootRelative(root, opts['--tier3']), exists, text: exists ? fs.readFileSync(out, 'utf8') : '',
+    treeBefore, treeBeforeIntact: sha256(treeBefore) === String(opts['--tree-before-sha']).toLowerCase(),
+    treeAfter: git(TREE_STATUS_ARGS), root, ...(runPaths.length ? { runPaths } : {}), ownClassifications: classTrust.vouched,
+  }), { files: runPaths, root });
+  // #4035: a review over --nonstop post-review fix commits has no fix cycle
+  // left — the member's own review spent it — so a fail halts at once.
+  const postReviewFix = !!opts['--post-review-fix'];
+  const reviewCycles = reviewCycleLimitOf(root);
+  // #4223: the cycles spent come from the fix record too, never --fix-cycles
+  // alone; a disagreement is reported and the larger count used. The
+  // invocation is the run root's: --work-root, the issue itself by default.
+  const spent = spentFixCycles(issue);
+  if (spent.error) return fail(spent.error);
+  const { invocation, fromRecord, fixCyclesSpent } = spent;
+  const fixCycles = Math.max(fixCyclesSpent.used, postReviewFix ? reviewCycles.reviewCycles : 0);
+  const decided = { ...decideReviewOutcome({ issue, tier3, fixCycles, reviewCycles: reviewCycles.reviewCycles, reviewRetries: num(opts['--review-retries']) || 0, declaredScope: runPaths, root }), reviewCycles, fixCyclesSpent, ...(fromRecord.stale ? { staleFixRecord: fromRecord.stale } : {}) };
+  // #3907: the fix record on a fix cycle; the filing fallback and the record section on proceed.
+  // #4340: the parent session's rubric classifications decide file vs log.
+  let settled = settleCorrectness({ issue, decision: decided, tier3, root, git, head: 'HEAD', fileIssues: seams.fileIssues, classifications: classTrust.classifications, ...filingSeams(seams) });
+  if (settled.action === 'fix') {
+    stampFixDecision({ root, issue, fixCycle: settled.fixCycle, invocation, workRoot: spent.workRoot });
+    settled = { ...settled, fixRecord: fixRecordFile(issue) };
+  }
+  const decision = postReviewFix ? asPostReviewFixDecision(settled, issue) : settled;
+  if (opts['--post-comment'] && decision.comment && decision.action !== 'halt') {
+    try {
+      const posted = postComment({ issue, body: decision.comment.body, root, ghExec: seams.ghExec || cliGhExec });
+      // #3913: only once its table is posted; a fix action keeps its record.
+      if (decision.action === 'proceed' && !decision.skipped) clearFixRecord(root, issue);
+      return { code: 0, envelope: { ok: true, subcommand: sub, tier3, ...decision, posted } };
+    } catch (e) {
+      return { code: 1, envelope: { ok: true, subcommand: sub, tier3, ...decision, posted: null, postError: String(e.stderr || e.message).trim() } };
+    }
+  }
+  return { code: decision.action === 'halt' ? 1 : 0, envelope: { ok: true, subcommand: sub, tier3, ...decision } };
+}
+
+/** The `record-post-review-fix` subcommand (#4383: one handler per subcommand, given runCli's context). */
+function cliRecordPostReviewFix(ctx) {
+  const { sub, root, opts, seams, fail, num } = ctx;
+  // #4035: a --nonstop sweep fix committed after the member's review passed,
+  // recorded in its ## Work Review comment (edited in place, or posted).
+  const miss = requireOpts(opts, ['--issue', '--commit', '--failure']);
+  if (miss) return fail(miss);
+  if (!BASE_SHA_PATTERN.test(opts['--commit'])) return fail('--commit takes a 4-40 character hex commit SHA');
+  const issue = num(opts['--issue']);
+  const fix = { commit: opts['--commit'], failure: opts['--failure'], detail: opts['--detail'] || null, rereview: opts['--rereview'] || null };
+  const ghExec = seams.ghExec || cliGhExec;
+  // gh contract (verified 2026-11-28, fixture tests/fixtures/merge-back-gate/
+  // gh-issue-view-comments.json): `issue view --json comments` gives each
+  // comment a `url` ending #issuecomment-<id> (its `id` is a node id); `gh api`
+  // fills {owner}/{repo}; `--input -` reads the request body from stdin.
+  const view = () => latestWorkReviewComment(JSON.parse(String(ghExec(['issue', 'view', String(issue), '--json', 'comments'], { cwd: root }))).comments, issue);
+  const rowOf = (body) => body.split(/\r?\n/).find((l) => l.startsWith(`| ${fix.commit} |`)) || null;
+  try {
+    const latest = view();
+    if (latest && latest.id) {
+      // Read-then-PATCH has no lock on GitHub's side, so the edit is read
+      // back: a concurrent edit that dropped the row gets one retry, and a
+      // row still missing is reported, never claimed (#4035 review).
+      const write = (current) => {
+        const body = appendPostReviewFix(current.body, fix);
+        ghExec(['api', '-X', 'PATCH', `repos/{owner}/{repo}/issues/comments/${current.id}`, '--input', '-'], { cwd: root, input: JSON.stringify({ body }) });
+        return rowOf(body);
+      };
+      const want = write(latest);
+      let after = view();
+      let retried = false;
+      if (!after || rowOf(after.body) !== want) {
+        retried = true;
+        if (after && after.id) write(after);
+        after = view();
+      }
+      const verified = !!after && rowOf(after.body) === want;
+      const envelope = { ok: verified, subcommand: sub, issue, action: 'updated', commentId: latest.id, url: latest.url, fix, verified, retried };
+      if (!verified) envelope.error = `the ## Work Review comment on #${issue} does not show the row for ${fix.commit} after one retry`;
+      return { code: verified ? 0 : 1, envelope };
+    }
+    const posted = postComment({ issue, body: appendPostReviewFix(`## Work Review — #${issue}`, fix), root, ghExec });
+    return { code: 0, envelope: { ok: true, subcommand: sub, issue, action: 'posted', commentId: posted.id, url: posted.url, fix } };
+  } catch (e) {
+    return { code: 1, envelope: { ok: false, subcommand: sub, issue, error: String(e.stderr || e.message).trim() } };
+  }
+}
+
+/** The `hash` subcommand (#4383: one handler per subcommand, given runCli's context). */
+function cliHash(ctx) {
+  const { sub, root, opts, fail } = ctx;
+  // #4340 review: the sha256 the outcome step checks --classifications-sha
+  // against — the parent hashes the classifications file it wrote, so a
+  // reviewer-written file at the same path is never trusted.
+  const miss = requireOpts(opts, ['--file']);
+  if (miss) return fail(miss);
+  // --file is repeatable for other subcommands; hash takes exactly one.
+  const files = [].concat(opts['--file']);
+  if (files.length !== 1) return fail('hash takes exactly one --file');
+  const [file] = files;
+  let abs;
+  try { abs = require('./input-validation.js').safePath(root, file); } catch (_e) { return fail(`--file must name a file inside the project: ${file}`); }
+  const fs = require('fs');
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
+  if (!fs.existsSync(abs)) return fail(`no such file: ${file}`);
+  return { code: 0, envelope: { ok: true, subcommand: sub, file: rootRelative(root, file), sha256: sha256(fs.readFileSync(abs, 'utf8')) } };
+}
+
+/** The `tree-snapshot` subcommand (#4383: one handler per subcommand, given runCli's context). */
+function cliTreeSnapshot(ctx) {
+  const { sub, root, git, opts, fail } = ctx;
+  // Taken before the Tier 3 reviewer spawns (#3204); `outcome --tree-before`
+  // compares the tree after the review against it.
+  const miss = requireOpts(opts, ['--out']);
+  if (miss) return fail(miss);
+  // --clear removes an earlier cycle's review file before the snapshot, so
+  // the re-run's reviewer starts from an absent output (code review H2).
+  const clear = opts['--clear'] || [];
+  const bad = clear.filter((p) => !GATE_FILE.test(p));
+  if (bad.length) return fail(`--clear takes only top-level .tmp-gate-* files: ${bad.join(', ')}`);
+  const fs = require('fs');
+  // Unlinked without a prior existence check (#4382): a file a concurrent run
+  // removed first is already cleared, so ENOENT is ignored.
+  const cleared = clear.filter((p) => ignoreEnoent(() => { fs.unlinkSync(path.resolve(root, p)); return true; }, false));
+  const snapshot = git(TREE_STATUS_ARGS);
+  fs.writeFileSync(path.resolve(root, opts['--out']), snapshot);
+  // sha256 is what `outcome --tree-before-sha` verifies (#3220): the snapshot
+  // sits in the root the reviewer writes to, so its integrity is checked, not assumed.
+  return { code: 0, envelope: { ok: true, subcommand: sub, out: opts['--out'], cleared, sha256: sha256(snapshot), lines: snapshot.split(/\r?\n/).filter((l) => l.trim() !== '').length } };
+}
+
+/** The `merge-back` subcommand (#4383: one handler per subcommand, given runCli's context). */
+function cliMergeBack(ctx) {
+  const { sub, root, git, opts, seams, fail, bodyOf, num, isIssueNumber } = ctx;
+  const miss = requireOpts(opts, ['--tracker', '--member']);
+  if (miss) return fail(miss);
+  const members = opts['--member'].map(parseMemberSpec);
+  if (members.some((m) => !Number.isInteger(m.issue) || !m.branch)) return fail('--member takes N:BRANCH[:WORKTREE]');
+  // #3834: checked before any merge — a NaN hold would let reclaimMerged
+  // delete the tier1 file the post-merge readers still need.
+  const holdSpecs = opts['--hold-tier1'] || [];
+  if (!holdSpecs.every(isIssueNumber)) return fail('--hold-tier1 takes an issue number');
+  const { mergeBack } = require('./concurrent-orchestration.js');
+  const gitStatus = (args) => {
+    const { spawnSync } = require('child_process');
+    const r = spawnSync('git', args, { cwd: root, encoding: 'utf8', timeout: CLI_GIT_TIMEOUT_MS });
+    return { status: r.status, stdout: r.stdout || '', stderr: r.stderr || '' };
+  };
+  const current = gitStatus(['branch', '--show-current']).stdout.trim();
+  if (current !== opts['--tracker']) return fail(`not on the tracker: current branch is ${current || '(detached)'}, expected ${opts['--tracker']}`, 1);
+  // --unswept: members a --nonstop run already moved to in_review with no
+  // sweep yet (#3202); a residual-conflict halt names them.
+  const unswept = unsweptOf(opts);
+  // #3272: before any merge, so a shared undeclared file is named as such
+  // rather than surfacing as a residual conflict after reconciliation.
+  if (members.length > 1) {
+    const files = bodyFileMap(opts['--body-file']);
+    const overlap = undeclaredOverlap(members.map((m) => ({
+      issue: m.issue,
+      body: bodyOf(m.issue, files),
+      changed: gitStatus(['diff', '--name-only', `HEAD...${m.branch}`]).stdout.split('\n').map((l) => l.trim()).filter(Boolean),
+    })));
+    if (!overlap.ok) {
+      return { code: 1, envelope: { ok: false, subcommand: sub, check: 'undeclared-overlap', overlaps: overlap.overlaps, merged: [], worktreesKept: members, reclaimed: [], report: `Halted before merge-back: ${overlapMessage(overlap.overlaps)} Nothing was merged; every worktree is kept.` } };
+    }
+  }
+  const result = mergeBack({ git: seams.gitStatus || gitStatus, tracker: opts['--tracker'], epic: num(opts['--epic']), selection: selectionOf(opts), members, order: members.map((m) => m.issue), unswept });
+  // #3799: a halt reclaims nothing — every worktree stays for KEPT_WORKTREE
+  // on resume. A clean merge-back reclaims each merged member itself.
+  if (!result.ok) return { code: 1, envelope: { subcommand: sub, ...result, reclaimed: [] } };
+  const holdTier1 = holdSpecs.map(Number);
+  const { reclaimed, kept } = reclaimMerged({ root, members, merged: result.merged, git, teardown: teardownOf(seams), holdTier1 });
+  return { code: 0, envelope: { subcommand: sub, ...result, reclaimed, kept } };
+}
+
+/** The `group-tier1` subcommand (#4383: one handler per subcommand, given runCli's context). */
+function cliGroupTier1(ctx) {
+  const { sub, root, git, opts, fail, runSuite, runSelector, bodyOf, num, isIssueNumber } = ctx;
+  const miss = requireOpts(opts, ['--base', '--member']);
+  if (miss) return fail(miss);
+  if (!opts['--member'].every(isIssueNumber)) return fail('--member takes an issue number');
+  const files = bodyFileMap(opts['--body-file']);
+  // #3286: --state is the run-state file; its regeneratedCommits are --own.
+  let recorded = [];
+  if (opts['--state']) {
+    try {
+      recorded = readJsonFile(root, opts['--state']).regeneratedCommits || [];
+    } catch (e) {
+      return fail(`cannot read run state ${opts['--state']}: ${e.message}`, 1);
+    }
+  }
+  const members = opts['--member'].map((n) => ({ issue: Number(n), body: bodyOf(Number(n), files) }));
+  // #3774: --member-tier1-sha N=SHA [--member-tier1 N=F] [--clean-merge] —
+  // each member's Tier 1 document (default .tmp-gate-<N>-tier1.json), verified
+  // as outcome verifies it; a document whose sha is absent or differs is
+  // never reused.
+  let reuse;
+  if (opts['--member-tier1'] || opts['--member-tier1-sha'] || opts['--clean-merge']) {
+    const shas = bodyFileMap(opts['--member-tier1-sha']);
+    const docs = { ...Object.fromEntries(Object.keys(shas).map((n) => [n, `.tmp-gate-${n}-tier1.json`])), ...bodyFileMap(opts['--member-tier1']) };
+    reuse = { cleanMerge: !!opts['--clean-merge'], tier1: {}, untrusted: [] };
+    const { safePath } = require('./input-validation.js');
+    for (const [n, file] of Object.entries(docs)) {
+      // A CLI-named path is contained in the root before any read (merge-back
+      // review): one that escapes is untrusted and never opened.
+      let resolved;
+      try {
+        resolved = safePath(root, file);
+      } catch (_e) {
+        reuse.untrusted.push({ issue: Number(n), reason: `${file} escapes the project root, so it was not read` });
+        continue;
+      }
+      let text;
+      try {
+        text = require('fs').readFileSync(resolved, 'utf8');
+      } catch (e) {
+        reuse.untrusted.push({ issue: Number(n), reason: `${file} is unreadable (${e.code || e.message})` });
+        continue;
+      }
+      if (!shas[n]) { reuse.untrusted.push({ issue: Number(n), reason: `${file} has no --member-tier1-sha` }); continue; }
+      if (sha256(text) !== String(shas[n]).toLowerCase()) { reuse.untrusted.push({ issue: Number(n), reason: `${file} no longer matches its sha256` }); continue; }
+      const doc = JSON.parse(text);
+      reuse.tier1[Number(n)] = doc.tier1 || doc;
+    }
+  }
+  // #4094: --ledger names the run's members, so a suite failure located
+  // under a live member worktree is attributed to that member.
+  let worktreeMembers = [];
+  if (opts['--ledger']) {
+    const read = ledgerWorktreeMembers(root, opts['--ledger']);
+    if (read.error) return fail(read.error, 1);
+    worktreeMembers = read.members;
+  }
+  const { resolveSuites } = require('./test-runner.js');
+  const tier1 = runGroupTier1({
+    reuse,
+    recorded,
+    worktreeMembers,
+    base: opts['--base'], head: opts['--head'] || 'HEAD', members, epic: num(opts['--epic']),
+    regenerated: opts['--regenerated'] || [], cwd: root, git, suites: resolveSuites(root).suites, runSuite, runSelector,
+    prior: (opts['--prior'] || []).map(Number).filter(Number.isInteger),
+    own: opts['--own'] || [],
+    deferSuites: !!opts['--defer-suites'],
+  });
+  // Tier 2 is the parent's own read; this decides on Tier 1 and the parent
+  // halts on its read independently, on the same terms.
+  const worktreesKept = (opts['--kept-worktree'] || []).map((p) => ({ worktreePath: p }));
+  const outcome = postMergeOutcome({ group: num(opts['--group']) || 1, tier1, epic: num(opts['--epic']), selection: selectionOf(opts), unswept: unsweptOf(opts), worktreesKept });
+  return { code: tier1.ok ? 0 : 1, envelope: { ok: tier1.ok, subcommand: sub, tier1, outcome } };
+}
+
+/** The `worktree-attribution` subcommand (#4383: one handler per subcommand, given runCli's context). */
+function cliWorktreeAttribution(ctx) {
+  const { sub, root, opts, fail } = ctx;
+  // #4094: Step 4f's sweep is the parent's own run; a failed command's
+  // captured output is attributed here by group-tier1's rule.
+  const miss = requireOpts(opts, ['--output', '--exit-code']);
+  if (miss) return fail(miss);
+  if (!/^-?\d+$/.test(opts['--exit-code'])) return fail('--exit-code takes an integer');
+  let text;
+  try {
+    text = require('fs').readFileSync(require('./input-validation.js').safePath(root, opts['--output']), 'utf8');
+  } catch (e) {
+    return fail(`cannot read --output ${opts['--output']}: ${e.message}`, 1);
+  }
+  let members = [];
+  if (opts['--ledger']) {
+    const read = ledgerWorktreeMembers(root, opts['--ledger']);
+    if (read.error) return fail(read.error, 1);
+    members = read.members;
+  }
+  const found = worktreeAttribution({ exitCode: Number(opts['--exit-code']), output: text }, { live: liveWorktreeDirs(root), members }) || [];
+  const worktreeFailures = found;
+  const report = worktreeFailures.length
+    ? worktreeFailureLines(worktreeFailures).join('\n')
+    : 'The failure is not accounted for by failing tests under live member worktrees: it is the tracker\'s.';
+  return { code: 0, envelope: { ok: true, subcommand: sub, attributed: worktreeFailures.length > 0, worktreeFailures, report } };
+}
+
+/** The `batch-range` subcommand (#4383: one handler per subcommand, given runCli's context). */
+function cliBatchRange(ctx) {
+  const { sub, opts, fail, isIssueNumber } = ctx;
+  const miss = requireOpts(opts, ['--member', '--head']);
+  if (miss) return fail(miss);
+  if (!opts['--member'].every(isIssueNumber)) return fail('--member takes an issue number');
+  // #3668: a spec with no '=' became issue NaN and tip = the whole spec, so
+  // the error named a missing tip rather than the malformed flag.
+  const specs = opts['--base-of'] || [];
+  if (!specs.every((spec) => spec.indexOf('=') > 0 && isIssueNumber(spec.slice(0, spec.indexOf('='))))) {
+    return fail('--base-of takes N=SHA');
+  }
+  const bases = specs.map((spec) => {
+    const i = spec.indexOf('=');
+    return { issue: Number(spec.slice(0, i)), tip: spec.slice(i + 1) };
+  });
+  const range = batchRange({ members: opts['--member'].map(Number), bases, head: opts['--head'] });
+  return { code: range.ok ? 0 : 1, envelope: { subcommand: sub, ...range } };
+}
+
+/** The `clear-member` subcommand (#4383: one handler per subcommand, given runCli's context). */
+function cliClearMember(ctx) {
+  const { sub, root, opts, fail, num } = ctx;
+  // #3360: a member merged and In review leaves no scratch file. Its tier1
+  // file outlives every outcome that names it as --sibling (--keep-tier1,
+  // then --tier1-only), and a worktree teardown kept keeps all five, so a
+  // resumed run still finds them.
+  const miss = requireOpts(opts, ['--issue']);
+  if (miss) return fail(miss);
+  const issue = num(opts['--issue']);
+  if (!Number.isInteger(issue)) return fail('--issue takes an issue number');
+  if (opts['--keep-tier1'] && opts['--tier1-only']) return fail('give --keep-tier1 or --tier1-only, not both');
+  const fs = require('fs');
+  if (opts['--ledger']) {
+    let entry;
+    try {
+      entry = (readJsonFile(root, opts['--ledger']).members || []).find((m) => m.issue === issue);
+    } catch (e) {
+      return { code: 1, envelope: { ok: false, subcommand: sub, issue, removed: [], error: `cannot read run ledger ${opts['--ledger']}: ${e.message} — every file kept` } };
+    }
+    if (entry && entry.worktreePath && fs.existsSync(path.resolve(root, entry.worktreePath))) {
+      return { code: 0, envelope: { ok: true, subcommand: sub, issue, kept: true, worktreePath: entry.worktreePath, removed: [], absent: [] } };
+    }
+  }
+  const all = memberScratch(issue);
+  const files = opts['--tier1-only'] ? all.slice(0, 1) : opts['--keep-tier1'] ? all.slice(1) : all;
+  const r = clearScratch({ root, files });
+  return { code: r.ok ? 0 : 2, envelope: { subcommand: sub, issue, kept: false, ...r } };
+}
+
+/** The `reclaim` subcommand (#4383: one handler per subcommand, given runCli's context). */
+function cliReclaim(ctx) {
+  const { sub, root, git, opts, seams, fail } = ctx;
+  // #3714: the accepted reclaim offer. Each worktree is re-checked first —
+  // its state may have changed since the preamble offered it — then torn
+  // down through worktree-teardown.js, never `git worktree remove` or rm.
+  const miss = requireOpts(opts, ['--reclaim']);
+  if (miss) return fail(miss);
+  const specs = opts['--reclaim'].map(parseReclaimSpec);
+  const bad = specs.find((s) => s.error);
+  if (bad) return fail(`--reclaim takes [N:]wt/<branch>:<path> — ${bad.error}`);
+  const results = reclaimWorktrees({ root, worktrees: specs, git, teardown: teardownOf(seams) });
+  // Reclaimed means the worktree AND its branch are gone: a branch
+  // `git branch -d` refused is a failure to report, not a success.
+  const ok = results.every((r) => r.status === 'removed' && r.branchDeleted);
+  return { code: ok ? 0 : 1, envelope: { ok, subcommand: sub, results } };
+}
+
+/** The `clear-run` subcommand (#4383: one handler per subcommand, given runCli's context). */
+function cliClearRun(ctx) {
+  const { sub, root, opts, fail } = ctx;
+  // #3360: the run's state and ledger, once no member is left unmerged.
+  const miss = requireOpts(opts, ['--file']);
+  if (miss) return fail(miss);
+  const r = clearScratch({ root, files: opts['--file'] });
+  if (!r.ok) return { code: 2, envelope: { subcommand: sub, ...r, error: `clear-run takes only top-level .tmp-gate-/brief-/rolling-/concurrent- files: ${r.refused.join(', ')}` } };
+  return { code: 0, envelope: { subcommand: sub, ...r } };
+}
+
+/** runCli's dispatch table (#4383): subcommand → handler(ctx). */
+const CLI_HANDLERS = {
+  'tier1': cliTier1,
+  'tier3-plan': cliTier3Plan,
+  'outcome': cliOutcome,
+  'review-plan': cliReviewPlan,
+  'review-outcome': cliReviewOutcome,
+  'record-post-review-fix': cliRecordPostReviewFix,
+  'hash': cliHash,
+  'tree-snapshot': cliTreeSnapshot,
+  'merge-back': cliMergeBack,
+  'group-tier1': cliGroupTier1,
+  'worktree-attribution': cliWorktreeAttribution,
+  'batch-range': cliBatchRange,
+  'clear-member': cliClearMember,
+  'reclaim': cliReclaim,
+  'clear-run': cliClearRun,
+};
+
+/**
+ * Parses argv and dispatches to the subcommand's handler in CLI_HANDLERS
+ * (#4383), which is given the one context cliContext() builds.
+ *
+ * @param {string[]} argv
+ * @param {{git?: Function, runSuite?: Function, readBody?: Function, ghExec?: Function, teardown?: Function}} [seams]
+ * @returns {{code: number, envelope: object}}
+ */
 function runCli(argv, seams = {}) {
   const { sub, opts, error } = parseCliArgs(argv);
   const fail = (message, code = 2) => ({ code, envelope: { ok: false, subcommand: sub || null, error: message, usage: USAGE } });
   if (!sub || sub === '--help') return fail('missing subcommand');
   if (error) return fail(error);
-  const root = path.resolve(opts['--root'] || process.cwd());
-  const git = seams.git || cliGit(root);
-  const runSuite = seams.runSuite || cliRunSuite;
-  // #3880: Tier 1 runs each suite's selector; the spawn is runner-probe.js's.
-  const runSelector = seams.runSelector || ((run, o) => require('./runner-probe.js').runSelectorCommand(run, o));
-  const bodyOf = seams.readBody || ((n, files) => readBody(root, n, files));
-  const num = (v) => (v === undefined ? undefined : Number(v));
-  // #3668: a positive integer written as one — Number('') is 0 and Number('7 ')
-  // is 7, so the text is tested, not the conversion. One rule, shared with
-  // validateIssueNumber (#3675).
-  const { isIssueNumber } = require('./input-validation.js');
+  const ctx = cliContext(sub, opts, seams);
   // #3694: every subcommand reading --issue tests it here, before any git or
   // gh call — Number('abc') is NaN and Number('1e2') silently became #100.
-  if (opts['--issue'] !== undefined && !isIssueNumber(opts['--issue'])) return fail('--issue takes an issue number');
-  // #4223, #4250: the fix cycles review-outcome and outcome count as spent,
-  // read one way at both sites — the run's /work invocation, the fix record's
-  // count in it, and that count reconciled with --fix-cycles (null when
-  // omitted). The invocation is the run root's (rule 08 Step 1): --work-root,
-  // the issue, epic or tracker /work was given, else `givenRoot` (outcome's
-  // --epic). --work-root is validated as --issue is (isIssueNumber): '1e2' or
-  // '7 ' is refused, never read as #100 or #7 — a refusal comes back as
-  // `{ error }`.
-  //
-  // Given no root at all, the reader uses the root the writer stamped on the
-  // record (`workRoot`), so both resolve the same invocation: the issue's own
-  // ledger row from an earlier /work never makes this run's record look stale.
-  // The issue itself is the root only without a stamped one, or when a /work
-  // on the issue started after the stamp — that later run's record is not this one.
-  const spentFixCycles = (issue, givenRoot) => {
-    if (opts['--work-root'] !== undefined && !isIssueNumber(opts['--work-root'])) return { error: '--work-root takes the issue number /work was given' };
-    const sessionPid = seams.sessionPid !== undefined ? seams.sessionPid : require('./announce-ledger.js').normalizeSessionPid(process.env.CLAUDE_PID);
-    let workRoot = issue;
-    if (opts['--work-root'] !== undefined) workRoot = Number(opts['--work-root']);
-    else if (givenRoot !== undefined) workRoot = givenRoot;
-    else {
-      const record = readFixRecord(root, issue);
-      const stamped = record && Number.isInteger(record.workRoot) && record.workRoot >= 1 ? record.workRoot : null;
-      if (stamped !== null && stamped !== issue) {
-        const own = currentWorkInvocation({ root, workRoot: issue, sessionPid });
-        const ownIsLater = !!own && !!record.invocation && invocationRecordedAfter({ root, later: own.id, earlier: record.invocation });
-        if (!ownIsLater) workRoot = stamped;
-      }
-    }
-    const invocation = currentWorkInvocation({ root, workRoot, sessionPid });
-    const fromRecord = recordedFixCycles({ root, issue, invocation });
-    const given = opts['--fix-cycles'] === undefined ? null : (num(opts['--fix-cycles']) || 0);
-    return { workRoot, invocation, fromRecord, fixCyclesSpent: reconcileFixCycles({ given, recorded: fromRecord.recorded }) };
-  };
-
-  if (sub === 'tier1') {
-    const miss = requireOpts(opts, ['--issue', '--branch', '--worktree', '--tracker-tip']);
-    if (miss) return fail(miss);
-    const issue = num(opts['--issue']);
-    const { resolveSuites } = require('./test-runner.js');
-    // #4021: a fix cycle sent into a path outside the declared scope recorded
-    // it in the member's fix record; the re-run accepts it for that cycle.
-    const tier1 = runTier1({
-      issue, body: bodyOf(issue, bodyFileMap(opts['--body-file'], issue)), trackerTip: opts['--tracker-tip'],
-      branch: opts['--branch'], worktreePath: path.resolve(root, opts['--worktree']), git,
-      suites: resolveSuites(root).suites, runSuite, runSelector,
-      derivedOutputCheck: scopeDrift.hasCommandMinimizeChain(root),
-      scopeExpansion: recordedExpandedScope(root, issue),
-      root, // #4088: the hub-linked layout is the main checkout's
-    });
-    const tier2 = buildTier2({ issue, files: tier1.scope.touched, acceptanceCriteria: tier1.acceptanceCriteria.items });
-    const doc = { ok: tier1.ok, subcommand: sub, tier1, tier2 };
-    if (!opts['--out']) return { code: tier1.ok ? 0 : 1, envelope: doc };
-    // --out writes the document itself and reports the sha256 of the bytes it
-    // wrote (#3225), as tree-snapshot does: the file sits in the root reviewers
-    // write to, so outcome --tier1-sha verifies it rather than trusting it.
-    const text = JSON.stringify(doc, null, 2);
-    require('fs').writeFileSync(path.resolve(root, opts['--out']), text);
-    return { code: tier1.ok ? 0 : 1, envelope: { ...doc, out: { path: opts['--out'], sha256: sha256(text) } } };
-  }
-
-  if (sub === 'tier3-plan') {
-    const miss = requireOpts(opts, ['--issue', '--tracker-tip', '--branch']);
-    if (miss) return fail(miss);
-    const issue = num(opts['--issue']);
-    const body = bodyOf(issue, bodyFileMap(opts['--body-file'], issue));
-    const filesToModify = scopeDrift.parseDeclaredScope(body).paths;
-    // #4083: the fix record tier1 reads (#4021) also reaches the reviewer prompt.
-    const range = `${memberBase({ git, trackerTip: opts['--tracker-tip'], branch: opts['--branch'] })}..${opts['--branch']}`;
-    // #4340: workReview, resolved as review-plan resolves it.
-    const workReview = require('./framework-config.js').resolveWorkReview(root);
-    const tier3 = planTier3({
-      issue, acceptanceCriteria: extractAcceptanceCriteria(body).items.map((i) => i.text), filesToModify,
-      expandedScope: recordedExpandedScope(root, issue),
-      range, noReview: !!opts['--no-review'], workReview: workReview.mode,
-      skillPresent: diffReviewSkillPresent(root), ...projectContext(root), root, touched: memberTouched(git, range),
-    });
-    return { code: 0, envelope: { ok: true, subcommand: sub, workReview, tier3 } };
-  }
-
-  if (sub === 'outcome') {
-    const miss = requireOpts(opts, ['--issue', '--worktree', '--tier1']);
-    if (miss) return fail(miss);
-    if (!opts['--tier1-sha']) return fail('give --tier1-sha <the sha256 the tier1 --out envelope reported> with --tier1');
-    // #4340: workReview off skips this Tier 3 as tier3-plan did — no reviewer
-    // ran, so nothing is read from --tier3 even when one is given.
-    const workReview = require('./framework-config.js').resolveWorkReview(root);
-    const reviewOff = workReview.mode === 'off';
-    if (!reviewOff && !opts['--tier3'] && !opts['--no-review']) return fail('give --tier3 <reviewer output file> or --no-review');
-    if (!reviewOff && opts['--tier3'] && !opts['--tree-before']) return fail('give --tree-before <the tree-snapshot taken before the reviewer spawned> with --tier3');
-    if (!reviewOff && opts['--tier3'] && !opts['--tree-before-sha']) return fail('give --tree-before-sha <the sha256 the tree-snapshot envelope reported> with --tier3');
-    const classTrust = classificationsTrust(root, opts);
-    const issue = num(opts['--issue']);
-    // #4250: the cycles spent come from the fix record too, never --fix-cycles
-    // alone — as review-outcome reads them (#4223). The invocation is the run
-    // root's: --work-root, else the --epic root, else the issue. --epic keys
-    // the invocation, so it takes --work-root's rule (isIssueNumber): '1e2'
-    // is refused, never read as #100, and 'abc' never dropped for the issue.
-    if (opts['--epic'] !== undefined && !isIssueNumber(opts['--epic'])) return fail('--epic takes the issue number of the run root');
-    const spent = spentFixCycles(issue, opts['--epic'] === undefined ? undefined : Number(opts['--epic']));
-    if (spent.error) return fail(spent.error);
-    const t1text = require('fs').readFileSync(path.resolve(root, opts['--tier1']), 'utf8');
-    if (sha256(t1text) !== String(opts['--tier1-sha']).toLowerCase()) {
-      // The Tier 1 document sits in the reviewer-writable root (#3225): an edit
-      // could turn a failing member into a merge, so a mismatch never merges.
-      const report = [
-        `Halted: ${opts['--tier1']} no longer matches the sha256 tier1 reported (tier-1-document-changed) — #${issue}'s Tier 1 result cannot be trusted, so it is never merged.`,
-        `  Worktree kept: ${opts['--worktree']}${opts['--branch'] ? ` (${opts['--branch']})` : ''}.`,
-        ...unsweptLines(unsweptOf(opts)),
-        '  Resume: find what rewrote the file, re-run tier1 --out for the member, then outcome with the new sha.',
-      ].join('\n');
-      return { code: 1, envelope: { ok: false, subcommand: sub, action: 'halt', issue, error: 'tier-1-document-changed', file: opts['--tier1'], worktreeKept: opts['--worktree'], report } };
-    }
-    const t1doc = JSON.parse(t1text);
-    const tier1 = t1doc.tier1 || t1doc;
-    // #4021: the paths every other running member declares — the fix cycle
-    // never expands into one (it would collide). #4096/#4176: each --sibling's
-    // scope is read once, through runningMemberScope() — its Tier 1 document,
-    // else (its implementer still running) its brief, else its issue body's
-    // `Files to modify:` — and both the peer set and the runPaths read below
-    // use that one read. A sibling whose scope is still unknown makes the peer
-    // set unknown (null), and an unknown set expands nothing.
-    const siblings = (opts['--sibling'] || []).map(Number).filter(Number.isInteger);
-    const scopeOf = (doc) => ((doc && (doc.tier1 || doc).scope) || {}).declaredScope;
-    const bodyFiles = bodyFileMap(opts['--body-file'], issue);
-    const siblingScopes = siblings.map((m) => runningMemberScope({ root, issue: m, scopeOf, readBody: () => bodyOf(m, bodyFiles) }));
-    const peerScopes = siblingScopes.every(Array.isArray) ? siblingScopes.flat() : null;
-    let tier3;
-    if (reviewOff || opts['--no-review']) {
-      tier3 = planTier3({ issue, range: '', noReview: true, workReview: workReview.mode });
-    } else {
-      const fs = require('fs');
-      const out = path.resolve(root, opts['--tier3']);
-      const exists = fs.existsSync(out);
-      const treeBefore = fs.readFileSync(path.resolve(root, opts['--tree-before']), 'utf8');
-      // The run's paths (#3263): the declared scope each running member's
-      // Tier 1 document recorded. A tree change outside them during the review
-      // is another session's — reported, never failed. None readable: strict.
-      // #4096: a sibling whose implementer is still running has no Tier 1
-      // document yet; its scope is the siblingScopes read above (brief, else
-      // issue body). Still unknown: strict.
-      const runPaths = [];
-      let scopesRead = Array.isArray(scopeOf(t1doc)) ? 1 : 0;
-      if (scopesRead) runPaths.push(...scopeOf(t1doc));
-      for (const d of siblingScopes) {
-        if (d) { runPaths.push(...d); scopesRead += 1; }
-      }
-      // #3729: the run ledger's worktrees — a member spawned or torn down by
-      // the rolling schedule during this review is the run's, not the reviewer's.
-      const ledger = opts['--ledger'] ? readLedgerWorktrees(root, opts['--ledger']) : { worktrees: [], error: null };
-      tier3 = evaluateTier3({
-        issue, outputPath: rootRelative(root, opts['--tier3']), exists, text: exists ? fs.readFileSync(out, 'utf8') : '',
-        treeBefore, treeBeforeIntact: sha256(treeBefore) === String(opts['--tree-before-sha']).toLowerCase(),
-        treeAfter: git(TREE_STATUS_ARGS), root, siblings, runWorktrees: ledger.worktrees, ownClassifications: classTrust.vouched,
-        ...(scopesRead === 1 + siblings.length ? { runPaths } : {}),
-      });
-      if (ledger.error) tier3 = { ...tier3, ledgerError: ledger.error };
-      // #4243: the plan's restamp note, from the files tier3-plan read — touched, else declared.
-      const t1scope = tier1.scope || {};
-      tier3 = withPlanRestamp(tier3, { files: Array.isArray(t1scope.touched) && t1scope.touched.length ? t1scope.touched : (t1scope.declaredScope || []), root });
-    }
-    const reviewCycles = reviewCycleLimitOf(root);
-    const decided = {
-      ...decideOutcome({
-        member: { issue, worktreePath: opts['--worktree'], branch: opts['--branch'] },
-        tier1, tier3, fixCycles: spent.fixCyclesSpent.used, reviewCycles: reviewCycles.reviewCycles, reviewRetries: num(opts['--review-retries']) || 0, resumedFromCompaction: !!opts['--resumed'], epic: num(opts['--epic']), unswept: unsweptOf(opts), selection: selectionOf(opts),
-        root, peerScopes, recordedScope: recordedExpandedScope(root, issue),
-      }),
-      reviewCycles,
-      fixCyclesSpent: spent.fixCyclesSpent,
-      ...(spent.fromRecord.stale ? { staleFixRecord: spent.fromRecord.stale } : {}),
-    };
-    // #4117: a recovered scope-declared path reaches the re-review through the
-    // fix record — the next tier3-plan's prompt and tier1's re-run read it.
-    if (decided.scopeRecovery) {
-      recordScopeRecovery({ root, issue, paths: decided.expandedScope, head: opts['--branch'] || 'HEAD' });
-      return { code: 0, envelope: { ok: true, subcommand: sub, tier3, ...decided, fixRecord: fixRecordFile(issue) } };
-    }
-    // #3907: the fix record on a fix cycle; the filing fallback and the record
-    // section on a merge — read against the member branch, not HEAD.
-    // #4340: the parent session's rubric classifications decide file vs log.
-    let decision = settleCorrectness({ issue, decision: decided, tier3, root, git, head: opts['--branch'] || 'HEAD', fileIssues: seams.fileIssues, classifications: classTrust.classifications, ...filingSeams(seams) });
-    // #4250: every fix decision is stamped, so a re-run in this invocation
-    // counts the cycle — a plain fail leaves no record of its own to count.
-    if (decision.action === 'send-findings') {
-      stampFixDecision({ root, issue, fixCycle: decision.fixCycle, invocation: spent.invocation, head: opts['--branch'] || 'HEAD', workRoot: spent.workRoot });
-      decision = { ...decision, fixRecord: fixRecordFile(issue) };
-    }
-    if (decision.action === 'halt' && decision.attributedTo === 'filing') {
-      return { code: 1, envelope: { ok: true, subcommand: sub, tier3, ...decision, worktreeKept: opts['--worktree'] } };
-    }
-    if (opts['--post-comment'] && decision.action === 'merge') {
-      try {
-        const posted = postComment({ issue, body: decision.comment.body, root, ghExec: seams.ghExec || cliGhExec });
-        if (!decision.skipped) clearFixRecord(root, issue); // #3913: only once its table is posted
-        // #4110: the comment named the member's refused gh commands; only now
-        // is the log cleared, so a failed post or an earlier halt keeps them.
-        // A log left in place is named, never dropped: a later Tier 1 would report it again.
-        // Resolved against --root, exactly as tier1 read the log (worktreePath).
-        const cleared = (seams.clearRefusals || defaultClearRefusals)(opts['--worktree'] ? path.resolve(root, opts['--worktree']) : opts['--worktree']);
-        return { code: 0, envelope: { ok: true, subcommand: sub, tier3, ...decision, posted, ...(cleared ? {} : { refusalLogKept: opts['--worktree'] }) } };
-      } catch (e) {
-        return { code: 1, envelope: { ok: true, subcommand: sub, tier3, ...decision, posted: null, postError: String(e.stderr || e.message).trim() } };
-      }
-    }
-    return { code: 0, envelope: { ok: true, subcommand: sub, tier3, ...decision } };
-  }
-
-  if (sub === 'review-plan') {
-    const miss = requireOpts(opts, ['--issue']);
-    if (miss) return fail(miss);
-    const issue = num(opts['--issue']);
-    let base = opts['--base'];
-    // #3468: the base reaches git as `${base}..HEAD`, where a value starting
-    // with '-' is read as an option — only a hex SHA may be one, the rule
-    // log-changed-files.js applies to --since-commit (#3290).
-    if (base !== undefined && !BASE_SHA_PATTERN.test(base)) return fail('--base takes a 4-40 character hex commit SHA');
-    if (!base) {
-      const r = require('./branch-diff.js').resolveBranchBase({ cwd: root });
-      if (!r.ok) return fail(`cannot resolve the branch base: ${r.error || r.reason || 'unknown'} — pass --base SHA`, 1);
-      base = r.sha;
-    }
-    const workReview = require('./framework-config.js').resolveWorkReview(root);
-    const review = planSequentialReview({
-      issue, body: bodyOf(issue, bodyFileMap(opts['--body-file'], issue)), base, git,
-      workReview: workReview.mode, noReview: !!opts['--no-review'], skillPresent: diffReviewSkillPresent(root),
-      root, // #3560: the brief's domains and frameworkPath come from --root, not process.cwd()
-    });
-    return { code: 0, envelope: { ok: true, subcommand: sub, workReview, base, review } };
-  }
-
-  if (sub === 'review-outcome') {
-    const miss = requireOpts(opts, ['--issue', '--tier3', '--tree-before', '--tree-before-sha']);
-    if (miss) return fail(miss);
-    const issue = num(opts['--issue']);
-    const classTrust = classificationsTrust(root, opts);
-    const fs = require('fs');
-    const out = path.resolve(root, opts['--tier3']);
-    const exists = fs.existsSync(out);
-    const treeBefore = fs.readFileSync(path.resolve(root, opts['--tree-before']), 'utf8');
-    // The issue's declared scope is the run (#3263): another session's write
-    // outside it during the review is reported, never failed.
-    const runPaths = scopeDrift.parseDeclaredScope(bodyOf(issue, bodyFileMap(opts['--body-file'], issue))).paths;
-    // #4243: the plan's restamp note, from the declared scope review-plan read.
-    const tier3 = withPlanRestamp(evaluateTier3({
-      issue, outputPath: rootRelative(root, opts['--tier3']), exists, text: exists ? fs.readFileSync(out, 'utf8') : '',
-      treeBefore, treeBeforeIntact: sha256(treeBefore) === String(opts['--tree-before-sha']).toLowerCase(),
-      treeAfter: git(TREE_STATUS_ARGS), root, ...(runPaths.length ? { runPaths } : {}), ownClassifications: classTrust.vouched,
-    }), { files: runPaths, root });
-    // #4035: a review over --nonstop post-review fix commits has no fix cycle
-    // left — the member's own review spent it — so a fail halts at once.
-    const postReviewFix = !!opts['--post-review-fix'];
-    const reviewCycles = reviewCycleLimitOf(root);
-    // #4223: the cycles spent come from the fix record too, never --fix-cycles
-    // alone; a disagreement is reported and the larger count used. The
-    // invocation is the run root's: --work-root, the issue itself by default.
-    const spent = spentFixCycles(issue);
-    if (spent.error) return fail(spent.error);
-    const { invocation, fromRecord, fixCyclesSpent } = spent;
-    const fixCycles = Math.max(fixCyclesSpent.used, postReviewFix ? reviewCycles.reviewCycles : 0);
-    const decided = { ...decideReviewOutcome({ issue, tier3, fixCycles, reviewCycles: reviewCycles.reviewCycles, reviewRetries: num(opts['--review-retries']) || 0, declaredScope: runPaths, root }), reviewCycles, fixCyclesSpent, ...(fromRecord.stale ? { staleFixRecord: fromRecord.stale } : {}) };
-    // #3907: the fix record on a fix cycle; the filing fallback and the record section on proceed.
-    // #4340: the parent session's rubric classifications decide file vs log.
-    let settled = settleCorrectness({ issue, decision: decided, tier3, root, git, head: 'HEAD', fileIssues: seams.fileIssues, classifications: classTrust.classifications, ...filingSeams(seams) });
-    if (settled.action === 'fix') {
-      stampFixDecision({ root, issue, fixCycle: settled.fixCycle, invocation, workRoot: spent.workRoot });
-      settled = { ...settled, fixRecord: fixRecordFile(issue) };
-    }
-    const decision = postReviewFix ? asPostReviewFixDecision(settled, issue) : settled;
-    if (opts['--post-comment'] && decision.comment && decision.action !== 'halt') {
-      try {
-        const posted = postComment({ issue, body: decision.comment.body, root, ghExec: seams.ghExec || cliGhExec });
-        // #3913: only once its table is posted; a fix action keeps its record.
-        if (decision.action === 'proceed' && !decision.skipped) clearFixRecord(root, issue);
-        return { code: 0, envelope: { ok: true, subcommand: sub, tier3, ...decision, posted } };
-      } catch (e) {
-        return { code: 1, envelope: { ok: true, subcommand: sub, tier3, ...decision, posted: null, postError: String(e.stderr || e.message).trim() } };
-      }
-    }
-    return { code: decision.action === 'halt' ? 1 : 0, envelope: { ok: true, subcommand: sub, tier3, ...decision } };
-  }
-
-  if (sub === 'record-post-review-fix') {
-    // #4035: a --nonstop sweep fix committed after the member's review passed,
-    // recorded in its ## Work Review comment (edited in place, or posted).
-    const miss = requireOpts(opts, ['--issue', '--commit', '--failure']);
-    if (miss) return fail(miss);
-    if (!BASE_SHA_PATTERN.test(opts['--commit'])) return fail('--commit takes a 4-40 character hex commit SHA');
-    const issue = num(opts['--issue']);
-    const fix = { commit: opts['--commit'], failure: opts['--failure'], detail: opts['--detail'] || null, rereview: opts['--rereview'] || null };
-    const ghExec = seams.ghExec || cliGhExec;
-    // gh contract (verified 2026-11-28, fixture tests/fixtures/merge-back-gate/
-    // gh-issue-view-comments.json): `issue view --json comments` gives each
-    // comment a `url` ending #issuecomment-<id> (its `id` is a node id); `gh api`
-    // fills {owner}/{repo}; `--input -` reads the request body from stdin.
-    const view = () => latestWorkReviewComment(JSON.parse(String(ghExec(['issue', 'view', String(issue), '--json', 'comments'], { cwd: root }))).comments, issue);
-    const rowOf = (body) => body.split(/\r?\n/).find((l) => l.startsWith(`| ${fix.commit} |`)) || null;
-    try {
-      const latest = view();
-      if (latest && latest.id) {
-        // Read-then-PATCH has no lock on GitHub's side, so the edit is read
-        // back: a concurrent edit that dropped the row gets one retry, and a
-        // row still missing is reported, never claimed (#4035 review).
-        const write = (current) => {
-          const body = appendPostReviewFix(current.body, fix);
-          ghExec(['api', '-X', 'PATCH', `repos/{owner}/{repo}/issues/comments/${current.id}`, '--input', '-'], { cwd: root, input: JSON.stringify({ body }) });
-          return rowOf(body);
-        };
-        const want = write(latest);
-        let after = view();
-        let retried = false;
-        if (!after || rowOf(after.body) !== want) {
-          retried = true;
-          if (after && after.id) write(after);
-          after = view();
-        }
-        const verified = !!after && rowOf(after.body) === want;
-        const envelope = { ok: verified, subcommand: sub, issue, action: 'updated', commentId: latest.id, url: latest.url, fix, verified, retried };
-        if (!verified) envelope.error = `the ## Work Review comment on #${issue} does not show the row for ${fix.commit} after one retry`;
-        return { code: verified ? 0 : 1, envelope };
-      }
-      const posted = postComment({ issue, body: appendPostReviewFix(`## Work Review — #${issue}`, fix), root, ghExec });
-      return { code: 0, envelope: { ok: true, subcommand: sub, issue, action: 'posted', commentId: posted.id, url: posted.url, fix } };
-    } catch (e) {
-      return { code: 1, envelope: { ok: false, subcommand: sub, issue, error: String(e.stderr || e.message).trim() } };
-    }
-  }
-
-  if (sub === 'hash') {
-    // #4340 review: the sha256 the outcome step checks --classifications-sha
-    // against — the parent hashes the classifications file it wrote, so a
-    // reviewer-written file at the same path is never trusted.
-    const miss = requireOpts(opts, ['--file']);
-    if (miss) return fail(miss);
-    // --file is repeatable for other subcommands; hash takes exactly one.
-    const files = [].concat(opts['--file']);
-    if (files.length !== 1) return fail('hash takes exactly one --file');
-    const [file] = files;
-    let abs;
-    try { abs = require('./input-validation.js').safePath(root, file); } catch (_e) { return fail(`--file must name a file inside the project: ${file}`); }
-    const fs = require('fs');
-    if (!fs.existsSync(abs)) return fail(`no such file: ${file}`);
-    return { code: 0, envelope: { ok: true, subcommand: sub, file: rootRelative(root, file), sha256: sha256(fs.readFileSync(abs, 'utf8')) } };
-  }
-
-  if (sub === 'tree-snapshot') {
-    // Taken before the Tier 3 reviewer spawns (#3204); `outcome --tree-before`
-    // compares the tree after the review against it.
-    const miss = requireOpts(opts, ['--out']);
-    if (miss) return fail(miss);
-    // --clear removes an earlier cycle's review file before the snapshot, so
-    // the re-run's reviewer starts from an absent output (code review H2).
-    const clear = opts['--clear'] || [];
-    const bad = clear.filter((p) => !GATE_FILE.test(p));
-    if (bad.length) return fail(`--clear takes only top-level .tmp-gate-* files: ${bad.join(', ')}`);
-    const fs = require('fs');
-    const cleared = clear.filter((p) => fs.existsSync(path.resolve(root, p)));
-    for (const p of cleared) fs.unlinkSync(path.resolve(root, p));
-    const snapshot = git(TREE_STATUS_ARGS);
-    fs.writeFileSync(path.resolve(root, opts['--out']), snapshot);
-    // sha256 is what `outcome --tree-before-sha` verifies (#3220): the snapshot
-    // sits in the root the reviewer writes to, so its integrity is checked, not assumed.
-    return { code: 0, envelope: { ok: true, subcommand: sub, out: opts['--out'], cleared, sha256: sha256(snapshot), lines: snapshot.split(/\r?\n/).filter((l) => l.trim() !== '').length } };
-  }
-
-  if (sub === 'merge-back') {
-    const miss = requireOpts(opts, ['--tracker', '--member']);
-    if (miss) return fail(miss);
-    const members = opts['--member'].map(parseMemberSpec);
-    if (members.some((m) => !Number.isInteger(m.issue) || !m.branch)) return fail('--member takes N:BRANCH[:WORKTREE]');
-    // #3834: checked before any merge — a NaN hold would let reclaimMerged
-    // delete the tier1 file the post-merge readers still need.
-    const holdSpecs = opts['--hold-tier1'] || [];
-    if (!holdSpecs.every(isIssueNumber)) return fail('--hold-tier1 takes an issue number');
-    const { mergeBack } = require('./concurrent-orchestration.js');
-    const gitStatus = (args) => {
-      const { spawnSync } = require('child_process');
-      const r = spawnSync('git', args, { cwd: root, encoding: 'utf8', timeout: CLI_GIT_TIMEOUT_MS });
-      return { status: r.status, stdout: r.stdout || '', stderr: r.stderr || '' };
-    };
-    const current = gitStatus(['branch', '--show-current']).stdout.trim();
-    if (current !== opts['--tracker']) return fail(`not on the tracker: current branch is ${current || '(detached)'}, expected ${opts['--tracker']}`, 1);
-    // --unswept: members a --nonstop run already moved to in_review with no
-    // sweep yet (#3202); a residual-conflict halt names them.
-    const unswept = unsweptOf(opts);
-    // #3272: before any merge, so a shared undeclared file is named as such
-    // rather than surfacing as a residual conflict after reconciliation.
-    if (members.length > 1) {
-      const files = bodyFileMap(opts['--body-file']);
-      const overlap = undeclaredOverlap(members.map((m) => ({
-        issue: m.issue,
-        body: bodyOf(m.issue, files),
-        changed: gitStatus(['diff', '--name-only', `HEAD...${m.branch}`]).stdout.split('\n').map((l) => l.trim()).filter(Boolean),
-      })));
-      if (!overlap.ok) {
-        return { code: 1, envelope: { ok: false, subcommand: sub, check: 'undeclared-overlap', overlaps: overlap.overlaps, merged: [], worktreesKept: members, reclaimed: [], report: `Halted before merge-back: ${overlapMessage(overlap.overlaps)} Nothing was merged; every worktree is kept.` } };
-      }
-    }
-    const result = mergeBack({ git: seams.gitStatus || gitStatus, tracker: opts['--tracker'], epic: num(opts['--epic']), selection: selectionOf(opts), members, order: members.map((m) => m.issue), unswept });
-    // #3799: a halt reclaims nothing — every worktree stays for KEPT_WORKTREE
-    // on resume. A clean merge-back reclaims each merged member itself.
-    if (!result.ok) return { code: 1, envelope: { subcommand: sub, ...result, reclaimed: [] } };
-    const holdTier1 = holdSpecs.map(Number);
-    const { reclaimed, kept } = reclaimMerged({ root, members, merged: result.merged, git, teardown: teardownOf(seams), holdTier1 });
-    return { code: 0, envelope: { subcommand: sub, ...result, reclaimed, kept } };
-  }
-
-  if (sub === 'group-tier1') {
-    const miss = requireOpts(opts, ['--base', '--member']);
-    if (miss) return fail(miss);
-    if (!opts['--member'].every(isIssueNumber)) return fail('--member takes an issue number');
-    const files = bodyFileMap(opts['--body-file']);
-    // #3286: --state is the run-state file; its regeneratedCommits are --own.
-    let recorded = [];
-    if (opts['--state']) {
-      try {
-        recorded = readJsonFile(root, opts['--state']).regeneratedCommits || [];
-      } catch (e) {
-        return fail(`cannot read run state ${opts['--state']}: ${e.message}`, 1);
-      }
-    }
-    const members = opts['--member'].map((n) => ({ issue: Number(n), body: bodyOf(Number(n), files) }));
-    // #3774: --member-tier1-sha N=SHA [--member-tier1 N=F] [--clean-merge] —
-    // each member's Tier 1 document (default .tmp-gate-<N>-tier1.json), verified
-    // as outcome verifies it; a document whose sha is absent or differs is
-    // never reused.
-    let reuse;
-    if (opts['--member-tier1'] || opts['--member-tier1-sha'] || opts['--clean-merge']) {
-      const shas = bodyFileMap(opts['--member-tier1-sha']);
-      const docs = { ...Object.fromEntries(Object.keys(shas).map((n) => [n, `.tmp-gate-${n}-tier1.json`])), ...bodyFileMap(opts['--member-tier1']) };
-      reuse = { cleanMerge: !!opts['--clean-merge'], tier1: {}, untrusted: [] };
-      const { safePath } = require('./input-validation.js');
-      for (const [n, file] of Object.entries(docs)) {
-        // A CLI-named path is contained in the root before any read (merge-back
-        // review): one that escapes is untrusted and never opened.
-        let resolved;
-        try {
-          resolved = safePath(root, file);
-        } catch (_e) {
-          reuse.untrusted.push({ issue: Number(n), reason: `${file} escapes the project root, so it was not read` });
-          continue;
-        }
-        let text;
-        try {
-          text = require('fs').readFileSync(resolved, 'utf8');
-        } catch (e) {
-          reuse.untrusted.push({ issue: Number(n), reason: `${file} is unreadable (${e.code || e.message})` });
-          continue;
-        }
-        if (!shas[n]) { reuse.untrusted.push({ issue: Number(n), reason: `${file} has no --member-tier1-sha` }); continue; }
-        if (sha256(text) !== String(shas[n]).toLowerCase()) { reuse.untrusted.push({ issue: Number(n), reason: `${file} no longer matches its sha256` }); continue; }
-        const doc = JSON.parse(text);
-        reuse.tier1[Number(n)] = doc.tier1 || doc;
-      }
-    }
-    // #4094: --ledger names the run's members, so a suite failure located
-    // under a live member worktree is attributed to that member.
-    let worktreeMembers = [];
-    if (opts['--ledger']) {
-      const read = ledgerWorktreeMembers(root, opts['--ledger']);
-      if (read.error) return fail(read.error, 1);
-      worktreeMembers = read.members;
-    }
-    const { resolveSuites } = require('./test-runner.js');
-    const tier1 = runGroupTier1({
-      reuse,
-      recorded,
-      worktreeMembers,
-      base: opts['--base'], head: opts['--head'] || 'HEAD', members, epic: num(opts['--epic']),
-      regenerated: opts['--regenerated'] || [], cwd: root, git, suites: resolveSuites(root).suites, runSuite, runSelector,
-      prior: (opts['--prior'] || []).map(Number).filter(Number.isInteger),
-      own: opts['--own'] || [],
-      deferSuites: !!opts['--defer-suites'],
-    });
-    // Tier 2 is the parent's own read; this decides on Tier 1 and the parent
-    // halts on its read independently, on the same terms.
-    const worktreesKept = (opts['--kept-worktree'] || []).map((p) => ({ worktreePath: p }));
-    const outcome = postMergeOutcome({ group: num(opts['--group']) || 1, tier1, epic: num(opts['--epic']), selection: selectionOf(opts), unswept: unsweptOf(opts), worktreesKept });
-    return { code: tier1.ok ? 0 : 1, envelope: { ok: tier1.ok, subcommand: sub, tier1, outcome } };
-  }
-
-  if (sub === 'worktree-attribution') {
-    // #4094: Step 4f's sweep is the parent's own run; a failed command's
-    // captured output is attributed here by group-tier1's rule.
-    const miss = requireOpts(opts, ['--output', '--exit-code']);
-    if (miss) return fail(miss);
-    if (!/^-?\d+$/.test(opts['--exit-code'])) return fail('--exit-code takes an integer');
-    let text;
-    try {
-      text = require('fs').readFileSync(require('./input-validation.js').safePath(root, opts['--output']), 'utf8');
-    } catch (e) {
-      return fail(`cannot read --output ${opts['--output']}: ${e.message}`, 1);
-    }
-    let members = [];
-    if (opts['--ledger']) {
-      const read = ledgerWorktreeMembers(root, opts['--ledger']);
-      if (read.error) return fail(read.error, 1);
-      members = read.members;
-    }
-    const found = worktreeAttribution({ exitCode: Number(opts['--exit-code']), output: text }, { live: liveWorktreeDirs(root), members }) || [];
-    const worktreeFailures = found;
-    const report = worktreeFailures.length
-      ? worktreeFailureLines(worktreeFailures).join('\n')
-      : 'The failure is not accounted for by failing tests under live member worktrees: it is the tracker\'s.';
-    return { code: 0, envelope: { ok: true, subcommand: sub, attributed: worktreeFailures.length > 0, worktreeFailures, report } };
-  }
-
-  if (sub === 'batch-range') {
-    const miss = requireOpts(opts, ['--member', '--head']);
-    if (miss) return fail(miss);
-    if (!opts['--member'].every(isIssueNumber)) return fail('--member takes an issue number');
-    // #3668: a spec with no '=' became issue NaN and tip = the whole spec, so
-    // the error named a missing tip rather than the malformed flag.
-    const specs = opts['--base-of'] || [];
-    if (!specs.every((spec) => spec.indexOf('=') > 0 && isIssueNumber(spec.slice(0, spec.indexOf('='))))) {
-      return fail('--base-of takes N=SHA');
-    }
-    const bases = specs.map((spec) => {
-      const i = spec.indexOf('=');
-      return { issue: Number(spec.slice(0, i)), tip: spec.slice(i + 1) };
-    });
-    const range = batchRange({ members: opts['--member'].map(Number), bases, head: opts['--head'] });
-    return { code: range.ok ? 0 : 1, envelope: { subcommand: sub, ...range } };
-  }
-
-  if (sub === 'clear-member') {
-    // #3360: a member merged and In review leaves no scratch file. Its tier1
-    // file outlives every outcome that names it as --sibling (--keep-tier1,
-    // then --tier1-only), and a worktree teardown kept keeps all five, so a
-    // resumed run still finds them.
-    const miss = requireOpts(opts, ['--issue']);
-    if (miss) return fail(miss);
-    const issue = num(opts['--issue']);
-    if (!Number.isInteger(issue)) return fail('--issue takes an issue number');
-    if (opts['--keep-tier1'] && opts['--tier1-only']) return fail('give --keep-tier1 or --tier1-only, not both');
-    const fs = require('fs');
-    if (opts['--ledger']) {
-      let entry;
-      try {
-        entry = (readJsonFile(root, opts['--ledger']).members || []).find((m) => m.issue === issue);
-      } catch (e) {
-        return { code: 1, envelope: { ok: false, subcommand: sub, issue, removed: [], error: `cannot read run ledger ${opts['--ledger']}: ${e.message} — every file kept` } };
-      }
-      if (entry && entry.worktreePath && fs.existsSync(path.resolve(root, entry.worktreePath))) {
-        return { code: 0, envelope: { ok: true, subcommand: sub, issue, kept: true, worktreePath: entry.worktreePath, removed: [], absent: [] } };
-      }
-    }
-    const all = memberScratch(issue);
-    const files = opts['--tier1-only'] ? all.slice(0, 1) : opts['--keep-tier1'] ? all.slice(1) : all;
-    const r = clearScratch({ root, files });
-    return { code: r.ok ? 0 : 2, envelope: { subcommand: sub, issue, kept: false, ...r } };
-  }
-
-  if (sub === 'reclaim') {
-    // #3714: the accepted reclaim offer. Each worktree is re-checked first —
-    // its state may have changed since the preamble offered it — then torn
-    // down through worktree-teardown.js, never `git worktree remove` or rm.
-    const miss = requireOpts(opts, ['--reclaim']);
-    if (miss) return fail(miss);
-    const specs = opts['--reclaim'].map(parseReclaimSpec);
-    const bad = specs.find((s) => s.error);
-    if (bad) return fail(`--reclaim takes [N:]wt/<branch>:<path> — ${bad.error}`);
-    const results = reclaimWorktrees({ root, worktrees: specs, git, teardown: teardownOf(seams) });
-    // Reclaimed means the worktree AND its branch are gone: a branch
-    // `git branch -d` refused is a failure to report, not a success.
-    const ok = results.every((r) => r.status === 'removed' && r.branchDeleted);
-    return { code: ok ? 0 : 1, envelope: { ok, subcommand: sub, results } };
-  }
-
-  if (sub === 'clear-run') {
-    // #3360: the run's state and ledger, once no member is left unmerged.
-    const miss = requireOpts(opts, ['--file']);
-    if (miss) return fail(miss);
-    const r = clearScratch({ root, files: opts['--file'] });
-    if (!r.ok) return { code: 2, envelope: { subcommand: sub, ...r, error: `clear-run takes only top-level .tmp-gate-/brief-/rolling-/concurrent- files: ${r.refused.join(', ')}` } };
-    return { code: 0, envelope: { subcommand: sub, ...r } };
-  }
-
-  return fail(`unknown subcommand: ${sub}`);
+  if (opts['--issue'] !== undefined && !ctx.isIssueNumber(opts['--issue'])) return fail('--issue takes an issue number');
+  const handler = Object.prototype.hasOwnProperty.call(CLI_HANDLERS, sub) ? CLI_HANDLERS[sub] : null;
+  return handler ? handler(ctx) : fail(`unknown subcommand: ${sub}`);
 }
 
 if (require.main === module) {
@@ -5355,6 +5549,7 @@ if (require.main === module) {
 module.exports = {
   suiteNamedFiles, suiteConfigChanges,
   runCli,
+  CLI_HANDLERS,
   SCRATCH_FILE,
   clearScratch,
   memberScratch,

@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Git command utilities for tag retrieval, commit analysis, and repository state queries. Exports exec(), getLatestTag(), getCommitsSince(), and related helpers. Used by prepare-release, analyze-commits, and validation scripts.
  * @checksum sha256:placeholder
  *
@@ -10,21 +10,22 @@
  * lib/git.js - Git command utilities
  */
 
-// Spawns bounded via lib/exec.js (#2469) — aliased to the original names
-// so call sites are unchanged.
-const { execTimed: execSync } = require('./exec.js');
+// Spawns bounded via lib/exec.js (#2469). git runs with an argument list and
+// no shell (#4366): a tag name or a path reaches git as one argument, so a
+// `$(`, a backtick, a quote or a `;` in it is never shell syntax.
+const { execFileTimed } = require('./exec.js');
 
 /**
  * Execute a git command and return the output
- * @param {string} args - Git command arguments
+ * @param {string[]} args - Git arguments, one element each
  * @returns {string} Command output
  * @throws {Error} If git command fails
  */
 function exec(args) {
     try {
-        return execSync(`git ${args}`, { encoding: 'utf8' }).trim();
+        return execFileTimed('git', args, { encoding: 'utf8' }).trim();
     } catch (err) {
-        throw new Error(`git ${args} failed: ${err.message}`);
+        throw new Error(`git ${args.join(' ')} failed: ${err.message}`);
     }
 }
 
@@ -34,7 +35,7 @@ function exec(args) {
  */
 function getLatestTag() {
     try {
-        const tag = exec('tag --sort=-v:refname');
+        const tag = exec(['tag', '--sort=-v:refname']);
         const tags = tag.split('\n').filter(t => t.trim());
         // Find first tag that looks like a version (v1.2.3 or 1.2.3)
         for (const t of tags) {
@@ -51,26 +52,35 @@ function getLatestTag() {
 /**
  * Get commits since a specific tag
  * @param {string} tag - The tag to start from
- * @returns {Array<{hash: string, message: string}>} Array of commits
+ * @returns {Array<{hash: string, message: string}>} Array of commits; [] only
+ *   when git log succeeded and listed nothing
+ * @throws {Error} For a tag starting with `-`, an unresolvable tag, or a git
+ *   failure (git missing, timeout); the spawn error is kept as `cause` (#4385)
  */
 function getCommitsSince(tag) {
-    try {
-        const range = tag ? `${tag}..HEAD` : 'HEAD';
-        const output = exec(`log ${range} --format="%H|%s"`);
-        if (!output) return [];
-
-        return output.split('\n')
-            .filter(line => line.trim())
-            .map(line => {
-                const [hash, ...messageParts] = line.split('|');
-                return {
-                    hash: hash.substring(0, 7),
-                    message: messageParts.join('|')
-                };
-            });
-    } catch {
-        return [];
+    // A ref never starts with `-`; one that does would be read as an option.
+    if (tag && String(tag).startsWith('-')) {
+        throw new Error(`getCommitsSince: invalid tag "${tag}": a tag that starts with "-" would be read by git as an option`);
     }
+    const range = tag ? `${tag}..HEAD` : 'HEAD';
+    let output;
+    try {
+        output = exec(['log', range, '--format=%H|%s']);
+    } catch (err) {
+        const since = tag ? `since tag "${tag}"` : 'on HEAD';
+        throw new Error(`getCommitsSince: cannot list commits ${since}: ${err.message}`, { cause: err });
+    }
+    if (!output) return [];
+
+    return output.split('\n')
+        .filter(line => line.trim())
+        .map(line => {
+            const [hash, ...messageParts] = line.split('|');
+            return {
+                hash: hash.substring(0, 7),
+                message: messageParts.join('|')
+            };
+        });
 }
 
 /**
@@ -122,7 +132,7 @@ function parseConventionalCommit(message) {
  */
 function isDirty(file) {
     try {
-        const status = exec(`status --porcelain "${file}"`);
+        const status = exec(['status', '--porcelain', '--', file]);
         return status.length > 0;
     } catch {
         return false;
@@ -136,7 +146,7 @@ function isDirty(file) {
  */
 function getDiff(file) {
     try {
-        return exec(`diff "${file}"`);
+        return exec(['diff', '--', file]);
     } catch {
         return '';
     }
@@ -147,7 +157,7 @@ function getDiff(file) {
  * @param {string} file - Path to the file
  */
 function checkout(file) {
-    exec(`checkout "${file}"`);
+    exec(['checkout', '--', file]);
 }
 
 /**
@@ -155,7 +165,7 @@ function checkout(file) {
  * @returns {string} Branch name
  */
 function getCurrentBranch() {
-    return exec('rev-parse --abbrev-ref HEAD');
+    return exec(['rev-parse', '--abbrev-ref', 'HEAD']);
 }
 
 /**
@@ -164,7 +174,7 @@ function getCurrentBranch() {
  */
 function isGitRepo() {
     try {
-        exec('rev-parse --git-dir');
+        exec(['rev-parse', '--git-dir']);
         return true;
     } catch {
         return false;

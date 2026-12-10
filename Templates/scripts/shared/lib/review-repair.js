@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * review-repair.js — Which review findings carry a deterministic fix, decided
  * by criterion id (#3544).
  *
@@ -322,10 +322,12 @@ function addDeclaredFiles(lines, paths, acStart) {
   }
   if (isTable) {
     const cols = Math.max(1, out[first].trim().replace(/^\||\|$/g, '').split('|').length);
-    // #3602: an unescaped '|' in a cell splits the row. scope-drift-check does
-    // not unescape '\|', so applyTestAcRepair's parse-back refuses such a
-    // write (write-unverified) — the finding goes to Pass 2, never a broken row.
-    out.splice(last + 1, 0, ...paths.map((p) => `| ${[`\`${p.replace(/\|/g, '\\|')}\``, ...Array(cols - 1).fill('')].join(' | ')} |`));
+    // #3602: an unescaped '|' in a cell splits the row; so does a '\' left
+    // unescaped before one (#4362). escapeTableCell is the writer
+    // scope-drift-check's table reader inverts (#3613), so applyTestAcRepair's
+    // parse-back reads the row as the path it was given.
+    const { escapeTableCell } = require('../scope-drift-check.js');
+    out.splice(last + 1, 0, ...paths.map((p) => `| ${[`\`${escapeTableCell(p)}\``, ...Array(cols - 1).fill('')].join(' | ')} |`));
     return out;
   }
   let bullet = last;

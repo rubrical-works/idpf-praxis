@@ -100,8 +100,8 @@ The exclusion is exactly one command string, taken from `measure-wiring.js` `TAP
 | Basis | Count | What it counts |
 |-------|-------|----------------|
 | **Registrations** (used above) | **17** | Entries in this repo's `settings.local.json`, across 8 event types |
-| Files in `.claude/hooks/` | 17 | A *different* set — `guard-commands-src.js` is registered but lives under `.claude/scripts/framework/`, while `pre-push` and the two dev-only hooks below are files without a `settings.local.json` registration of this shape |
-| Deployed to user projects | 15 | `framework-manifest.json` `deploymentFiles.scripts.hooks` — 14 `.js` plus the non-`.js` `pre-push` script |
+| Files in `.claude/hooks/` | 18 | A *different* set — `guard-commands-src.js` is registered but lives under `.claude/scripts/framework/`, while `pre-push`, the two dev-only hooks below and `hook-text-sanitizer.js` (a module the hooks require, not a hook) are files without a `settings.local.json` registration of this shape |
+| Deployed to user projects | 16 | `framework-manifest.json` `deploymentFiles.scripts.hooks` — 14 `.js` hooks, the `hook-text-sanitizer.js` module `startup-hook.js` and `workflow-trigger.js` require (#4390), and the non-`.js` `pre-push` script |
 
 **This section describes this repository's wiring, not a deployed project's.** `precompact-hook.js` and `test-on-change.js` are in `excludedFromDeployment` and never reach user projects; `block-cd.js`, `shell-safety-hook.js`, `implementer-gh-guard.js`, `ask-question-shape-hook.js`, `task-phase-hook.js`, `worktree-create-hook.js`, `worktree-remove-hook.js` and `session-end-hook.js` are deployed but registered by the hub installer (from `deploymentFiles.hooksConfig`), not by this file. `implementer-gh-guard.js` (#4090) ships ungated and allows everything where the gated `gh.js` is absent.
 

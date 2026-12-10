@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Generate a Keep a Changelog formatted entry from categorized commits. Accepts piped input from analyze-commits.js or reads commits directly. Groups changes by type (Added, Changed, Fixed, Removed) with issue references. Used by /prepare-release.
  * @checksum sha256:placeholder
  *
@@ -290,7 +290,15 @@ async function main() {
         }
 
         const tag = git.getLatestTag();
-        const rawCommits = git.getCommitsSince(tag);
+        // A failed query throws, naming its cause, so a bad tag is reported
+        // here rather than read as an empty release (#4385).
+        let rawCommits;
+        try {
+            rawCommits = git.getCommitsSince(tag);
+        } catch (err) {
+            out.error(err.message);
+            process.exit(1);
+        }
         commits = rawCommits.map(commit => {
             const parsed = git.parseConventionalCommit(commit.message);
             return {

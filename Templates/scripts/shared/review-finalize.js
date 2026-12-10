@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Consolidate all review cleanup into a single script call. Updates issue body metadata (review count, reviewed-by), formats and posts the review comment with findings, and assigns labels (reviewed/pending) to the reviewed issue only — never to its sub-issues (#2869).
  * @checksum sha256:placeholder
  *
@@ -30,7 +30,7 @@ const EXEC_OPTS = { encoding: 'utf-8' };
 const { EMOJI, SECTION_HEADERS, REVIEW_TYPES, REVIEWS_MARKER_PATTERN, criterionNameKey } = require('./lib/review-format');
 // The /work Step 4c parser, reused so "declared" means here exactly what the
 // gate that consumes the declaration will read (#2891). No second parser.
-const { parseDeclaredScope } = require('./scope-drift-check.js');
+const { parseDeclaredScope, escapeTableCell } = require('./scope-drift-check.js');
 const { extractAcceptanceCriteria } = require('./lib/checkbox-scan.js');
 // The issue-argument parser review-preamble.js and resolve-preamble.js use
 // (#3600, #4217), so both halves of one review cycle read $ISSUE identically (#4263).
@@ -121,6 +121,7 @@ function parseArgs(args) {
 // ─── Findings File Parsing ───
 
 function parseFindingsFile(filePath) {
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   if (!fs.existsSync(filePath)) {
     return { error: { code: 'FILE_NOT_FOUND', message: `Findings file not found: ${filePath}` } };
   }
@@ -419,10 +420,8 @@ function advisoryMarker(f) {
 
 const AC_VERDICTS_HEADER = '### Acceptance Criteria Verdicts';
 
-/** A table cell: one line, pipes escaped. */
-function cell(value) {
-  return String(value == null ? '' : value).replace(/\r?\n/g, ' ').replace(/\|/g, '\\|');
-}
+/** A table cell: one line, backslashes then pipes escaped (#4362). */
+const cell = escapeTableCell;
 
 /**
  * The per-AC verdict table (#3541) as comment lines; `[]` when there are no
@@ -784,6 +783,7 @@ function applyReviewOutcome(findings, outcome) {
  */
 async function applyReviewLabel({ issue, label, exec }) {
   const [add, remove] = label === 'reviewed' ? ['reviewed', 'pending'] : ['pending', 'reviewed'];
+  // nosemgrep: child-process-exec-interpolated -- issue is an integer from parseIssueArgument; add and remove are literals
   const result = await exec(`gh issue edit ${issue} --add-label=${add} --remove-label=${remove}`);
   if (result && result.ok) return { labelAssigned: label, labelError: null };
   const detail = (result && result.message) || 'unknown error';
@@ -876,6 +876,7 @@ async function postAndCount({ issue, bodyExport, comment, exec }) {
 
   const tmpCommentFile = `.tmp-${issue}-review-comment.${process.pid}.md`;
   fs.writeFileSync(tmpCommentFile, comment);
+  // nosemgrep: child-process-exec-interpolated -- issue is an integer from parseIssueArgument; the file is .tmp-<issue>-review-comment.<pid>.md
   out.commentResult = await exec(`gh issue comment ${issue} -F ${tmpCommentFile}`);
   try { fs.unlinkSync(tmpCommentFile); } catch (_e) { /* ignore */ }
   if (!out.commentResult.ok) return out;
@@ -888,6 +889,7 @@ async function postAndCount({ issue, bodyExport, comment, exec }) {
   // computed over the body this review read; review-state.js compares it later.
   const counted = updateBodyReviewCount(bodyExport.output);
   fs.writeFileSync(tmpBodyFile, writeReviewHash(counted, computeReviewHash(bodyExport.output)));
+  // nosemgrep: child-process-exec-interpolated -- issue is an integer from parseIssueArgument; the file is .tmp-<issue>-body.<pid>.md
   out.bodyEditResult = await exec(`gh pmu edit ${issue} -F ${tmpBodyFile}`);
   try { fs.unlinkSync(tmpBodyFile); } catch (_e) { /* ignore */ }
   out.bodyUpdated = out.bodyEditResult.ok;
@@ -895,6 +897,7 @@ async function postAndCount({ issue, bodyExport, comment, exec }) {
 
   const id = out.commentUrl && (out.commentUrl.match(/#issuecomment-(\d+)/) || [])[1];
   const removal = id
+    // nosemgrep: child-process-exec-interpolated -- id is digits from #issuecomment-(\d+)
     ? await exec(`gh api -X DELETE repos/{owner}/{repo}/issues/comments/${id}`)
     : { ok: false, message: 'the posted comment\'s id was not in gh\'s output' };
   out.commentRemoved = removal.ok;

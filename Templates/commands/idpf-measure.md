@@ -1,5 +1,5 @@
 ---
-version: "v0.129.0"
+version: "v0.130.0"
 description: Instrument an IDPF command run and report where its time went.
 argument-hint: "--start | --stop | --report [--help]"
 copyright: "Rubrical Works (c) 2026"

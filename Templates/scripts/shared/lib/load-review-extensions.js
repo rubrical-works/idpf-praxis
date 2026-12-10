@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Load and resolve review extension domains for /review-issue and /code-review. Exports loadCodeReviewExtensions(), extractSectionQuestions(), getAvailableExtensions(), resolveAutoInclusion(), filterDomainsByCharter() and suggestDomains(). Consumed by review-preamble.js and by the /code-review command spec.
  * @checksum sha256:placeholder
  *
@@ -253,6 +253,7 @@ function loadCodeReviewExtensions(projectDir, domainIds) {
   const frameworkRoot = resolveFrameworkRoot(projectDir);
 
   // Load registry
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   if (!fs.existsSync(registryPath)) {
     return { ok: false, domains: {}, warnings, error: ERRORS.REGISTRY_NOT_FOUND };
   }

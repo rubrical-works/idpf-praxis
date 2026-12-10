@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * framework-config.js — Read/validate/write helper for framework-config.json
  *
  * Purpose: Single entry point for all writers of framework-config.json. Every
@@ -111,6 +111,7 @@ function getValidator(cwd) {
  */
 function read(cwd) {
   const configPath = path.join(cwd, CONFIG_FILENAME);
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   if (!fs.existsSync(configPath)) {
     throw new Error(`framework-config.json not found at ${configPath}`);
   }

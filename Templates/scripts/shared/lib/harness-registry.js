@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * harness-registry.js — merge the shipped harness registry with a project's
  * local one (#2848).
  *
@@ -188,6 +188,7 @@ function loadMergedRegistry(cwd = process.cwd()) {
   let local = null;
   const localPath = path.join(cwd, LOCAL_REL);
   try {
+    // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
     if (fs.existsSync(localPath)) {
       local = JSON.parse(fs.readFileSync(localPath, 'utf8'));
     }

@@ -1,15 +1,15 @@
 ---
-version: "v0.129.0"
+version: "v0.130.0"
 allowed-tools: Bash, Read, AskUserQuestion, Skill, SendMessage
 description: Verify one qa-required issue through a bounded set of outcomes and offer to close it with recorded evidence, using the IDPF framework.
-argument-hint: "#issue [--pass] [--assign] [--help]"
+argument-hint: "#issue [--pass] [--assign] [--full-test] [--help]"
 copyright: "Rubrical Works (c) 2026"
 ---
 
 <!-- MANAGED -->
 # /qa
 **Not `--with qa`.** `review #42 --with qa` loads `Domains/QA-Automation/review-criteria.md` as extra review criteria; `/qa #42` verifies one `qa-required` issue and offers to close it. Same two letters, different command.
-A `qa-required` issue is a **gate**, not a story (`02-github-workflow.md` § Closure contract): its parent carries `- [ ] … → QA: #N` and cannot reach `done` until this issue closes and that box is checked. It needs *verification*, not review. `/qa` sweeps for prior art first, so an overtaken check is retired rather than worked; then verifies through three outcomes in preference order, requires the full declared verification set green before offering closure, and on acceptance closes the issue with evidence recorded and ticks the parent's line. Every non-passing outcome STOPs and closes nothing. Design record: #2818.
+A `qa-required` issue is a **gate**, not a story (`02-github-workflow.md` § Closure contract): its parent carries `- [ ] … → QA: #N` and cannot reach `done` until this issue closes and that box is checked. It needs *verification*, not review. `/qa` sweeps for prior art first, so an overtaken check is retired rather than worked; then verifies through three outcomes in preference order, offers closure on the recorded evidence without running a test (only `--full-test` runs the declared suites), and on acceptance closes the issue with evidence recorded and ticks the parent's line. Every non-passing outcome STOPs and closes nothing. Design record: #2818.
 ---
 ## Prerequisites
 - `gh pmu` extension installed
@@ -19,9 +19,10 @@ A `qa-required` issue is a **gate**, not a story (`02-github-workflow.md` § Clo
 ## Arguments
 | Argument | Required | Description |
 |----------|----------|-------------|
-| `#issue` | Yes | The `qa-required` issue to verify (`#42` or `42`). One per invocation |
+| `#issue` | Yes, unless `--full-test` | The `qa-required` issue to verify (`#42` or `42`). One per invocation; with neither, `/qa` asks for the issue and does nothing else |
 | `--pass` | No | Records a passing verdict with pre-generated evidence the person confirms — § Recording a PASS typed on the command line (#3011). Any other trailing token is **reported as unrecognized and ignored** (rule 02 pass-through), never parsed as a second issue number. There is deliberately no `--fail`: a failure's observed result cannot be pre-generated |
 | `--assign` | No | Direct invocation only: assign to the current branch first, no prompt. Never arrives via the `/work` redirect — see § Branch assignment |
+| `--full-test` | No | Run every declared non-manual suite, unnarrowed — § Full-test run (#4395). The only argument that runs tests. With an issue it is Step 4's green condition; without one it runs, reports and STOPs, touching no issue |
 | `--help` | No | Open this command's docs page. Takes precedence over every other argument and performs no action. |
 
 **`--help` takes precedence over every other argument and performs no action:** run `node .claude/scripts/shared/command-help.js qa`, report its output, and STOP.
@@ -32,6 +33,7 @@ A `qa-required` issue is a **gate**, not a story (`02-github-workflow.md` § Clo
 
 ---
 ## Execution Instructions
+**`/qa --full-test` with no issue number skips everything below:** § Full-test run, then STOP — no step tasks, no § Gate decisions, no § Branch assignment, none of Steps 0–6.
 **Task creation.** No routing decision: create every step task upfront, **in one message as parallel tool calls** (`07-task-creation-timing.md` § Emission). Track `in_progress` → `completed`; never mark complete what was not executed. Prune this invocation's tasks at the Step 6 STOP.
 **How `/qa` is reached.** Directly, or via `/work #N` on a `qa-required` issue: `work-preamble.js` sets `context.redirect` to `/qa` and `/work` hands off before either Step 3 gate runs (#2824). Under an epic or branch-tracker run `/work` skips `qa-required` sub-issues with a pointer here — a mid-loop `Skill` transfer never returns to the loop.
 ### Gate decisions
@@ -49,6 +51,13 @@ The verification needs a place and a time. Delegate to `.claude/scripts/shared/a
 **`/work --assign` is consumed by the preamble, never forwarded.** The preamble assigns before detecting the redirect, so the *Already assigned* row fires; forwarding would re-run `assign-branch.js` as a no-op that asserts nothing. `/qa`'s own `--assign` is for direct invocation only.
 ---
 ## Workflow
+### Full-test run (`--full-test`)
+**Tests run only under `--full-test` (#4395):** every declared non-manual suite, unnarrowed — `resolveSuites()` (`.claude/scripts/shared/lib/test-runner.js`) into `sweepInvocations()` with `sweepScope: 'all'` and no `selections`, each run its suite's `full` command after any `prepare`:
+```bash
+node -e "const t=require('./.claude/scripts/shared/lib/test-runner.js');const r=t.resolveSuites(process.cwd());console.log(JSON.stringify({source:r.source,...t.sweepInvocations({suites:r.suites,sweepScope:'all',source:r.source,error:r.error})}))"
+```
+Run every phase in order from the run's `cwd`, continuing past a failure; report each command's `classifyRunResult()` verdict verbatim. `manualOnly` (`execution: "manual-only"`) and `skipped` (`sweep: false`) suites are **not run** — never a pass. `source: "none"` or `"unreadable"` is reported and is not green.
+**`/qa --full-test` with no issue number** runs and reports, then **STOP**: no issue read, moved, commented on or closed, no parent line ticked, no step tasks, none of Steps 0–6; `--pass`/`--assign` reported as not used. `/qa #N --full-test` runs Steps 0–6 and this run at Step 4 as the closure's green condition.
 ### Step 0: Setup
 1. `gh pmu view $ISSUE --json=number,title,labels,status,body`. No `qa-required` label → report that `/qa` verifies QA gates only (stories and bugs are `/work #N`), STOP. `gh pmu` error → report, STOP.
 2. **Identify the parent** from the body's `Parent: #N — <title>` line (`qa-config.json` `bodyTemplate`). Record `$PARENT`; none → record `none` (Step 3a reports it by name).
@@ -82,7 +91,7 @@ The human still performs the check; this step removes the bookkeeping, not the c
 **`--pass` (#3011) does not change this table.** An existing `PASS` still short-circuits to Step 4 with **no second comment** — `--pass` is reported as redundant. An existing `FAIL` is **never silently overridden**: one `AskUserQuestion` names the recorded failure and asks whether the check was re-performed and passed; only an explicit yes proceeds to § Recording a PASS typed on the command line, and the default keeps the `FAIL` and STOPs. Absent → Step 3; `--pass` applies only where Step 3 says.
 ### Step 3: Outcome selection
 Three outcomes, **in preference order**; take the first that applies.
-**`--pass` does not choose the outcome (#3011).** Step 3 runs as normal, flag or not. `--pass` applies **only when Step 3 resolves to outcome 3**, entering § Recording a PASS typed on the command line in place of the verdict question. Outcome 1 or 2 → `--pass` is **reported as not used**, naming the outcome, and the run continues on that outcome's path — `--pass` never bypasses outcome 1's candidate run or outcome 2's red-suite rule.
+**`--pass` does not choose the outcome (#3011).** Step 3 runs as normal, flag or not. `--pass` applies **only when Step 3 resolves to outcome 3**, entering § Recording a PASS typed on the command line in place of the verdict question. Outcome 1 or 2 → `--pass` is **reported as not used**, naming the outcome, and the run continues on that outcome's path — `--pass` never bypasses outcome 1's cited coverage or outcome 2's red-suite rule.
 #### Step 3a: Candidate derivation (bounds outcome 1)
 Nothing in the framework matches a described behavior to a test; pairing is a skill, so the candidate set is **derived, not guessed**:
 1. **Parent** — `$PARENT`.
@@ -91,9 +100,7 @@ Nothing in the framework matches a described behavior to a test; pairing is a sk
 4. **Search only the returned set.** No candidate covers the described steps → outcome 2. Not "search wider".
 **Degradation names its cause.** Missing parent (`none`), no `### Files Changed` section, or `tdd-refactor-coverage-audit` skill absent (`.claude/skills/tdd-refactor-coverage-audit/` not present — skills are copied per project) → report **which**, **by name**, fall to outcome 2. Do **not** substitute an unbounded search.
 #### Outcome 1: Existing coverage
-A candidate test already exercises `### Steps to Perform`. Run it, scoped, and report the result as evidence.
-- **Green** → Step 4.
-- **Fail** → report verbatim, **STOP**. A failing test is a **real finding** about the parent's change; nothing closed, nothing moved.
+A candidate test already exercises `### Steps to Perform`. Cite it as the verification evidence, without running it (#4395): the test file, the assertion and the correspondence below are the evidence, and the run proceeds to Step 4. `/qa` runs a test only under `--full-test` (§ Full-test run).
 **The candidate set is class-aware: a `flow` match counts, found by annotation (#2865).** Step 3a's skill classifies each candidate `module`, `flow` or `contract`; outcome 1 takes the first two:
 - **`module`** — stem-paired, as before. Unchanged.
 - **`flow`** — a spec whose leading-block `@covers` names **the parent issue or one of its ACs**. Filename is irrelevant: that class pairs by annotation, so a stem-shaped search never finds it.
@@ -145,6 +152,7 @@ Ask where the test should live via `AskUserQuestion`. **It never places silently
 #### Outcome 3: Manual-only
 Verifiable only by a person, and only once every automation route failed for a stated reason (entry gate below). A deployed hub, a real remote account, a second OS the session cannot reach, a re-scan are reasons a route fails, not categories that skip the question; rendered output is not one — the DOM, a screenshot comparison or the accessibility tree can usually assert it. **STOP with a structured report and leave a closure path.** Do not move the issue, check a box, or touch the parent's gate line.
 **Entry gate (#3362) — no Outcome 3 report is emitted unless automation was exhausted.** First write a JSON map of every `automationRoutes` id in `.claude/scripts/shared/lib/qa-config.json` → the specific reason that route cannot reach `### Steps to Perform` to `.tmp-qa-routes-$ISSUE.json`, run `node .claude/scripts/shared/qa-extract.js --check-routes .tmp-qa-routes-$ISSUE.json`, remove the file. Exit 0 (valid) → the report. Exit 1 (invalid: a route missing, blank, or a `genericReasons` answer such as "it's visual" or "native dialog") → Outcome 2, naming each flagged route; automatable until a specific reason says otherwise. A credential or account the session does not hold is a valid reason, stated as such; that handing it over is cheaper is not.
+**A release command in the steps (#4370).** When `### Steps to Perform` needs `/prepare-release` or `/prepare-beta` and the parent still gates on this issue (`- [ ] … → QA: #$ISSUE`), lead the report with the circular dependency: the parent cannot leave review until this issue closes, and the release the steps need waits on the parent — nobody can perform the check as filed. Do not ask for a verdict; name both remedies and let the user choose: re-file as the post-release kind (unlink it from the parent and its branch; rewrite the parent line per `.claude/scripts/shared/lib/qa-config.json` `postReleaseAnnotationFormat`, `- [x] … → GATE: release → QA: #$ISSUE`), or rewrite the steps to reach the check without a release command. /qa applies neither itself.
 The report names:
 1. **Numbered concrete steps** requiring a person — commands to run, what to open or click, in order — and why automation does not reach them: each automation route with its reason, from the entry gate's validated list. Not a restatement of `### Steps to Perform`.
 2. **The environment** needed.
@@ -174,7 +182,7 @@ When the check is on something locally producible (rendered diagram or HTML page
 **Generating the artifact is not verifying it** — the observation and the verdict stay human, recorded through the evidence template.
 ##### Recording the verdict on a re-invocation (#2835)
 The template above serves the hand-off path. On a **direct** `/qa #N` re-invocation the check has already been performed, so the paste is clerical. After the structured report raise **one** `AskUserQuestion` — *Record PASS*, *Record FAIL*, *Not yet performed*; **the default when nothing is chosen is *Not yet performed***, leaving the run untouched.
-**Prompt shape (#4353, superseding #3233's option previews):** (1) the printed report, then a verdict table with first column `{n}.{label}` — `1.Record PASS`, `2.Record FAIL`, `3.Not yet performed` — matching the unprefixed options in that order; (2) the `question` text carries the verdict condition plus the numbered steps, line by line: the numbered steps (report item 1), then under each option's label its condition (item 3) — `Record PASS:` the PASS condition, `Record FAIL:` the FAIL condition, `Not yet performed:` nothing is recorded — then a blank line and `QA #N: record the verdict?`; (3) each option's `description` is one line, no option carries `preview`. The question field stays on screen after tool calls, printed text collapses, and 2.1.339 refuses `preview`; the printed report is the record. *Not yet performed* only ends the run, the report already shown. Convention: `{frameworkPath}/Reference/AskUserQuestion-Shape.md`.
+**Prompt shape (#4353, superseding #3233's option previews):** (1) the printed report, then the call with the unprefixed options *Record PASS*, *Record FAIL*, *Not yet performed* in that order — no verdict table, the native option list already shows each number and label (#4359); (2) the `question` text carries the verdict condition plus the numbered steps, line by line: the numbered steps (report item 1), then under each option's label its condition (item 3) — `Record PASS:` the PASS condition, `Record FAIL:` the FAIL condition, `Not yet performed:` nothing is recorded — then a blank line and `QA #N: record the verdict?`; (3) each option's `description` is one line, no option carries `preview`. The question field stays on screen after tool calls, printed text collapses, and 2.1.339 refuses `preview`; the printed report is the record. *Not yet performed* only ends the run, the report already shown. Convention: `{frameworkPath}/Reference/AskUserQuestion-Shape.md`.
 **The observation is collected as free text, in the user's own words — with one exception, scoped to `--pass` typed on the command line (#3011), stated in the next subsection.** The verdict is two tokens and may be an option; *Observed result* and *Steps performed* are not — ask conversationally and record what comes back. A session-composed option describing what happened ("the prompt fired as expected") reintroduces the self-report the boundary below forbids, the person reduced to confirming this session's account of itself. **Why the `PASS`-only relaxation stays inside that boundary (#3011, narrowing #2835):** the pre-generated observation is the QA body's own expected result, not this session's account of itself; the person typed the verdict and vouches for the composed text at the confirm step. The attestation stays human; only clerical composition moves. **`FAIL` stays free text** on every path — a failure's observed result is what only the person who saw it can supply.
 **Compose the comment from the template above, verbatim** — the same `**QA Evidence:**` block — so Step 2's reader matches it unchanged. Write to `.tmp-qa-evidence-$ISSUE.md`, post, then `rm`:
 ```bash
@@ -208,7 +216,7 @@ The common return is "I did the check and it passed", and the person knows the v
 gh issue comment $ISSUE -F .tmp-qa-evidence-$ISSUE.md
 ```
 Then continue as a recorded `PASS` in the table above: **Step 4**, citing the comment just posted, then the Step 5 close offer. No second `/qa` run needed.
-**Suppressed where the verdict question is suppressed, for the same two reasons** — the fixtures hand-off path (nothing running to ask) and `--nonstop` (nobody to answer); `--pass` is reported as not used and the run behaves as if it were absent. **It never bypasses the Step 4 all-green closure condition** — a confirmed `PASS` is evidence; the full declared verification set must still be green before Step 5 offers to close.
+**Suppressed where the verdict question is suppressed, for the same two reasons** — the fixtures hand-off path (nothing running to ask) and `--nonstop` (nobody to answer); `--pass` is reported as not used and the run behaves as if it were absent. **It never bypasses the Step 4 closure condition** — a confirmed `PASS` is evidence; under `--full-test` the full declared set must still be green before Step 5 offers to close.
 ##### Declared board fixtures (#2827)
 A QA body carrying `### Fixtures` lets `/qa` create the board state itself instead of describing it. Grammar (`.claude/metadata/qa-fixtures-schema.json`): `- <type>: "<title>" [label:<name>] [reviewed]`; one root with two-space-indented children (a **tree**) or siblings with no root (a **selection**, the #2756 shape). Mechanics: `.claude/scripts/shared/qa-fixtures.js` (`--provision`, `--teardown`, `--status`; suite `tests/scripts/shared/qa-fixtures.test.js`). The two consent gates are this section's; the helper asks nothing.
 **Absent `### Fixtures` → outcome 3 reports exactly as today, no offer.** Absence means the check needs a hub, a second OS or a re-scan, not board state; `/qa` does not guess. **Never under `--nonstop`:** both gates are questions.
@@ -222,21 +230,22 @@ A QA body carrying `### Fixtures` lets `/qa` create the board state itself inste
 **Scoped to this run's paths, never a clean tree.** `git status --porcelain` scoped to this run's paths (the touched-path set) — never a clean-tree assertion. Sessions share a working directory (`03-startup.md` § Peers), so a peer's in-flight edits are present and none of this command's business; a clean-tree assertion fails on them and tempts a session into committing them.
 **Push is not part of this.** `/qa` commits; `/done` pushes.
 ### Step 4: Closure condition
-Close only when the **full declared verification set** is green, in addition to the target test or evidence. Resolve once via `resolveVerificationCommands()` (`.claude/scripts/shared/lib/framework-config.js`) — `verificationCommands`, falling back to `testCommand` — as `/work` **Step 4f** does; run **every** command, report each separately so one passing never masks another failing.
-**Report each command's verdict verbatim from `classifyRunResult()`** (`.claude/scripts/shared/lib/test-runner.js`), never re-derived: `passed`, `tests failed`, `prerequisite failed`, or — exit 127, or `spawnError: 'ENOENT'` from the runner probe — `runner not found`, naming the runner (#3012). A host-toolchain finding, not a red suite: still closes nothing; the report names the binary so the remedy is installing it, not fixing tests that never ran.
-- **Any red STOPs and closes nothing** — including a **pre-existing failure** the session did not cause, reported not waved past. Closing on the target test alone lets a QA gate release inside a red repository, the state a QA check exists to catch.
-- **`source: "none"`** → report the gap as Step 4f does, **STOP**. An undeclared suite is not evidence.
-**All outcomes converge here.** Outcome 1 writes no files, outcome 3 closes on a human's `PASS`, outcome 2 arrives after its own sweep; none closes on a red suite, because all-green is a **property of closing a QA gate**, not of having written code.
+**By default `/qa` runs no test.** Step 4 offers closure on the recorded evidence — outcome 1's cited test and its correspondence, outcome 2's authored and committed test, a `**QA Evidence:**` `PASS` comment, or Step 1's `already-shipped` evidence — and proceeds to Step 5. It neither resolves nor runs the verification set (#4395).
+**`/qa #N --full-test`** runs § Full-test run here, and that run is the green condition for the close offer:
+- **Any red anywhere STOPs before the close offer** and closes nothing — including a **pre-existing failure** the session did not cause, reported not waved past. A failing test is a **real finding** about the parent's change; nothing closed, nothing moved.
+- **Each verdict is `classifyRunResult()`'s, verbatim**: `passed`, `tests failed`, `prerequisite failed`, or — exit 127, or `spawnError: 'ENOENT'` from the runner probe — `runner not found`, naming the runner (#3012). A host-toolchain finding, not a red suite: still closes nothing; the report names the binary so the remedy is installing it, not fixing tests that never ran.
+- **`source: "none"`** → report the gap, **STOP**. An undeclared suite is not evidence.
+**All outcomes converge here.** Outcome 1 writes no files, outcome 3 closes on a human's `PASS`, outcome 2 arrives after its own accepted rule `08` cycle, whose test runs are part of the offered work, not a default run. Under `--full-test` none closes on a red suite, because the green condition is a **property of closing a QA gate**, not of having written code.
 ### Step 5: Terminal state — offer to close
-An all-green run reports the evidence and **offers to close**: **Verified by** (command invoked, or QA Evidence comment URL), **Covers** (why it answers the steps), **Sweep** (N commands, each reported). Then `AskUserQuestion`: close `$ISSUE` and release the parent gate on `$PARENT` (recommended), or leave open. It does not close automatically and does not move the issue to `in_review`:
-- **Not `in_review`.** That status lets a human review a deliverable; a QA issue produces none — a passing test *is* the review. Parking it there asks for the manual re-verification this command removes.
+A run that reaches Step 5 — on recorded evidence, or all green under `--full-test` — reports the evidence and **offers to close**: **Verified by** (command invoked, or QA Evidence comment URL), **Covers** (why it answers the steps), **Full test** (`not run`, or `--full-test`: N commands, each reported). Then `AskUserQuestion`: close `$ISSUE` and release the parent gate on `$PARENT` (recommended), or leave open. It does not close automatically and does not move the issue to `in_review`:
+- **Not `in_review`.** That status lets a human review a deliverable; a QA issue produces none — the recorded evidence *is* the review. Parking it there asks for the manual re-verification this command removes.
 - **Not an automatic close.** Rule `02-github-workflow.md`: *"Issues close ONLY when user says "Done""*. An automatic close needs a **carve-out** to a critical rule every deployed project reads, on prose alone — **nothing enforces** the green condition at runtime. Offering costs one keystroke and leaves rule `02` unchanged.
 **Accepted cost: the unattended case.** `/qa` **always halts** here. *Auto-close under `--nonstop` only* was **rejected**: it still needs the rule `02` carve-out, and closing differently by run shape is harder to state and easier to misread.
 **On acceptance**, in order:
-1. **Close with evidence recorded** — `.tmp-qa-close-$ISSUE.md` naming the **command invoked**, test identifier or **evidence-comment URL**, correspondence, sweep result → `gh issue comment $ISSUE -F .tmp-qa-close-$ISSUE.md && gh issue close $ISSUE`; `rm`; `gh pmu move $ISSUE --status done`.
+1. **Close with evidence recorded** — `.tmp-qa-close-$ISSUE.md` naming the **command invoked**, test identifier or **evidence-comment URL**, correspondence, `--full-test` result (`not run` when not given) → `gh issue comment $ISSUE -F .tmp-qa-close-$ISSUE.md && gh issue close $ISSUE`; `rm`; `gh pmu move $ISSUE --status done`.
 2. **Raise the teardown gate** (outcome 3 § Declared board fixtures, gate 2) if the body still carries `**Fixtures created:**` — a Step 2 decline, or a close via outcome 1 or 2 with fixtures left from an earlier run, lands here. Never automatic; never on a `FAIL`, which does not reach this step.
 3. **Tick the parent's `- [ ] … → QA: #N` line** via the `.tmp-$PARENT.md` flow: `gh pmu view $PARENT --body-stdout > .tmp-$PARENT.md` → flip the **one** line matching `→ QA: #$ISSUE` from `- [ ]` to `- [x]`, **matching on the marker**, never AC text → `gh pmu edit $PARENT -F .tmp-$PARENT.md && rm .tmp-$PARENT.md`. Closing the sub-issue is not sufficient: `qa-config.json` `closurePath` and `ac-gate-markers.json` `qa.closure` require the box checked, and a plain `gh pmu move` fails checkbox validation on it. The marker's **meaning is unchanged** — only the actor is named. `none` parent → report no gate line released.
-**A declined offer closes nothing**; nor does any non-passing outcome (failing candidate, red sweep, declined authoring, manual-only without `PASS`, nothing declared). Each STOPs with the issue as found.
+**A declined offer closes nothing**; nor does any non-passing outcome (a red `--full-test` run, declined authoring, manual-only without `PASS`, nothing declared). Each STOPs with the issue as found.
 ### Step 6: STOP boundary — cleanup, report
 1. **Prune** every task this invocation created (`TaskList` → `TaskUpdate status=deleted`); leave others.
 2. Report: `QA #$ISSUE closed — parent gate on #$PARENT released.` or `QA #$ISSUE left open — <outcome and what closes it>.`
@@ -251,9 +260,9 @@ An all-green run reports the evidence and **offers to close**: **Verified by** (
 | Parent line absent | Continue; Step 3a reports it, outcome 1 unavailable |
 | `tdd-refactor-coverage-audit` absent | Reported by name at Step 3a; outcome 2 |
 | Outcome 3 routes invalid (`--check-routes` exit 1) | Outcome 2, naming each flagged route |
-| Candidate test fails | Real finding → STOP, nothing closed |
-| Any verification command red | STOP, nothing closed — pre-existing failures included |
-| `source: "none"` | Report the undeclared set → STOP |
+| No issue number and no `--full-test` | Ask for the issue number; nothing else runs |
+| `--full-test` command red | Real finding → STOP before the close offer, nothing closed — pre-existing failures included |
+| `--full-test` with `source: "none"` | Report the undeclared set → STOP |
 | Close offer declined | Issue left as found → STOP |
 | `### Fixtures` invalid (`INVALID_FIXTURES`) | Report the offending line; outcome 3 reports without an offer |
 | `PROVISION_FAILED` | Report what was created and recorded; no hand-off; the teardown gate can remove exactly that later |

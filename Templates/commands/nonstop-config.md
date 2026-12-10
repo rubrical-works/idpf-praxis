@@ -1,5 +1,5 @@
 ---
-version: "v0.129.0"
+version: "v0.130.0"
 description: Show or set this project's IDPF --nonstop fix-attempt limit and /work review fix-cycle limit.
 argument-hint: "[--attempts N] [--review-cycles N] [--reset] [--help]"
 copyright: "Rubrical Works (c) 2026"

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  *
  * Cooldown-aware npm audit gate (#2537; deployed to user projects by #3016).
  *
@@ -570,6 +570,7 @@ function npmJson(args, cwd) {
   // package-name grammar (#3739) — no unvalidated input reaches the shell.
   const cmd = `${NPM} ${args.join(' ')}`;
   try {
+    // nosemgrep: detect-child-process -- every token is a literal or an npm-grammar-checked package name (#3739)
     return extractJson(execSync(cmd, {
       cwd, encoding: 'utf8', maxBuffer: 1e8, timeout: 180000,
       stdio: ['ignore', 'pipe', 'ignore']

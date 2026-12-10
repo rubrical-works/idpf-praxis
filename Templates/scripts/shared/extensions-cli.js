@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Script-driven CLI for extension point operations. Replaces AI-interpreted markdown specs for read-only subcommands (list, view, diff, validate), reducing execution from 3-16+ tool calls to 1 Bash call. Used by /extensions command.
  * @checksum sha256:placeholder
  *
@@ -28,6 +28,7 @@ const REGISTRY_PATH = path.join(METADATA_DIR, 'extension-points.json');
  * @returns {{ registry: Object|null, error: string|null }}
  */
 function loadRegistry() {
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   if (!fs.existsSync(REGISTRY_PATH)) {
     return {
       registry: null,
@@ -642,6 +643,7 @@ const RECIPES_PATH = path.join(METADATA_DIR, 'extension-recipes.json');
  * @returns {{ exitCode: number, output: string }}
  */
 function runRecipes(opts) {
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   if (!fs.existsSync(RECIPES_PATH)) {
     return { exitCode: 2, output: 'Extension recipes file not found: .claude/metadata/extension-recipes.json' };
   }

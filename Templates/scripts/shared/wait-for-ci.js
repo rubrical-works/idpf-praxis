@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Poll GitHub Actions workflow status with adaptive timeout. Monitors workflow runs
  * by commit SHA with 15-second polling intervals and 5-minute default timeout. Detects running/queued
  * jobs and extends timeout by 30s increments up to a 15-minute hard cap; a caller may set its own step and
@@ -244,6 +244,7 @@ function resolveCommit(value, deps = {}) {
     const exec = deps.execSync || execSync;
     let out;
     try {
+        // nosemgrep: child-process-exec-interpolated -- value is checked against ^[0-9a-f]{4,39}$ first
         out = String(exec(`git rev-parse --verify "${value}^{commit}"`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })).trim();
     } catch {
         throw new Error(`--commit/--sha value "${value}" does not resolve to a commit in this repository.`);

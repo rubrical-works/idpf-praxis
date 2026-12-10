@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  *
  * The pre-push test run (#3973): the tests covering every file a push would
  * publish, run locally before the push. One implementation for `/done` Step 0
@@ -47,7 +47,9 @@ const fs = require('fs');
 const path = require('path');
 const testRunner = require('./test-runner.js');
 
-const { runSelectorCommand } = require('./runner-probe.js');
+// containedCwd is runner-probe.js's (#4374): one containment rule for every
+// spawn of a config-declared suite cwd, re-exported below for callers.
+const { runSelectorCommand, containedCwd } = require('./runner-probe.js');
 
 /** How much of a failing run's output the envelope keeps, and how many failure-looking lines. */
 const OUTPUT_TAIL_LINES = 200;
@@ -90,6 +92,7 @@ function defaultGit(root) {
  * suite bound. A suite run passes none and gets SUITE_TIMEOUT_MS.
  */
 function defaultExec(command, { cwd, timeout: boundMs = SUITE_TIMEOUT_MS } = {}) {
+  // nosemgrep: detect-child-process -- runs the project's declared suite or selector command, by design
   const r = spawnSync(command, { cwd, shell: true, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: boundMs });
   return {
     exitCode: r.status,
@@ -151,19 +154,6 @@ function failureLines(text) {
   return String(text || '').split('\n').map((l) => l.replace(/\r$/, ''))
     .filter((l) => !PASSING_LINE_RE.test(l) && FAILURE_LINE_RE.test(l))
     .slice(0, FAILURE_LINES_MAX);
-}
-
-/**
- * A suite's cwd resolved inside the project root, or null when it escapes it.
- * The same rule as runner-probe.js runSelectorCommand: a config-declared cwd
- * reaches a spawn, so it is contained before anything runs.
- */
-function containedCwd(root, dir) {
-  const base = path.resolve(root);
-  const cwd = dir ? path.resolve(base, dir) : base;
-  const rel = path.relative(base, cwd);
-  if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return null;
-  return cwd;
 }
 
 /** Adapt an `{exitCode, stdout}`-returning exec to the throw-on-failure shape runSelectorCommand expects. */

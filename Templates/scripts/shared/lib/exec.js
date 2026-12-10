@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Timed child-process wrappers. Exports execTimed(), execTimedAsync(), execFileTimed(), execFileTimedAsync() and withTimeout() — every spawn under shared/ routes through one of these so a hung gh/git call fails with ETIMEDOUT instead of blocking the workflow forever.
  * @checksum sha256:placeholder
  *
@@ -160,6 +160,7 @@ function normalizeTimeoutError(err, label, timeoutMs, killSignal) {
 function execTimed(command, options = {}) {
   const opts = withTimeout({ encoding: 'utf-8', ...options });
   try {
+    // nosemgrep: detect-child-process -- execTimed is the shell-form wrapper by design; its call sites are held by child-process-exec-interpolated
     return cp.execSync(command, opts);
   } catch (err) {
     throw normalizeTimeoutError(err, command, opts.timeout, opts.killSignal);

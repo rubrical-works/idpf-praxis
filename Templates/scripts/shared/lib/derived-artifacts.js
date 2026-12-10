@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * derived-artifacts.js — Read and validate the `concurrency` block of
  * framework-config.json (#3118, PRD Concurrent-Work Story 1.1)
  *
@@ -142,6 +142,7 @@ function loadConcurrency(cwd = process.cwd()) {
   const configPath = path.join(cwd, CONFIG_FILENAME);
   let config;
   try {
+    // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
     if (!fs.existsSync(configPath)) {
       return { declared: false, valid: true, errors: [], ...emptyKinds() };
     }

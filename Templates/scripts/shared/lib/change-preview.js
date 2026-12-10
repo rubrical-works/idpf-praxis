@@ -1,7 +1,7 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
- * @description Compose a proposed change for an AskUserQuestion prompt as summary, then AFTER, then BEFORE: the whole change within the line budget, or AFTER clipped and BEFORE kept as one clipped line plus the complete change in a scratch file outside the repository root. Returned as questionText for the active question-field shape and as preview for the suspended preview shape (#3859, #3848, #3909, #4353).
+ * @framework-script 0.130.0
+ * @description Compose a proposed change for an AskUserQuestion prompt as summary, then BEFORE, then AFTER: the whole change within the budget, or BEFORE kept as one clipped line and AFTER clipped, plus the complete change in a scratch file outside the repository root. Returned as questionText, the question sentence first, within a character budget for the active question-field shape, and as preview within the 14-line budget for the suspended preview shape (#3859, #3848, #3909, #4353, #4372, #4396).
  *
  * change-preview.js
  *
@@ -12,19 +12,32 @@
  * `{frameworkPath}/Reference/AskUserQuestion-Shape.md` § Changes shown in the
  * question — was prose the model executed; this module makes it deterministic
  * and testable. The two summary lines (`Changes:` / `Effect:`) are Claude's;
- * the verbatim AFTER and BEFORE below them are built here.
+ * the verbatim BEFORE and AFTER below them are built here, BEFORE first, in
+ * the order the edit happens (#4372).
  *
- * Two forms from one build (#4353): `questionText`, everything above the
- * question sentence in the `question` field (the caller appends the
- * sentence), and `preview`, the same text for an option `preview`. Claude
- * Code 2.1.339 refuses every option `preview` in the terminal, so the preview
+ * Two forms from one build (#4353): `questionText`, the whole `question`
+ * field — the question sentence `For Issue: #N — <criterion>? How should
+ * this be resolved?`, a blank line, then the change — and `preview`, the
+ * change alone for an option `preview`. The sentence comes first so the user
+ * learns what is being decided before reading the change, and this module
+ * owns that order: no caller appends the sentence (#4372). Claude Code
+ * 2.1.339 refuses every option `preview` in the terminal, so the preview
  * shape is suspended; `preview` stays built and tested so restoring that
  * shape is a spec change only.
  *
- *   node .claude/scripts/shared/lib/change-preview.js --issue N --summary-file <path> \
- *     --before-file <path> --after-file <path> --scratch-dir <dir> [--budget N]
+ * Each form has its own budget (#4396). Claude Code cuts the `question` text
+ * at 2,000 characters and silently drops the rest, while the field scrolls
+ * rather than clipping by height, so the whole questionText — sentence,
+ * change and the blank line that ends it to keep the change off the option
+ * list (#4391) — stays within QUESTION_CHAR_BUDGET. `preview` keeps the
+ * 14-line budget measured on the option preview pane, which counts the change
+ * alone. `condensed` and `description` follow questionText, the active shape;
+ * `previewCondensed` and `previewDescription` follow preview.
  *
- * prints `{ ok, questionText, preview, description, scratchPath, condensed, lines }`, or
+ *   node .claude/scripts/shared/lib/change-preview.js --issue N --criterion-file <path> \
+ *     --summary-file <path> --before-file <path> --after-file <path> --scratch-dir <dir> [--budget N]
+ *
+ * prints `{ ok, questionText, preview, description, previewDescription, scratchPath, condensed, previewCondensed, lines }`, or
  * `{ ok: false, error: { code, message } }`. Exit 0 / 1.
  *
  * The scratch directory is refused when it lies inside the repository root: a
@@ -41,16 +54,36 @@ const crypto = require('crypto');
 const { isIssueNumber } = require('./input-validation.js');
 
 /**
- * Change lines visible before the preview pane clips in the smaller window
- * measured on 2026-11-23 (AskUserQuestion-Shape.md § Line budget, #3909); the
- * question-field shape keeps the same budget (#4353).
+ * Change lines visible before the option preview pane clips in the smaller
+ * window measured on 2026-11-23 (AskUserQuestion-Shape.md § Line budget,
+ * #3909). It governs `preview` only: the question field is budgeted in
+ * characters (#4396).
  */
 const DEFAULT_BUDGET = 14;
 /**
- * Lines a clipped preview spends outside AFTER's content: the two summary
- * lines, `AFTER`, the BEFORE (clipped) heading and its one line.
+ * Claude Code cuts the AskUserQuestion `question` text at 2,000 characters,
+ * draws `…` and silently drops the rest, the trailing U+2800 line included.
+ * Measured on 2026-12-09 (Claude Code 2.1.340, Windows 11, #4396): the cut
+ * landed on the same character at full and short window height and with one-
+ * and three-line sentences; window height and line count do not move it.
  */
-const FIXED_LINES = 5;
+const QUESTION_CHAR_LIMIT = 2000;
+/**
+ * The most characters (`String#length`, UTF-16 code units) a questionText may
+ * hold. The 100-character margin under QUESTION_CHAR_LIMIT is not measured:
+ * it covers a counting unit that was inferred from the payloads, not read
+ * from Claude Code, and a later build moving the cut a little. A code-unit
+ * count is never below a code-point or grapheme count, so the margin is
+ * never spent on astral characters.
+ */
+const QUESTION_CHAR_BUDGET = QUESTION_CHAR_LIMIT - 100;
+/**
+ * Lines a clipped preview spends outside AFTER's content: the two summary
+ * lines, the blank line after them, the BEFORE (clipped) heading and its one
+ * line, the blank line before `AFTER`, and `AFTER`. The two blank lines are
+ * counted here so they never push the change past the budget (#4392).
+ */
+const FIXED_LINES = 7;
 /**
  * A clipped preview needs FIXED_LINES plus one AFTER line and the
  * `… (+N more lines)` marker — any less and the marker displaces the only
@@ -62,6 +95,26 @@ const BEFORE_WIDTH = 120;
 /** Heading over BEFORE's one clipped line when the change is over budget (#3909). */
 const CLIPPED_HEADING = 'BEFORE (clipped)';
 const ABSENT = '(section absent)';
+/** The accepting option's description when its form shows the whole change. */
+const SHOWN = 'Apply the change shown';
+/**
+ * Ends questionText: the terminal draws the first option (`1. Accept`) on the
+ * line after the question text, so without it the last change line runs into
+ * the option list (#4391). In questionText only — preview and its line
+ * budget leave it out, as they leave out the question sentence; the
+ * character budget counts both, since Claude Code's cut does (#4396). It stays the
+ * last line: a caller adding another option's content (`Provide alternative:`)
+ * inserts it before this line, never after (AskUserQuestion-Shape.md).
+ *
+ * The line holds U+2800 BRAILLE PATTERN BLANK, not nothing: whether the
+ * terminal keeps a trailing newline in the `question` field is unverified, and
+ * a bare `\n` would vanish under a trim. U+2800 is not whitespace, so trim()
+ * keeps it, and not a format character (\p{Cf}, which a zero-width space is),
+ * so a strip of those keeps it too; it draws as an empty cell, so the line
+ * reads as blank.
+ */
+const TRAILING_BLANK_LINE = '\u2800';
+const TRAILING_BLANK = `\n${TRAILING_BLANK_LINE}`;
 
 function normalize(text) {
   return typeof text === 'string' ? text.replace(/\r\n?/g, '\n').replace(/\n+$/, '') : '';
@@ -107,23 +160,121 @@ function checkSummary(summary) {
 }
 
 function fullPreview(summary, before, after) {
-  return `${summary}\n\nAFTER\n${after}\n\nBEFORE\n${before === '' ? ABSENT : before}`;
+  return `${summary}\n\nBEFORE\n${before === '' ? ABSENT : before}\n\nAFTER\n${after}`;
 }
 
 /**
- * Over the budget: the summary, AFTER clipped with a `… (+N more lines)`
- * marker when it overflows, then BEFORE as exactly one clipped line under
- * CLIPPED_HEADING. No blank separators — every line within the budget is content.
+ * The question sentence that opens `questionText`: `For Issue: #N —
+ * <criterion>? How should this be resolved?`. The criterion is its
+ * human-readable question (the criteria metadata `name`), given a `?` when
+ * it lacks one, so every prompt reads the same (#4372).
+ *
+ * @param {number} issue
+ * @param {string} criterion - trimmed, one line
+ * @returns {string}
+ */
+function questionSentence(issue, criterion) {
+  const question = criterion.endsWith('?') ? criterion : `${criterion}?`;
+  return `For Issue: #${issue} — ${question} How should this be resolved?`;
+}
+
+/**
+ * Validate the criterion question the sentence names: required, one line.
+ *
+ * @param {*} criterion
+ * @returns {{ criterion: string } | { error: object }}
+ */
+function checkCriterion(criterion) {
+  const text = typeof criterion === 'string' ? criterion.trim() : '';
+  if (text === '') {
+    return { error: fail('CRITERION_REQUIRED', 'A criterion is required: its human-readable question, e.g. "Scope boundaries defined?", names what the prompt decides.') };
+  }
+  if (/[\r\n]/.test(text)) {
+    return { error: fail('INVALID_CRITERION', 'The criterion must be one line: it is set into the question sentence.') };
+  }
+  return { criterion: text };
+}
+
+/**
+ * Over the budget: the summary, then BEFORE as exactly one clipped line under
+ * CLIPPED_HEADING, then AFTER clipped with a `… (+N more lines)` marker when
+ * it overflows. A blank line follows the summary and precedes AFTER, as in
+ * fullPreview(), so the long-change case reads in the same parts (#4392);
+ * FIXED_LINES counts both, so they come out of AFTER's room, never the budget.
  */
 function clippedPreview(summary, before, after, budget) {
-  let oneLine = before === '' ? ABSENT : before.split('\n').map((l) => l.trim()).filter(Boolean).join(' ');
-  if (oneLine.length > BEFORE_WIDTH) oneLine = `${oneLine.slice(0, BEFORE_WIDTH - 1)}…`;
   const room = budget - FIXED_LINES;
-  const afterLines = after.split('\n').filter((l) => l.trim() !== '');
+  const afterLines = nonBlankLines(after);
   const shown = afterLines.length > room
-    ? [...afterLines.slice(0, room - 1), `… (+${afterLines.length - (room - 1)} more lines)`]
+    ? [...afterLines.slice(0, room - 1), moreLines(afterLines.length - (room - 1))]
     : afterLines;
-  return [summary, 'AFTER', ...shown, CLIPPED_HEADING, oneLine].join('\n');
+  return [summary, '', CLIPPED_HEADING, clippedBefore(before), '', 'AFTER', ...shown].join('\n');
+}
+
+/** BEFORE as the one line a clipped change keeps, at most BEFORE_WIDTH long. */
+function clippedBefore(before) {
+  const oneLine = before === '' ? ABSENT : before.split('\n').map((l) => l.trim()).filter(Boolean).join(' ');
+  return oneLine.length > BEFORE_WIDTH ? `${oneLine.slice(0, BEFORE_WIDTH - 1)}…` : oneLine;
+}
+
+/** AFTER's lines, blank ones dropped: a clipped change spends no room on them. */
+function nonBlankLines(after) {
+  return after.split('\n').filter((l) => l.trim() !== '');
+}
+
+/** The marker standing in for the AFTER lines a clipped change does not show whole. */
+function moreLines(count) {
+  return `… (+${count} more lines)`;
+}
+
+/**
+ * `line` cut to at most `width` characters, ending in `…`. A cut that would
+ * end on the high half of a surrogate pair drops that half, so no lone
+ * surrogate reaches the terminal.
+ */
+function cutLine(line, width) {
+  let end = width - 1;
+  const last = line.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return `${line.slice(0, end)}…`;
+}
+
+/**
+ * Over the character budget, the whole questionText in the clipped shape
+ * (#4396): the sentence, then the summary, `BEFORE (clipped)` and its one
+ * line, then AFTER lines while the text stays within QUESTION_CHAR_BUDGET.
+ * The first AFTER line that does not fit is cut with `…` when room is left,
+ * and it and every line after it are counted in the `… (+N more lines)`
+ * marker. The marker and the trailing U+2800 line are reserved first, so a
+ * long line can never push them past Claude Code's cut. Line count plays no
+ * part: the question field scrolls, it does not clip by height.
+ *
+ * @returns {{ text: string } | { error: object }}
+ */
+function clippedQuestion(sentence, summary, before, after) {
+  const head = [sentence, '', summary, '', CLIPPED_HEADING, clippedBefore(before), '', 'AFTER'].join('\n');
+  const afterLines = nonBlankLines(after);
+  const fits = (text) => text.length <= QUESTION_CHAR_BUDGET;
+  const complete = `${[head, ...afterLines].join('\n')}${TRAILING_BLANK}`;
+  if (fits(complete)) return { text: complete };
+  const ending = (count) => `\n${moreLines(count)}${TRAILING_BLANK}`;
+  if (!fits(`${head}${ending(afterLines.length)}`)) {
+    return { error: fail('QUESTION_TOO_LONG', `The question sentence and summary leave no room for the clipped change within ${QUESTION_CHAR_BUDGET} characters; shorten the summary.`) };
+  }
+  let text = head;
+  let shown = 0;
+  // Stops before the last line: had every line fit, `complete` would have.
+  while (shown < afterLines.length - 1 && fits(`${text}\n${afterLines[shown]}${ending(afterLines.length - shown - 1)}`)) {
+    text += `\n${afterLines[shown]}`;
+    shown += 1;
+  }
+  const remaining = afterLines.length - shown;
+  const room = QUESTION_CHAR_BUDGET - text.length - 1 - ending(remaining).length;
+  if (room >= 2) {
+    const cut = cutLine(afterLines[shown], room);
+    if (cut !== '…') text += `\n${cut}`;
+  }
+  return { text: `${text}${ending(remaining)}` };
 }
 
 function fail(code, message) {
@@ -134,17 +285,24 @@ function fail(code, message) {
  * Build the question text and the preview for one proposed change.
  *
  * @param {object} input
- * @param {number} input.issue - the issue the change is for (names the scratch file)
+ * @param {number} input.issue - the issue the change is for (names the scratch file and the question sentence)
+ * @param {string} input.criterion - the criterion's human-readable question, one line; required
  * @param {string} input.summary - two lines, `Changes: <clause>` then `Effect: <clause>`; required
  * @param {string} input.before - text replaced, verbatim; '' when the section is absent
  * @param {string} input.after - text that would be written
- * @param {number} [input.budget] - preview line budget (default DEFAULT_BUDGET, 14)
- * @param {string} [input.scratchDir] - session scratchpad; required over budget
+ * @param {number} [input.budget] - preview line budget (default DEFAULT_BUDGET, 14); never questionText's
+ * @param {string} [input.scratchDir] - session scratchpad; required when either form is clipped
  * @param {string} [input.repoRoot] - defaults to the git root above the cwd
  * @param {object} [input.fs] - injectable `{ writeFileSync, existsSync }`
  * @param {Function} [input.random] - injectable suffix generator
- * @returns {{ ok: true, questionText: string, preview: string, description: string, scratchPath: ?string, condensed: boolean, lines: number }
+ * @returns {{ ok: true, questionText: string, preview: string, description: string, previewDescription: string, scratchPath: ?string, condensed: boolean, previewCondensed: boolean, lines: number }
  *   | { ok: false, error: { code: string, message: string } }}
+ *   questionText is the question sentence, a blank line, the change whole or
+ *   clipped to QUESTION_CHAR_BUDGET characters, then a trailing blank line;
+ *   condensed and description say whether it is clipped. preview is the
+ *   change whole or clipped to the line budget; previewCondensed and
+ *   previewDescription say which, and lines counts its lines. The scratch
+ *   file is written when either form is clipped.
  */
 function buildChangePreview(input = {}) {
   const fs = input.fs || nodeFs;
@@ -165,16 +323,25 @@ function buildChangePreview(input = {}) {
   const checked = checkSummary(input.summary);
   if (checked.error) return checked.error;
   const { summary } = checked;
+  const named = checkCriterion(input.criterion);
+  if (named.error) return named.error;
+  const sentence = questionSentence(issue, named.criterion);
   const before = normalize(input.before);
   const after = normalize(input.after);
   const whole = fullPreview(summary, before, after);
   const wholeLines = whole.split('\n').length;
-  if (wholeLines <= budget) {
-    return { ok: true, questionText: whole, preview: whole, description: 'Apply the change shown', scratchPath: null, condensed: false, lines: wholeLines };
+  // Each form has its own budget (#4396): questionText characters, preview lines.
+  const wholeQuestion = `${sentence}\n\n${whole}${TRAILING_BLANK}`;
+  const condensed = wholeQuestion.length > QUESTION_CHAR_BUDGET;
+  const previewCondensed = wholeLines > budget;
+  if (!condensed && !previewCondensed) {
+    return { ok: true, questionText: wholeQuestion, preview: whole, description: SHOWN, previewDescription: SHOWN, scratchPath: null, condensed: false, previewCondensed: false, lines: wholeLines };
   }
+  const question = condensed ? clippedQuestion(sentence, summary, before, after) : { text: wholeQuestion };
+  if (question.error) return question.error;
 
   if (!scratchDir) {
-    return fail('SCRATCH_DIR_REQUIRED', 'The change is over the line budget; a scratch directory is required for the complete text.');
+    return fail('SCRATCH_DIR_REQUIRED', 'The change is over the question\'s character budget or the preview\'s line budget; a scratch directory is required for the complete text.');
   }
   const suffix = (input.random || (() => crypto.randomBytes(4).toString('hex')))();
   const scratchPath = path.join(scratchDir, `.tmp-${issue}-change-${suffix}.md`);
@@ -183,22 +350,26 @@ function buildChangePreview(input = {}) {
   } catch (e) {
     return fail('SCRATCH_UNWRITABLE', `Cannot write ${scratchPath}: ${e.code || e.message}`);
   }
-  const clipped = clippedPreview(summary, before, after, budget);
+  const preview = previewCondensed ? clippedPreview(summary, before, after, budget) : whole;
+  // The scratch path is named in a description only, never in the change text
+  // (#3909); no "preview" in it, so it reads the same in either shape (#4353).
+  const clippedDescription = `Change clipped — complete change in ${scratchPath}`;
   return {
     ok: true,
-    questionText: clipped,
-    preview: clipped,
-    // The scratch path is named here only, never in the change text (#3909);
-    // no "preview" in it, so it reads the same in either shape (#4353).
-    description: `Change clipped — complete change in ${scratchPath}`,
+    questionText: question.text,
+    preview,
+    description: condensed ? clippedDescription : SHOWN,
+    previewDescription: previewCondensed ? clippedDescription : SHOWN,
     scratchPath,
-    condensed: true,
-    lines: clipped.split('\n').length,
+    condensed,
+    previewCondensed,
+    lines: preview.split('\n').length,
   };
 }
 
 const FLAGS = {
   '--issue': 'issue',
+  '--criterion-file': 'criterionFile',
   '--summary-file': 'summaryFile',
   '--before-file': 'beforeFile',
   '--after-file': 'afterFile',
@@ -229,8 +400,8 @@ function parseArgs(argv) {
  * CLI entry point. Prints one JSON envelope to stdout — the
  * buildChangePreview() result, or `{ ok: false, error: { code, message } }`
  * with code INVALID_ARGS, FILE_UNREADABLE, INVALID_ISSUE, INVALID_BUDGET,
- * SUMMARY_REQUIRED, INVALID_SUMMARY,
- * SCRATCH_IN_REPO, SCRATCH_DIR_REQUIRED, SCRATCH_UNWRITABLE or INTERNAL (an
+ * SUMMARY_REQUIRED, INVALID_SUMMARY, CRITERION_REQUIRED, INVALID_CRITERION,
+ * QUESTION_TOO_LONG, SCRATCH_IN_REPO, SCRATCH_DIR_REQUIRED, SCRATCH_UNWRITABLE or INTERNAL (an
  * unexpected throw).
  *
  * @param {string[]} [argv] - arguments after the script path
@@ -262,8 +433,13 @@ function run(argv, emit) {
   // No --summary-file reaches buildChangePreview as an absent summary: SUMMARY_REQUIRED.
   const summary = args.summaryFile ? read(args.summaryFile) : { text: undefined };
   if (summary.error) return emit(summary.error);
+  // A file, never an argument: the criterion is review-comment text, and a
+  // quote in it would break a shell-quoted argument (#4372).
+  const criterion = args.criterionFile ? read(args.criterionFile) : { text: undefined };
+  if (criterion.error) return emit(criterion.error);
   return emit(buildChangePreview({
     issue: args.issue,
+    criterion: criterion.text,
     summary: summary.text,
     before: before.text,
     after: after.text,
@@ -274,4 +450,4 @@ function run(argv, emit) {
 
 if (require.main === module) process.exitCode = main();
 
-module.exports = { buildChangePreview, isInside, findRepoRoot, DEFAULT_BUDGET, MIN_BUDGET, CLIPPED_HEADING, main };
+module.exports = { buildChangePreview, questionSentence, isInside, findRepoRoot, DEFAULT_BUDGET, MIN_BUDGET, QUESTION_CHAR_LIMIT, QUESTION_CHAR_BUDGET, CLIPPED_HEADING, TRAILING_BLANK_LINE, main };

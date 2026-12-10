@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Report other Claude Code sessions running in this same working directory at session startup. Reads the session registry (<claude-config-dir>/sessions/<pid>.json) with Node built-ins only, matches peers on exact cwd, excludes the calling session and dead entries, and distinguishes peers that carry a messaging address from those that do not. Reports the session-exit records (#3912) addressed to the calling session and drops an exited session from the peer list. The check is read-only and never opens a socket; appendExitRecord, the one writer, is exported for the SessionEnd path in announce.js.
  * @checksum sha256:placeholder
  *

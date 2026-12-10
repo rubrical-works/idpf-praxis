@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Runner-presence probe for the verification gates and the startup dependency check (#3012). Resolves the first token of a suite command on PATH — `where` on win32, `command -v` through `sh` elsewhere — without ever spawning the runner itself, and names the suites each missing runner would have served.
  * @checksum sha256:placeholder
  *
@@ -126,7 +126,9 @@ const SELECTOR_TIMEOUT_MS = 120000;
 /**
  * A suite's working directory contained to the project root, or null when it
  * resolves outside it. A suite `cwd` is config-declared and reaches a spawn,
- * so it is contained before anything runs (#3880 review).
+ * so it is contained before anything runs (#3880 review). Exported as the one
+ * copy of the rule (#4374): pre-push-tests.js, merge-back-gate.js and
+ * regeneration-runner.js contain their suite cwds through it.
  */
 function containedCwd(root, suiteCwd) {
   const base = path.resolve(root);
@@ -211,7 +213,9 @@ function runPhaseCommand(run, { root = process.cwd(), exec = execTimed, tmpdir }
   let stderrFd;
   try {
     stderrPath = path.join(tmpdir || os.tmpdir(), `idpf-phase-stderr-${crypto.randomBytes(6).toString('hex')}.log`);
-    stderrFd = fs.openSync(stderrPath, 'w+');
+    // Exclusive create, owner-only (#4361, CodeQL js/insecure-temporary-file):
+    // a file already at the name is EEXIST, never written through or read back.
+    stderrFd = fs.openSync(stderrPath, 'wx+', 0o600);
   } catch (err) {
     return { exitCode: null, output: '', spawnError: err.code || err.message };
   }
@@ -253,4 +257,4 @@ function runPhaseCommand(run, { root = process.cwd(), exec = execTimed, tmpdir }
   }
 }
 
-module.exports = { probeRunner, probeSuites, runSelectorCommand, runPhaseCommand, PROBE_TIMEOUT_MS, SELECTOR_TIMEOUT_MS, PHASE_TIMEOUT_MS };
+module.exports = { probeRunner, probeSuites, containedCwd, runSelectorCommand, runPhaseCommand, PROBE_TIMEOUT_MS, SELECTOR_TIMEOUT_MS, PHASE_TIMEOUT_MS };

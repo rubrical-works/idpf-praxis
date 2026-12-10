@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Analyze a project to detect languages, test tooling, deployment targets, and current CI configuration. Generates structured project profile used by ci-recommend.js to produce CI improvement recommendations. Part of the /ci --recommend subcommand.
  * @checksum sha256:placeholder
  *
@@ -43,6 +43,7 @@ function detectTestTooling(projectDir) {
 
   // Check package.json for JS/TS test tooling
   const pkgPath = path.join(projectDir, 'package.json');
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   if (fs.existsSync(pkgPath)) {
     try {
       const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
@@ -65,6 +66,7 @@ function detectTestTooling(projectDir) {
 
   // Check Python test tooling
   const requirementsPath = path.join(projectDir, 'requirements.txt');
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   if (fs.existsSync(requirementsPath)) {
     try {
       const content = fs.readFileSync(requirementsPath, 'utf8');
@@ -74,6 +76,7 @@ function detectTestTooling(projectDir) {
   }
 
   const pyprojectPath = path.join(projectDir, 'pyproject.toml');
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   if (fs.existsSync(pyprojectPath)) {
     try {
       const content = fs.readFileSync(pyprojectPath, 'utf8');
@@ -104,6 +107,7 @@ function detectBuildSystem(projectDir) {
 
   // npm/yarn/pnpm from package.json with scripts
   const pkgPath = path.join(projectDir, 'package.json');
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   if (fs.existsSync(pkgPath)) {
     try {
       const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));

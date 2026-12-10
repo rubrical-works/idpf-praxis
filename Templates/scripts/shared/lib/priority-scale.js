@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description The board-declared priority scale (#4342): reads `.gh-pmu.json`
  * `fields.priority.values` and returns the board's priority aliases ordered by
  * numeric suffix, `p0` most urgent.

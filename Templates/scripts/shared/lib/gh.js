@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description GitHub CLI wrapper with retry logic, transient-error detection, and safe exec helpers. Exports ghExec(), ghQuery(), isTransientError(), and related utilities. Used by most preamble and workflow scripts.
  * @checksum sha256:placeholder
  *
@@ -70,6 +70,7 @@ function exec(args, options = {}) {
 
     for (let attempt = 0; attempt <= retries; attempt++) {
         try {
+            // nosemgrep: child-process-exec-interpolated -- string-form wrapper: its callers here validate each value (validateRepo, validateTag, validateRunId, validateBranchName) and cleanup-artifacts.js passes GitHub-issued repo names and ids
             const output = execTimed(`gh ${args}`, { encoding: 'utf8' });
             return output.trim();
         } catch (err) {
@@ -763,9 +764,17 @@ function worktreeGitDir(cwd, fsMod = require('fs')) {
         let dir = path.resolve(cwd || process.cwd());
         for (;;) {
             const dotGit = path.join(dir, '.git');
-            if (fsMod.existsSync(dotGit)) {
-                if (fsMod.statSync(dotGit).isDirectory()) return null;
-                const m = /^gitdir:\s*(.+)$/m.exec(fsMod.readFileSync(dotGit, 'utf8'));
+            // Read it directly rather than check first (#4363): ENOENT moves up a level,
+            // EISDIR is the main working tree, and any other error ends in null below.
+            let text = null;
+            try {
+                text = fsMod.readFileSync(dotGit, 'utf8');
+            } catch (e) {
+                if (e && e.code === 'EISDIR') return null;
+                if (!e || (e.code !== 'ENOENT' && e.code !== 'ENOTDIR')) throw e;
+            }
+            if (text !== null) {
+                const m = /^gitdir:\s*(.+)$/m.exec(text);
                 if (!m) return null;
                 const gitDir = path.resolve(dir, m[1].trim());
                 return /[\\/]worktrees[\\/][^\\/]+$/.test(gitDir) ? gitDir : null;
@@ -785,10 +794,11 @@ function markImplementerRun(cwd, fsMod = require('fs')) {
     if (!gitDir) return null;
     try {
         const marker = require('path').join(gitDir, IMPLEMENTER_MARKER);
-        if (!fsMod.existsSync(marker)) fsMod.writeFileSync(marker, `${new Date().toISOString()}\n`);
+        // Exclusive create (#4363): an existing marker is left as it is.
+        fsMod.writeFileSync(marker, `${new Date().toISOString()}\n`, { flag: 'wx' });
         return gitDir;
-    } catch (_) {
-        return null;
+    } catch (e) {
+        return e && e.code === 'EEXIST' ? gitDir : null;
     }
 }
 

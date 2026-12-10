@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Select issues by board status for a multi-issue command. Exports resolveStatusIssues() (the gh pmu list query /work --status and /review-issue --status share), main() (a read-only CLI, `--status <status>`, printing { issues } or { error } as JSON; #3815), runCli() (the CLI entry, any rejection printed as an INTERNAL error envelope; #3821) and classifyError() (the gh error classifier work-preamble.js re-exports). Status validation and typed-number merging live in review-preamble.js selectByStatus().
  * @checksum sha256:placeholder
  *

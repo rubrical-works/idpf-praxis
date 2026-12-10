@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Consolidate deterministic validation and status transitions for the /done command into a single script invocation. Replaces 6-8 sequential tool round-trips. Validates issue state, checks acceptance criteria, detects epic membership, and returns structured JSON envelope for LLM continuation.
  *
  * Epic guard (#2367): the conditional auto-move-to-done is skipped when the
@@ -17,19 +17,25 @@
 
 const fs = require('fs');
 const path = require('path');
-const { execTimedAsync, DEFAULT_TIMEOUT_MS } = require('./lib/exec.js');
+const { execTimedAsync, execFileTimedAsync, DEFAULT_TIMEOUT_MS } = require('./lib/exec.js');
 const { findRetired, wantsHelp, helpEnvelope } = require('./lib/command-args.js');
 
 // Every spawn here goes through the timed wrapper (#2469). classifyError has
 // always had a TIMEOUT branch; until these spawns were bounded there was no
 // input that could reach it.
-// #4090: every gh command here runs through this one executor, which refuses
-// a mutation inside an idpf-implementer run before it spawns (a rejection,
-// as a failed spawn would be).
-const { guardGhCommand } = require('./lib/gh.js');
+// #4090: every gh command here runs through one of the two executors below,
+// each of which refuses a mutation inside an idpf-implementer run before it
+// spawns (a rejection, as a failed spawn would be).
+const { guardGhCommand, guardGhArgs } = require('./lib/gh.js');
 async function execAsync(cmd, opts) {
   guardGhCommand(cmd, { spawnFns: [execTimedAsync], source: 'done-preamble.js' });
   return execTimedAsync(cmd, opts);
+}
+// The argument-list twin (#4361): gh runs with no shell, so an argument that
+// carries config text reaches gh as written. The same #4090 guard runs first.
+async function execGhArgsAsync(args, opts) {
+  guardGhArgs(args, { spawnFns: [execFileTimedAsync], source: 'done-preamble.js' });
+  return execFileTimedAsync('gh', args, opts);
 }
 const SCHEMA_VERSION = 1;
 const EXEC_OPTS = { encoding: 'utf-8' };
@@ -553,6 +559,7 @@ async function linkToTracker(issueNum, trackerNum) {
     return { linked: false };
   }
   try {
+    // nosemgrep: child-process-exec-interpolated -- issueNum is a validated positive integer (parseArgs); trackerNum is parseInt of #(\d+)
     await execAsync(`gh pmu sub add ${trackerNum} ${issueNum}`, EXEC_OPTS);
     return { linked: true };
   } catch (e) {
@@ -579,6 +586,7 @@ async function runDiffVerification(issueNum) {
   const verifyScript = path.join(__dirname, 'done-verify.js');
   let output;
   try {
+    // nosemgrep: child-process-exec-interpolated -- verifyScript is this file's sibling under __dirname, quoted; issueNum is a validated positive integer
     const { stdout } = await execAsync(
       `node "${verifyScript}" --issue ${issueNum}`,
       EXEC_OPTS
@@ -628,6 +636,7 @@ async function runDiffVerification(issueNum) {
  */
 async function moveToDone(issueNum) {
   try {
+    // nosemgrep: child-process-exec-interpolated -- issueNum is a validated positive integer (parseArgs)
     await execAsync(`gh pmu move ${issueNum} --status done`, EXEC_OPTS);
     return { moved: true };
   } catch (e) {
@@ -699,6 +708,7 @@ const CUTOFF_RECHECK_DELAY_MS = 5000;
  * @throws when the spawn fails or its output is not JSON (moveManyToDone reads that as unreadable)
  */
 async function readBoardStatus(issueNum, timeout, exec = execAsync) {
+  // nosemgrep: child-process-exec-interpolated -- issueNum is a validated positive integer (parseArgs)
   const { stdout } = await exec(`gh pmu view ${issueNum} --json=status`, { ...EXEC_OPTS, timeout });
   const data = JSON.parse(String(stdout || '').trim());
   return data && typeof data.status === 'string' ? data.status : null;
@@ -866,6 +876,7 @@ async function moveChunkToDone(nums, deps) {
   if (timeout > 0) {
     calls = 1;
     try {
+      // nosemgrep: child-process-exec-interpolated -- nums are validated positive integers (parseArgs)
       ({ stdout } = await exec(`gh pmu move ${nums.join(' ')} --status done --yes`, { ...EXEC_OPTS, timeout }));
     } catch (e) {
       stdout = e && e.stdout ? e.stdout.toString() : '';
@@ -1003,6 +1014,7 @@ function boardRepo(root = process.cwd()) {
  */
 async function readIssueState(issueNum, timeout, exec = execAsync, repo = boardRepo()) {
   const repoFlag = repo ? ` --repo ${repo}` : '';
+  // nosemgrep: child-process-exec-interpolated -- issueNum is a validated positive integer; repo matches ^[\w.-]+/[\w.-]+$ (boardRepo)
   const { stdout } = await exec(`gh issue view ${issueNum} --json state${repoFlag}`, { ...EXEC_OPTS, timeout });
   const data = JSON.parse(String(stdout || '').trim());
   return data && typeof data.state === 'string' ? data.state : null;
@@ -1061,28 +1073,34 @@ function boardProject(root = process.cwd()) {
  * way to de-assign a status; switch to it once #995 is released.
  * @param {number} issueNum
  * @param {number} timeout - bound on the read and the edit together, in ms
- * @param {{ exec?: Function, now?: Function, root?: string }} [opts] - injectable for tests
+ * @param {{ exec?: Function, now?: Function, root?: string, repo?: string }} [opts] - injectable
+ *   for tests: `exec(args, options)` takes gh's argument list (no shell); `repo` (`owner/name`)
+ *   defaults to boardRepo(root)
  * @returns {Promise<number>} the spawns made (2)
  * @throws when the board cannot be resolved, the issue is not on it, or a spawn fails
  */
 async function clearBoardStatus(issueNum, timeout, opts = {}) {
-  const exec = opts.exec || execAsync;
+  const exec = opts.exec || execGhArgsAsync;
   const now = opts.now || Date.now;
   const root = opts.root || process.cwd();
   const deadline = now() + timeout;
-  const repo = boardRepo(root);
+  const repo = opts.repo !== undefined ? opts.repo : boardRepo(root);
   const project = boardProject(root);
   if (!repo || !project) throw new Error('.gh-pmu.json names no board repository or project number');
   const [owner, name] = repo.split('/');
-  const query = `query { repository(owner: "${owner}", name: "${name}") { issue(number: ${Number(issueNum)}) { projectItems(first: 50) { nodes { id project { id number owner { ... on User { login } ... on Organization { login } } field(name: "${project.statusField}") { ... on ProjectV2SingleSelectField { id } } } } } } } }`;
-  // `\"` is a literal quote inside double quotes to sh and to gh's own
-  // argument parser on Windows; the query holds no `$`, so sh expands nothing.
-  // Checked 2026-12-03: this command, run through execAsync on Windows against
-  // the live API for rubrical-worker/idpf-praxis-dev #4239, returned the shape
-  // read below; the test 'the GraphQL query reaches gh with its quotes intact
-  // through the real shell' (tests/scripts/shared/done-preamble.test.js)
-  // runs it through the platform shell, and RECORDED_ITEMS there is that output.
-  const { stdout } = await exec(`gh api graphql -f query="${query.replace(/"/g, '\\"')}"`, { ...EXEC_OPTS, timeout });
+  // Every config value is a GraphQL variable passed as its own gh argument
+  // (`-f` a raw string, `-F` the Int), and gh runs with no shell (#4361,
+  // CodeQL js/incomplete-sanitization): nothing from .gh-pmu.json is quoted
+  // into a command line. `-f`, not `-F`, for the strings: `-F` reads a
+  // value starting with `@` as a file name and converts `true` or digits.
+  // `gh api --help` (gh 2.82.0, checked 2026-12-08): "For GraphQL requests,
+  // all fields other than `query` and `operationName` are interpreted as
+  // GraphQL variables". This argument list, run through execFileTimedAsync on
+  // Windows against the live API for rubrical-worker/idpf-praxis-dev #4361 the
+  // same day, returned the shape read below, the shape of RECORDED_ITEMS in
+  // the tests (recorded for #4239 from the earlier inline-value query).
+  const query = 'query($owner: String!, $name: String!, $field: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { projectItems(first: 50) { nodes { id project { id number owner { ... on User { login } ... on Organization { login } } field(name: $field) { ... on ProjectV2SingleSelectField { id } } } } } } } }';
+  const { stdout } = await exec(['api', 'graphql', '-f', `query=${query}`, '-f', `owner=${owner}`, '-f', `name=${name}`, '-f', `field=${project.statusField}`, '-F', `number=${Number(issueNum)}`], { ...EXEC_OPTS, timeout });
   const data = JSON.parse(String(stdout || '').trim());
   const nodes = (((((data || {}).data || {}).repository || {}).issue || {}).projectItems || {}).nodes || [];
   const item = nodes.find((n) => n && n.project && n.project.number === project.number
@@ -1097,7 +1115,7 @@ async function clearBoardStatus(issueNum, timeout, opts = {}) {
   // item field value using `--clear` flag", with --id (item), --project-id and
   // --field-id, e.g. `gh project item-edit --id <item-id> --field-id
   // <field-id> --project-id <project-id> --clear`.
-  await exec(`gh project item-edit --id ${ids[0]} --project-id ${ids[1]} --field-id ${ids[2]} --clear`, { ...EXEC_OPTS, timeout: left });
+  await exec(['project', 'item-edit', '--id', ids[0], '--project-id', ids[1], '--field-id', ids[2], '--clear'], { ...EXEC_OPTS, timeout: left });
   return 2;
 }
 
@@ -1110,6 +1128,7 @@ async function clearBoardStatus(issueNum, timeout, opts = {}) {
  * @returns {Promise<number>} the spawns made (1)
  */
 async function setBoardDone(issueNum, timeout, exec = execAsync) {
+  // nosemgrep: child-process-exec-interpolated -- issueNum is a validated positive integer (parseArgs)
   await exec(`gh pmu move ${issueNum} --status done`, { ...EXEC_OPTS, timeout });
   return 1;
 }
@@ -1496,6 +1515,7 @@ async function defaultWriteBody(issueNum, body) {
   const tmp = `.tmp-${issueNum}.md`;
   fs.writeFileSync(tmp, body);
   try {
+    // nosemgrep: child-process-exec-interpolated -- issueNum is a validated positive integer; tmp is .tmp-<issueNum>.md
     await execAsync(`gh pmu edit ${issueNum} -F ${tmp}`, EXEC_OPTS);
   } finally {
     fs.rmSync(tmp, { force: true });
@@ -1914,6 +1934,7 @@ async function prepareIssue(issueNum, options = {}) {
 }
 
 async function defaultReadBody(issueNum) {
+  // nosemgrep: child-process-exec-interpolated -- issueNum is a validated positive integer (parseArgs)
   const { stdout } = await execAsync(`gh pmu view ${issueNum} --body-stdout`, EXEC_OPTS);
   return stdout;
 }
@@ -2610,6 +2631,7 @@ module.exports = {
   buildBatchEnvelope,
   classifyError,
   execSafe,
+  execGhArgsAsync,
   execJSON,
   parseArgs,
   gatherAllData,

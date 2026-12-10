@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * Validate Mockups/screen-catalog.json against 9 invariants.
  *
  * Invariants:
@@ -138,6 +138,7 @@ function validateCatalog(catalog, opts = {}) {
  */
 function loadCatalog(argPath, cwd) {
   const catalogPath = argPath || path.join(cwd, 'Mockups', 'screen-catalog.json');
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   if (!fs.existsSync(catalogPath)) {
     if (argPath) return { catalog: null, error: `catalog not found: ${catalogPath}`, warning: null };
     return { catalog: { version: 1, screens: {} }, error: null, warning: `no catalog at ${catalogPath}; validated an empty one` };

@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * Startup Hook — SessionStart:startup
  *
  * Deterministic session initialization. Runs in a real Node.js process before
@@ -73,6 +73,7 @@ function safeExec(cmd, timeoutMs = 5000) {
     // timeout guards session startup against a hung git (index.lock contention,
     // credential prompt) or a hung `gh pmu` extension. On timeout execSync throws
     // and the catch degrades to '' (#2457 defect 2).
+    // nosemgrep: detect-child-process -- safeExec runs only the literal git and gh commands its callers pass
     return execSync(cmd, {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -113,6 +114,11 @@ const { isCharterTemplate, tryLoadCharterContract } = require('../scripts/shared
 // /sync-branch's definition of missing (#3033), which is Praxis Hub Manager's.
 const { checkProjectSkills } = require('../scripts/shared/lib/project-skills-check.js');
 
+// #4390: one sanitizer for untrusted text bound for additionalContext, shared
+// with workflow-trigger.js so the two cannot drift apart. It ships beside
+// this hook and loads Node built-ins only.
+const { sanitizeHookText } = require('./hook-text-sanitizer.js');
+
 function gatherSessionInfo(cwd) {
   const date = new Date().toISOString().slice(0, 10);
 
@@ -148,6 +154,7 @@ function gatherSessionInfo(cwd) {
       charterContractError = contract.error;
     }
   }
+  // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   if (fs.existsSync(charterPath) && !charterContractError) {
     try {
       const content = fs.readFileSync(charterPath, 'utf8');
@@ -1177,10 +1184,12 @@ const REPO_NAME_MAX_CHARS = 120;
 
 /**
  * Repository-controlled text made safe to render as data (#3014, #3904; OWASP
- * LLM01): ANSI sequences stripped, control characters (newlines included)
- * turned to spaces, whitespace collapsed, double quotes and backticks made
- * single quotes so neither a surrounding quote nor an inline-code span
- * (#3940) can be closed from inside, and truncated to `max`.
+ * LLM01), through the sanitizer this hook shares with workflow-trigger.js
+ * (hook-text-sanitizer.js, #4390): ANSI sequences and Unicode format controls
+ * removed, control characters (newlines included) turned to spaces,
+ * whitespace collapsed, double quotes and backticks made single quotes so
+ * neither a surrounding quote nor an inline-code span (#3940) can be closed
+ * from inside, and truncated to `max` code points.
  * Anyone who can push controls commit subjects, tracked paths and directory
  * names, and git allows a newline in each.
  *
@@ -1189,13 +1198,7 @@ const REPO_NAME_MAX_CHARS = 120;
  * @returns {string} unquoted
  */
 function sanitizeRepoText(text, max) {
-  const clean = String(text || '')
-    .replace(/\u001b\[[0-9;]*[A-Za-z]/g, '')
-    .replace(/[\u0000-\u001f\u007f]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .replace(/["`]/g, "'")
-    .trim();
-  return clean.length > max ? `${clean.slice(0, max)}…` : clean;
+  return sanitizeHookText(text, max);
 }
 
 /**
@@ -1272,6 +1275,9 @@ const OFFER_QUESTIONS = Object.freeze({
  * REPO_NAME_MAX_CHARS, which a real hub path could exceed.
  */
 const FRAMEWORK_PATH_MAX_CHARS = 260;
+
+/** Characters that make a double-quoted shell argument shell syntax (#4377). */
+const SHELL_UNSAFE_PATH = /["`$\u0000-\u001f\u007f]/;
 
 /**
  * The sentence appended to every offer instruction. frameworkPath comes from
@@ -1454,7 +1460,11 @@ function buildAdditionalContext(info, plainBlock, checkResults = [], opts = {}) 
     // and none of the three detail strings used it. All were scope-free, so a
     // fix applied to one state would have looked complete.
     const root = deps.root || process.cwd();
-    const where = `${dependencyScopeLabel(deps.scope)} \`${root}\``;
+    // #4377: in a deployed project root is path.resolve(frameworkPath) from
+    // the committed framework-config.json — pusher-controlled, like the path
+    // askVerbatim sanitizes (#3962). The sanitized copy is a display guard
+    // only: it leaves `$` alone, so it never builds the command.
+    const where = `${dependencyScopeLabel(deps.scope)} \`${sanitizeRepoText(root, FRAMEWORK_PATH_MAX_CHARS)}\``;
 
     // #3434: a malformed `missing` counts as none, never a TypeError.
     const missing = Array.isArray(deps.missing) ? deps.missing : [];
@@ -1473,13 +1483,18 @@ function buildAdditionalContext(info, plainBlock, checkResults = [], opts = {}) 
     } catch (_e) {
       sameTree = false;
     }
+    // #4377: a root holding a double quote, backtick, `$` or a control
+    // character would be shell syntax inside `--prefix "…"`, so no command
+    // targeting it is offered — the user installs that tree by hand.
+    const unsafeRoot = !sameTree && SHELL_UNSAFE_PATH.test(root);
     const command = sameTree ? 'npm ci' : `npm ci --prefix "${root}"`;
 
     // Naming the downstream failure matters: without it the user hits a jest
     // error at the first acceptance criterion and reads it as a broken test
     // rather than as dependencies that were never installed.
-    instructions.push(
-      `Dependencies are not fully installed — ${detail}. Offer to run \`${command}\`: ask the user, and on acceptance run it and report the result. Declining leaves the tree untouched; note that test-running gates (\`/work\` Step 3 scoped runs and Step 4f's full sweep) will fail until it is installed. Do not run \`npm ci\` without asking.${askVerbatim(info, OFFER_QUESTIONS.dependencies)}`
+    instructions.push(unsafeRoot
+      ? `Dependencies are not fully installed — ${detail}. That path holds a double quote, backtick, \`$\` or control character, so no install command is offered for it: tell the user to check \`frameworkPath\` in \`framework-config.json\` and install that tree by hand. Do not run \`npm ci\`.`
+      : `Dependencies are not fully installed — ${detail}. Offer to run \`${command}\`: ask the user, and on acceptance run it and report the result. Declining leaves the tree untouched; note that test-running gates (\`/work\` Step 3 scoped runs and Step 4f's full sweep) will fail until it is installed. Do not run \`npm ci\` without asking.${askVerbatim(info, OFFER_QUESTIONS.dependencies)}`
     );
   }
 

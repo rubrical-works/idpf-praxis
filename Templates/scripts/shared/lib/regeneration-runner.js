@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * regeneration-runner.js — Post-merge regeneration of derived artifacts and
  * verification of recomputed values (#3120, PRD Concurrent-Work Story 1.3)
  *
@@ -71,6 +71,7 @@ const WALK_SKIP = new Set(['.git', 'node_modules']);
  */
 function defaultExec(command, opts = {}) {
   const timeout = opts.timeout || DEFAULT_TIMEOUT_MS;
+  // nosemgrep: detect-child-process -- runs the project's declared generator command, by design
   const r = spawnSync(command, {
     cwd: opts.cwd,
     shell: true,
@@ -175,12 +176,22 @@ function verifyRecomputed(entry, { cwd, execFn, timeout }) {
     return { ...base, status: 'unverifiable', reason: `no declared suite covers ${verifiedBy}` };
   }
 
+  // #4374: a suite cwd is config-declared and reaches a spawn, so every run's
+  // cwd is contained with runner-probe.js containedCwd before any of them
+  // runs; one that escapes the root leaves the entry unverifiable, unrun.
+  const { containedCwd } = require('./runner-probe.js');
+  const runCwds = inv.runs.map((run) => containedCwd(cwd, run.cwd));
+  const escaped = inv.runs.find((run, i) => runCwds[i] === null);
+  if (escaped) {
+    return { ...base, status: 'unverifiable', reason: `suite cwd ${JSON.stringify(escaped.cwd)} resolves outside the project root` };
+  }
+
   const commands = [];
   let exitCode = 0;
   let stderr = '';
-  for (const run of inv.runs) {
+  for (const [i, run] of inv.runs.entries()) {
     commands.push(run.command);
-    const r = execFn(run.command, { cwd: run.cwd ? path.join(cwd, run.cwd) : cwd, timeout });
+    const r = execFn(run.command, { cwd: runCwds[i], timeout });
     const code = exitCodeOf(r);
     if (code !== 0 && exitCode === 0) {
       exitCode = code;

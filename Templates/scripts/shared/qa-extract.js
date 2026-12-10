@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Auto-create QA sub-issues for unverifiable ACs in a /work issue. Reads
  * qa-config.json for keyword triggers, fetches the parent issue body via gh pmu, matches
  * unchecked AC lines against keywords (case-insensitive), and creates a labeled sub-issue
@@ -25,6 +25,13 @@
  * `placement: 'standalone'` and an annotation from postReleaseAnnotationFormat —
  * a checked box, so the parent is never held open by it. A release-gated AC may
  * be filed this way too; without the fill it stays in `alreadyGated`.
+ *
+ * Release commands (#4370): a blocking (pre-release) check whose resolved steps name
+ * /prepare-release or /prepare-beta — the fill's `steps`, or the steps derived from
+ * the AC text when the fill supplies none usable (#4381) — is reported in `unfiled`
+ * with a `release-command` problem, never filed — the parent waits in review on the QA issue while the
+ * release the check needs waits on the parent. Remedy: `postRelease: true`, or
+ * pre-release steps.
  *
  * Fill field types (#2976). `steps`: a non-empty string, or a non-empty array of
  * non-empty strings rendered as a numbered list. `expectedResult`, `fixtures`: a
@@ -546,6 +553,36 @@ function postReleaseCriterion(acText, gateMarkers) {
   return acText.replace(new RegExp(`\\s*${release.pattern.source}\\s*$`), '').trim();
 }
 
+// ─── Release-command deadlock (#4370) ───
+//
+// A blocking QA issue holds its parent in review until it closes, and
+// /prepare-release (or /prepare-beta) waits on the parent. A check whose steps
+// run either command can then never be performed: it is filed as the
+// post-release kind, or rewritten with steps reachable before the release.
+
+/** The release commands a pre-release check's steps cannot run. */
+const RELEASE_COMMANDS = ['/prepare-release', '/prepare-beta'];
+
+/**
+ * The first release command a fill entry's `steps` names, or null. A string or
+ * an array of strings is read; a command is matched as a whole word, so
+ * `/prepare-releases-index` is not `/prepare-release`.
+ */
+function findReleaseCommand(steps) {
+  const text = Array.isArray(steps) ? steps.filter((s) => typeof s === 'string').join('\n') : (typeof steps === 'string' ? steps : '');
+  return RELEASE_COMMANDS.find((cmd) => new RegExp(`(^|[^\\w/-])${cmd}(?![\\w-])`).test(text)) || null;
+}
+
+/** The `unfiled` problem for a pre-release check that needs a release command. */
+function releaseCommandProblem(command) {
+  return {
+    problem: 'release-command',
+    command,
+    reason: `the steps run ${command}, which cannot run while the parent is held in review on this QA issue — a deadlock. `
+      + 'File it as the post-release kind (postRelease: true in the fill) or rewrite it with pre-release steps that reach the check without a release command',
+  };
+}
+
 async function extract({ issueNumber, config, fetchFn, createFn, createStandaloneFn, existingFn, existingStandaloneFn, standaloneBodyFn, placeFn, writeTemp, unlinkTemp, dryRun, fill = null, fillWarning = null, gateMarkers = loadGateMarkers() }) {
   // placeFn is injected, never defaulted to the live implementation. Every
   // other dependency here follows that rule and main() supplies all of them;
@@ -668,13 +705,20 @@ async function extract({ issueNumber, config, fetchFn, createFn, createStandalon
     // automation route has a specific reason it cannot reach the check (the
     // AC's `routes` in the fill). Unanswered, the AC is reported in `unfiled`
     // for the caller to automate in-run or answer and re-run — never filed.
+    // #4370: a blocking check whose steps run a release command deadlocks its
+    // parent, so it is reported beside any route problems, never filed.
+    const entry = fill && Object.prototype.hasOwnProperty.call(fill, acText) ? fill[acText] : null;
+    const problems = [];
     if (Array.isArray(config.automationRoutes) && config.automationRoutes.length > 0) {
-      const entry = fill && Object.prototype.hasOwnProperty.call(fill, acText) ? fill[acText] : null;
-      const check = validateRouteAnswers(entry && entry.routes, config);
-      if (!check.valid) {
-        unfiled.push({ acText, keyword, problems: check.problems });
-        continue;
-      }
+      problems.push(...validateRouteAnswers(entry && entry.routes, config).problems);
+    }
+    // #4381: the steps checked are the ones that would be filed — caller steps
+    // when usable, else the steps derived from the AC text itself.
+    const releaseCommand = postRelease ? null : findReleaseCommand(resolveFill(acText, fill).steps);
+    if (releaseCommand) problems.push(releaseCommandProblem(releaseCommand));
+    if (problems.length > 0) {
+      unfiled.push({ acText, keyword, problems });
+      continue;
     }
     if (dryRun) {
       matched.push({ acText, keyword, subIssueNumber: null, annotation: null, ...(postRelease ? { kind: 'post-release' } : {}) });
@@ -802,6 +846,8 @@ module.exports = {
   parseArgs,
   loadConfig,
   validateRouteAnswers,
+  findReleaseCommand,
+  RELEASE_COMMANDS,
   loadGateMarkers,
   findGateMarker,
   extractUncheckedAcs,

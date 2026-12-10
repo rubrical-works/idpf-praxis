@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Recommend semver bump based on commit types. Classifies commits via conventional commit prefixes (feat:, fix:) with fallback to issue label lookup via GitHub API. Returns major/minor/patch recommendation with rationale. Used by /prepare-release version determination, and by /prepare-beta with --prerelease for prerelease lines.
  * @checksum sha256:placeholder
  *
@@ -11,7 +11,7 @@
 
 // Spawns bounded via lib/exec.js (#2469) — aliased to the original names
 // so call sites are unchanged.
-const { execTimed: execSync } = require('./lib/exec.js');
+const { execTimed: execSync, execFileTimed: execFileSync } = require('./lib/exec.js');
 
 // gh.js ships only with enableGitHubWorkflow and this script may ship without it,
 // so the implementer guard (#4090, #4109) is loaded at call time and skipped
@@ -245,6 +245,7 @@ function classifyCommit(message, lookupLabels) {
 function lookupIssueLabels(issueNumber) {
     try {
         guardGhArgs(['issue', 'view', String(issueNumber), '--json', 'labels'], { spawnFns: [execSync], source: 'recommend-version.js' });
+        // nosemgrep: child-process-exec-interpolated -- issueNumber is parseInt of #(\d+) (extractIssueNumbers)
         const output = execSync(
             `gh issue view ${issueNumber} --json labels --jq="[.labels[].name]"`,
             { encoding: 'utf8', timeout: 5000 }
@@ -253,6 +254,25 @@ function lookupIssueLabels(issueNumber) {
     } catch {
         return [];
     }
+}
+
+/**
+ * The subject of every commit after `tag`, oldest last.
+ *
+ * git runs with an argument list and no shell (#4366): parseVersion strips
+ * `+build` before it checks a tag, so a tag such as `v1.2.3+$(cmd)` passes it
+ * and once reached a shell string here.
+ *
+ * @param {string} tag - A version tag parseVersion accepted
+ * @returns {string[]}
+ * @throws {Error} when git fails, or for a tag git would read as an option
+ */
+function commitSubjectsSince(tag) {
+    if (String(tag).startsWith('-')) throw new Error(`Not a tag: ${tag}`);
+    const rawLog = execFileSync('git', ['log', `${tag}..HEAD`, '--pretty=format:%s'], {
+        encoding: 'utf8'
+    }).trim();
+    return rawLog ? rawLog.split('\n') : [];
 }
 
 async function main() {
@@ -290,11 +310,7 @@ async function main() {
             process.exit(1);
         }
 
-        const rawLog = execSync(`git log ${lastTag}..HEAD --pretty=format:"%s"`, {
-            encoding: 'utf8'
-        }).trim();
-
-        const lines = rawLog ? rawLog.split('\n') : [];
+        const lines = commitSubjectsSince(lastTag);
         let hasBreaking = false, hasFeatures = false;
 
         for (const line of lines) {
@@ -370,5 +386,6 @@ module.exports = {
     classifyByKeywords,
     classifyByIssueLabels,
     classifyCommit,
-    lookupIssueLabels
+    lookupIssueLabels,
+    commitSubjectsSince
 };

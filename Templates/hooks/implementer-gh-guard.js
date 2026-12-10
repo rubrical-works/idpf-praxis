@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * implementer-gh-guard.js
  *
  * PreToolUse:Bash hook (#4090): an `idpf-implementer` run never mutates GitHub.

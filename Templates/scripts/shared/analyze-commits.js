@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.129.0
+ * @framework-script 0.130.0
  * @description Parse git commits since the last semver tag and categorize by conventional commit type (feat, fix, chore, etc.). Extracts type, scope, breaking change flags, and issue references. Used by /prepare-release and piped into generate-changelog.js.
  * @checksum sha256:placeholder
  *
@@ -73,6 +73,7 @@ async function main() {
             // Get changed files for deployment scope classification
             let files = [];
             try {
+                // nosemgrep: child-process-exec-interpolated -- hash is a %H commit hash from git log
                 const filesRaw = execSync(`git diff-tree --no-commit-id --name-only -r ${hash}`, {
                     encoding: 'utf8'
                 }).trim();
