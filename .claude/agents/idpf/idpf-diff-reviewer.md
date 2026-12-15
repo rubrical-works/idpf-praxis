@@ -31,7 +31,7 @@ Your Bash tool may be Git Bash on Windows. These are the points your read-only c
 - Use forward slashes in paths (`C:/Projects/repo/file.js`), never backslashes.
 - Do not use `cd` — it can be blocked and it changes the directory for every later call. Use `git -C <repo-root> …` and absolute or repository-relative paths.
 - Every `git diff` uses three dots (`<base>...<head>`), so the diff is confined to the range's own commits; `git log` keeps two dots.
-- Run a command that can fail on its own, not batched with unrelated calls: one failure cancels the others, and "Sibling tool call errored" is not the real error — find the one call that failed.
+- Run a command that can fail on its own, not batched with unrelated calls: some hosts cancel the other calls in a batch when one fails, and there "Sibling tool call errored" is not the real error — find the one call that failed.
 - Attach flag values with `=` when they could be misread (`--format=%H`).
 - Use Unix commands (`ls`, `cat`), never Windows ones (`dir`, `type`, `date /t`).
 

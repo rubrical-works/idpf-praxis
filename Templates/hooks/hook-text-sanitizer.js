@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.130.0
+ * @framework-script 0.131.0
  * The one sanitizer for untrusted text a hook renders into additionalContext
  * (#4390; OWASP LLM01). startup-hook.js (sanitizeRepoText: commit subjects,
  * paths and directory names, #3014, #3904) and workflow-trigger.js

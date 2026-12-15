@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.130.0
+ * @framework-script 0.131.0
  * @description Poll GitHub Actions workflow status with adaptive timeout. Monitors workflow runs
  * by commit SHA with 15-second polling intervals and 5-minute default timeout. Detects running/queued
  * jobs and extends timeout by 30s increments up to a 15-minute hard cap; a caller may set its own step and
@@ -15,6 +15,14 @@
  *
  * A `--branch` wait on the checked-out branch is keyed to the local HEAD, so a
  * completed run on an older commit never supplies the verdict (#4081).
+ *
+ * A job queued, or in_progress with no runner, past the start limit
+ * (--start-timeout, default 30s) is stuck: the run is cancelled and re-run
+ * once with `gh run rerun <run id> --failed`, which starts again every job
+ * the cancel stopped and repeats no job that completed (#4415), and a job
+ * stuck again exits 6 (JOB_STUCK) naming it (#4289). A stuck run that already
+ * holds a failed job is not retried, since `--failed` would run that job
+ * again: it exits 1 (FAILURE) naming the failed job.
  * @checksum sha256:placeholder
  *
  * This script is provided by the framework and may be updated.
@@ -22,6 +30,7 @@
  */
 
 const { execSync } = require('child_process');
+const { guardGhArgs } = require('./lib/gh.js');
 
 // --- Exit Codes ---
 
@@ -30,7 +39,8 @@ const EXIT_CODES = {
     FAILURE: 1,        // CI failed
     TIMEOUT: 2,        // Timeout, no jobs running
     NO_RUNS: 3,        // No CI runs found
-    TIMEOUT_RUNNING: 5 // Timeout, jobs still running (hit the 15-min cap, or --max-total)
+    TIMEOUT_RUNNING: 5, // Timeout, jobs still running (hit the 15-min cap, or --max-total)
+    JOB_STUCK: 6       // A job never started or ran with no runner, again after its run's one retry (#4289)
 };
 
 // --- Constants ---
@@ -50,20 +60,28 @@ const MAX_CAP = 900000;           // 15 minutes hard cap (#3022: the release wai
 const MAX_TOTAL_CEILING = 1800000; // 30 minutes
 const GH_CALL_TIMEOUT = 30000;    // 30s per gh call — a hung call must not eat the budget
 const MAX_FETCH_ATTEMPTS = 3;     // consecutive gh failures before aborting
+// Start limit (#4289): how long a job may sit queued, or in_progress with no
+// runner, before the gate treats it as stuck. Set with --start-timeout.
+const DEFAULT_START_TIMEOUT = 30000; // 30 seconds
+// A cancel completes a run asynchronously and `gh run rerun` refuses a run
+// still in progress, so the retry polls the run by id between the two, and
+// again until the re-run has replaced the cancelled attempt (#4289).
+const RETRY_SETTLE_INTERVAL = 5000;  // 5 seconds between by-id reads
+const RETRY_SETTLE_WINDOW = 60000;   // give up after 60 seconds
 
 // --- Adaptive Timeout Logic ---
 
 /**
  * Determine whether to extend the timeout based on running jobs.
  * @param {object} opts
- * @param {number} opts.elapsed - Elapsed time in ms
+ * @param {number} opts.elapsed - Elapsed time in ms (accepted for callers; the decision does not read it)
  * @param {number} opts.currentTimeout - Current timeout in ms
  * @param {boolean} opts.hasRunningJobs - Whether jobs are currently running/queued
  * @param {number} opts.maxCap - Maximum timeout cap in ms (default 900000)
  * @param {number} opts.extensionMs - Extension increment in ms (default 30000)
  * @returns {{ extended: boolean, newTimeout: number, capped: boolean }}
  */
-function getAdaptiveTimeout({ elapsed, currentTimeout, hasRunningJobs, maxCap = MAX_CAP, extensionMs = EXTENSION_MS }) {
+function getAdaptiveTimeout({ elapsed: _elapsed, currentTimeout, hasRunningJobs, maxCap = MAX_CAP, extensionMs = EXTENSION_MS }) {
     if (!hasRunningJobs) {
         return { extended: false, newTimeout: currentTimeout, capped: false };
     }
@@ -96,6 +114,231 @@ function checkRunningJobs(runs) {
     return { hasRunning: runningJobs.length > 0, runningJobs };
 }
 
+// --- Stuck Job Detection (#4289) ---
+
+/**
+ * The first job that never started or runs with no runner, past the start
+ * limit.
+ *
+ * Reads the REST jobs entries (`gh api …/actions/runs/<id>/jobs`), which carry
+ * `runner_name` and a per-job `created_at` that `gh run view --json jobs` does
+ * not. Two conditions, one limit:
+ * - `not_started`: `queued`, counted from the job's own `created_at`, never the
+ *   run's. GitHub creates a `needs:` job only when its dependencies finish, so
+ *   a job waiting on a dependency is never old here, and no workflow YAML is
+ *   read. Evidence (issue #4289, measured 2026-12-11 on deploy-dist.yml runs
+ *   48473147174 and 48138484766): each dependent job's `created_at` fell
+ *   within 1s of its dependency's `completed_at`. Two runs of one non-matrix
+ *   workflow; the test fixture `needsRun` is shaped from them. Were GitHub to
+ *   list a dependent job as `queued` from the run's start instead, it would
+ *   be flagged once its dependency outran the limit. `waiting` and `pending` (an environment or concurrency hold) are not
+ *   judged.
+ *
+ *   Known limitation: a job held `queued` on purpose is read as not started.
+ *   A matrix leg held back by `strategy.max-parallel`, or a job waiting for a
+ *   runner under an account concurrency cap (macOS runners, for instance),
+ *   may sit `queued` past 30s in a healthy run; how GitHub reports those
+ *   jobs was not verified. Its run would be cancelled and re-run, then end in
+ *   exit 6. A workflow that holds jobs this way needs `--start-timeout`
+ *   raised past its longest expected hold.
+ * - `stalled`: `in_progress` with `runner_name` null, counted from
+ *   `started_at` (else `created_at`).
+ *
+ * The limit must also have passed since this wait first saw the job in that
+ * state (`firstSeen`, keyed by job id and condition, on the local clock): a
+ * local clock ahead of GitHub's would otherwise read a fresh job as old and
+ * cancel a healthy run. A job running with a runner attached is never flagged;
+ * it keeps the timeout and cap.
+ *
+ * @param {Array<object>} jobs - REST jobs entries
+ * @param {{now: number, startTimeoutMs: number, firstSeen: Map<string, number>}} opts
+ * @returns {{condition: 'not_started'|'stalled', job: {id: number, name: string, url: string|null}, waitedMs: number}|null}
+ */
+function detectStuckJob(jobs, { now, startTimeoutMs, firstSeen }) {
+    for (const j of jobs || []) {
+        let condition = null;
+        if (j.status === 'queued') condition = 'not_started';
+        else if (j.status === 'in_progress' && !j.runner_name) condition = 'stalled';
+        if (!condition) continue;
+
+        const key = `${j.id}:${condition}`;
+        if (!firstSeen.has(key)) firstSeen.set(key, now);
+        const observed = now - firstSeen.get(key);
+        const since = Date.parse(condition === 'stalled' ? (j.started_at || j.created_at) : j.created_at);
+        const waited = Number.isFinite(since) ? now - since : observed;
+
+        if (waited >= startTimeoutMs && observed >= startTimeoutMs) {
+            return { condition, job: { id: j.id, name: j.name, url: j.html_url || null }, waitedMs: waited };
+        }
+    }
+    return null;
+}
+
+/**
+ * The runs whose jobs are read this poll (#4289): every run still queued or in
+ * progress on the commit being waited on, the tracked run included. A
+ * completed run costs no jobs call.
+ * @param {Array<object>} runs - this poll's listing
+ * @param {{branch: string|null, commit: string|null}} filter
+ * @param {object} target - the tracked run
+ * @returns {Array<object>}
+ */
+function inFlightRuns(runs, filter, target) {
+    const group = (runs || []).filter(r =>
+        matchesFilter(r, filter) && !isNonExecuting(r) && r.headSha === target.headSha);
+    if (!group.some(r => r.databaseId === target.databaseId)) group.push(target);
+    return group.filter(r => r.status === 'queued' || r.status === 'in_progress');
+}
+
+/**
+ * Read each in-flight run's jobs and return the first stuck one, with its run
+ * id (#4289). A failed jobs read is reported and skipped: it never fails the
+ * gate, which keeps its run-level verdict and timeout.
+ */
+async function findStuckJob(runsToRead, { fetchJobs, startTimeoutMs, firstSeen }) {
+    for (const r of runsToRead) {
+        let jobs;
+        try {
+            jobs = await fetchJobs(r.databaseId);
+        } catch (e) {
+            console.error(`Could not read the jobs of run ${r.databaseId} (${e.message}); stuck-job detection skipped this poll.`);
+            continue;
+        }
+        const found = detectStuckJob(jobs, { now: Date.now(), startTimeoutMs, firstSeen });
+        if (found) return { ...found, runId: r.databaseId, failed: failedJobs(jobs) };
+    }
+    return null;
+}
+
+/** Conclusions of a completed job that do not fail its run. */
+const NON_FAILING_JOB_CONCLUSIONS = new Set(['success', 'skipped', 'neutral', 'cancelled']);
+
+/**
+ * The jobs of a run that already completed with a failing conclusion (#4415).
+ * `gh run rerun --failed` runs these again, so retrying their run would
+ * discard a real failure; `cancelled` is left out, since the retry's own
+ * cancel produces it and re-running it is the retry's purpose.
+ */
+function failedJobs(jobs) {
+    return (jobs || [])
+        .filter(j => j.status === 'completed' && j.conclusion && !NON_FAILING_JOB_CONCLUSIONS.has(j.conclusion))
+        .map(j => ({ id: j.id, name: j.name, conclusion: j.conclusion }));
+}
+
+/** How a condition reads in a message. */
+function describeCondition(condition) {
+    return condition === 'stalled' ? 'in progress with no runner' : 'not started';
+}
+
+/**
+ * The one retry (#4289): cancel the run, wait for the cancel to complete it,
+ * re-run every job the cancel stopped (#4415), and wait for the re-run to
+ * replace the cancelled attempt. Each action is reported on stderr. A failed step is recorded in
+ * `error`; a re-run that errors or creates no new attempt is named there as
+ * the re-run's failure (#4412). Once the cancel settles the run's jobs are
+ * read again: a job that failed before the cancel is returned in `failed`,
+ * and nothing is re-run, since `--failed` would run it again (#4415).
+ *
+ * A run that finished on its own after the poll that found the stuck job is
+ * left alone: the run is re-read before the cancel, again when the cancel
+ * fails, and once the cancel settles (#4430); a run completed by anything but
+ * a cancel returns null, so the
+ * caller takes the run's own verdict rather than exiting JOB_STUCK.
+ *
+ * Each settle wait is wall-clock time, bounded by RETRY_SETTLE_WINDOW and by
+ * `deadline`, the caller's --max-total, so a slow by-id read cannot stretch it
+ * and the retry never outlasts the wait's cap. Every by-id read — the
+ * pre-cancel re-read, the re-read after a refused cancel, each settle read and
+ * the jobs read before the re-run (#4415) — tolerates up to
+ * MAX_FETCH_ATTEMPTS - 1 consecutive gh failures (#4413), within those same
+ * bounds.
+ * @returns {Promise<{runId: number, job: object, condition: string, waitedMs: number,
+ *          cancelled: boolean, rerun: boolean, error: string|null,
+ *          failed?: Array<{id: number, name: string, conclusion: string}>}|null>}
+ */
+async function retryStuckRun(stuck, { cancelRun, rerunRun, fetchRun, fetchJobs, wait, deadline }) {
+    const id = stuck.runId;
+    const retry = { runId: id, job: stuck.job, condition: stuck.condition, waitedMs: stuck.waitedMs, cancelled: false, rerun: false, error: null };
+    const finishedOnItsOwn = (r) => r && r.status === 'completed' && r.conclusion !== 'cancelled';
+    // #4413: a by-id read tolerates a transient gh failure as the listing poll
+    // in run() does, rethrowing only on the MAX_FETCH_ATTEMPTSth consecutive
+    // failure. Each call starts a fresh count, so a read that succeeds resets
+    // it. `until` bounds the retries: a failure at or past it is rethrown, so
+    // tolerance never extends a settle window or the --max-total deadline.
+    const read = async (until, fetch = fetchRun) => {
+        for (let failures = 1; ; failures++) {
+            try {
+                return await fetch(id);
+            } catch (e) {
+                if (failures >= MAX_FETCH_ATTEMPTS || Date.now() >= until) throw e;
+                console.error(`gh call failed (${e.message}) — retry ${failures}/${MAX_FETCH_ATTEMPTS}`);
+                await wait(Math.min(RETRY_SETTLE_INTERVAL, Math.max(0, until - Date.now())));
+            }
+        }
+    };
+    const settle = async (done, what) => {
+        const windowEnd = Math.min(Date.now() + RETRY_SETTLE_WINDOW, deadline);
+        const bound = windowEnd === deadline ? 'at the --max-total deadline' : `${RETRY_SETTLE_WINDOW / 1000}s later`;
+        for (;;) {
+            const r = await read(windowEnd);
+            if (done(r)) return r;
+            if (Date.now() >= windowEnd) throw Object.assign(new Error(`run ${id} ${what} ${bound}`), { settleTimeout: true });
+            await wait(Math.min(RETRY_SETTLE_INTERVAL, Math.max(0, windowEnd - Date.now())));
+        }
+    };
+    try {
+        if (finishedOnItsOwn(await read(deadline))) return null;
+        try {
+            await cancelRun(id);
+        } catch (e) {
+            let after = null;
+            try { after = await read(deadline); } catch { /* the cancel's own error is the one reported */ }
+            if (finishedOnItsOwn(after)) return null;
+            throw e;
+        }
+        retry.cancelled = true;
+        console.error(`Job ${stuck.job.name} ${describeCondition(stuck.condition)} after ${Math.round(stuck.waitedMs / 1000)}s: cancelled run ${id}.`);
+        // #4430: the cancel can be accepted after the stuck job got a runner
+        // and the run finished; a run settled by anything but the cancel
+        // keeps its own verdict, and nothing is re-run.
+        if (finishedOnItsOwn(await settle(r => r.status === 'completed', 'was still not completed'))) return null;
+        // #4415: a job can fail between the poll that found the stuck job and
+        // the cancel, and `--failed` would run it again. The run is completed
+        // now, so its jobs are final: read them once more, and re-run only
+        // when none failed. An unreadable list re-runs nothing.
+        let jobsNow;
+        try {
+            jobsNow = await read(deadline, fetchJobs);
+        } catch (e) {
+            throw new Error(`could not read the jobs of run ${id} before re-running it: ${e.message}`);
+        }
+        const failedNow = failedJobs(jobsNow);
+        if (failedNow.length) {
+            retry.failed = failedNow;
+            return retry;
+        }
+        // #4412: a re-run that errors, or returns but never replaces the
+        // cancelled attempt, is reported as the re-run's failure, by name; a
+        // by-id read that fails while waiting on it keeps its own message.
+        const rerunOf = `re-run of run ${id} (stuck job ${stuck.job.name} (${stuck.job.id}))`;
+        try {
+            await rerunRun(id);
+        } catch (e) {
+            throw new Error(`${rerunOf} failed: ${e.message}`);
+        }
+        retry.rerun = true;
+        console.error(`Re-ran the cancelled and failed jobs of run ${id} (gh run rerun --failed; stuck job ${stuck.job.name} (${stuck.job.id}) among them, jobs that completed are not repeated); waiting on the re-run. This is run ${id}'s one retry: a job stuck in it again stops the wait.`);
+        try {
+            await settle(r => !(r.status === 'completed' && r.conclusion === 'cancelled'), 'still showed the cancelled attempt');
+        } catch (e) {
+            throw e.settleTimeout ? new Error(`${rerunOf} created no new attempt: ${e.message}`) : e;
+        }
+    } catch (e) {
+        retry.error = e.message;
+    }
+    return retry;
+}
+
 // --- Sleep ---
 
 function sleep(ms) {
@@ -122,15 +365,16 @@ function sleep(ms) {
  * `--extend-by` and `--max-total` (#4196) set this call's extension step and
  * total cap, in seconds. Omitted, they are EXTENSION_MS and MAX_CAP; a value
  * above MAX_TOTAL_CEILING is clamped to it and reported in `capWarnings`.
- * `--timeout` is clamped to the total cap in force.
+ * `--timeout` is clamped to the total cap in force. `--start-timeout` (#4289)
+ * sets the start limit, default DEFAULT_START_TIMEOUT, bounded the same way.
  *
  * @returns {{ok: true, branch: string|null, commit: string|null, timeoutMs: number,
  *           requestedTimeoutMs: number|null, clamped: boolean, clampWarning: string|null,
- *           extensionMs: number, maxTotalMs: number, capWarnings: string[]}
+ *           extensionMs: number, maxTotalMs: number, startTimeoutMs: number, capWarnings: string[]}
  *          |{ok: false, error: string}}
  */
 function parseArgs(argv) {
-    const result = { ok: true, branch: null, commit: null, workflow: null, timeoutMs: DEFAULT_TIMEOUT, requestedTimeoutMs: null, clamped: false, clampWarning: null, extensionMs: EXTENSION_MS, maxTotalMs: MAX_CAP, capWarnings: [] };
+    const result = { ok: true, branch: null, commit: null, workflow: null, timeoutMs: DEFAULT_TIMEOUT, requestedTimeoutMs: null, clamped: false, clampWarning: null, extensionMs: EXTENSION_MS, maxTotalMs: MAX_CAP, startTimeoutMs: DEFAULT_START_TIMEOUT, capWarnings: [] };
     let timeoutSeen = null;
     const ceilingSeen = {};
 
@@ -145,7 +389,7 @@ function parseArgs(argv) {
             value = token.slice(eq + 1);
         }
 
-        if (!['--branch', '--commit', '--sha', '--timeout', '--workflow', '--extend-by', '--max-total'].includes(name)) {
+        if (!['--branch', '--commit', '--sha', '--timeout', '--workflow', '--extend-by', '--max-total', '--start-timeout'].includes(name)) {
             return { ok: false, error: `Unknown argument: ${token}` };
         }
 
@@ -166,14 +410,14 @@ function parseArgs(argv) {
             // #3676: wait on one workflow's runs — the run Step 4.4a dispatched,
             // which a sibling push run finishing first must not stand in for.
             result.workflow = value;
-        } else if (name === '--extend-by' || name === '--max-total') {
+        } else if (name === '--extend-by' || name === '--max-total' || name === '--start-timeout') {
             ceilingSeen[name] = value;
         } else {
             timeoutSeen = value;
         }
     }
 
-    for (const [flag, key] of [['--extend-by', 'extensionMs'], ['--max-total', 'maxTotalMs']]) {
+    for (const [flag, key] of [['--extend-by', 'extensionMs'], ['--max-total', 'maxTotalMs'], ['--start-timeout', 'startTimeoutMs']]) {
         if (ceilingSeen[flag] === undefined) continue;
         const seconds = Number(ceilingSeen[flag]);
         if (!Number.isFinite(seconds) || seconds <= 0) {
@@ -309,10 +553,7 @@ function buildRunListCommand({ branch, commit, workflow = null, limit = 10 }) {
  * @throws {Error} when the id is not a plain positive integer
  */
 function buildRunViewCommand(runId) {
-    if (!/^[0-9]+$/.test(String(runId))) {
-        throw new Error(`Unsafe run id: ${String(runId).substring(0, 40)}`);
-    }
-    return `gh run view ${runId} --json databaseId,status,conclusion,name,headBranch,headSha`;
+    return `gh run view ${safeRunId(runId)} --json databaseId,status,conclusion,name,headBranch,headSha`;
 }
 
 /**
@@ -464,7 +705,7 @@ function decideVerdict(runs, filter, target = selectRun(runs, filter)) {
 function schema() {
     return {
         script: 'wait-for-ci.js',
-        arguments: ['--branch <name> (keyed to the local HEAD when <name> is checked out, #4081)','--commit <sha> | --sha <sha>', '--workflow <file name>', '--timeout <seconds>', `--extend-by <seconds> (extension step while runs are in flight; default ${EXTENSION_MS / 1000}, at most ${MAX_TOTAL_CEILING / 1000})`, `--max-total <seconds> (total cap; default ${MAX_CAP / 1000}, at most ${MAX_TOTAL_CEILING / 1000})`, '--schema'],
+        arguments: ['--branch <name> (keyed to the local HEAD when <name> is checked out, #4081)','--commit <sha> | --sha <sha>', '--workflow <file name>', '--timeout <seconds>', `--extend-by <seconds> (extension step while runs are in flight; default ${EXTENSION_MS / 1000}, at most ${MAX_TOTAL_CEILING / 1000})`, `--max-total <seconds> (total cap; default ${MAX_CAP / 1000}, at most ${MAX_TOTAL_CEILING / 1000})`, `--start-timeout <seconds> (start limit: a job queued, or in_progress with no runner, this long is stuck and its run is cancelled and re-run once (gh run rerun <run id> --failed: every job the cancel stopped starts again; completed jobs are not repeated). A job held queued on purpose (a matrix leg behind strategy.max-parallel, or one waiting on a runner concurrency cap) reads as stuck too: raise it past the longest expected hold for such workflows; default ${DEFAULT_START_TIMEOUT / 1000}, at most ${MAX_TOTAL_CEILING / 1000})`, '--schema'],
         modes: [
             { mode: '--pr-tested --pr <branch> --sha <merge commit>', meaning: 'Decide whether /prepare-release Step 4.4a may skip its post-merge wait (#3444). Prints {path: skip|wait, reason, runId, runs, workflows}; exits 0 on either path, 1 on bad arguments. Waits nothing.' }
         ],
@@ -473,57 +714,205 @@ function schema() {
             { code: EXIT_CODES.FAILURE,         name: 'FAILURE',         meaning: 'CI failed, bad arguments, or gh unavailable after retries.',                          ruleAction: 'STOP' },
             { code: EXIT_CODES.TIMEOUT,         name: 'TIMEOUT',         meaning: 'Timeout with no jobs running.',                                                       ruleAction: 'STOP' },
             { code: EXIT_CODES.NO_RUNS,         name: 'NO_RUNS',         meaning: `No CI runs found for this branch/commit after a ${REGISTRATION_WINDOW / 1000}s registration window (re-polled every ${REGISTRATION_INTERVAL / 1000}s), or every matching run was non-executing.`, ruleAction: 'continue' },
-            { code: EXIT_CODES.TIMEOUT_RUNNING, name: 'TIMEOUT_RUNNING', meaning: 'Timeout with jobs still running at the total cap (15 minutes, or --max-total up to 30); re-run --wait or check the run.', ruleAction: 'STOP' }
+            { code: EXIT_CODES.TIMEOUT_RUNNING, name: 'TIMEOUT_RUNNING', meaning: 'Timeout with jobs still running at the total cap (15 minutes, or --max-total up to 30); re-run --wait or check the run.', ruleAction: 'STOP' },
+            { code: EXIT_CODES.JOB_STUCK,       name: 'JOB_STUCK',       meaning: 'A job stayed queued, or in_progress with no runner, past the start limit (--start-timeout) after its run\'s one automatic cancel and re-run of the stuck job (each run id is retried at most once), or that retry itself failed. data names the run, the job, the condition (not_started|stalled), waitedMs and the retry.', ruleAction: 'STOP' }
         ]
     };
+}
+
+/** An outcome that keeps the poll loop going. */
+const CONTINUE = Object.freeze({ action: 'continue' });
+
+/**
+ * An outcome that ends run() with `code`, printing `payload` (#4434). Every
+ * exit path in run() is built here, so its exit code and `data.status` sit
+ * side by side; a payload with no `data` (the catch-all) leaves it out.
+ * @returns {{action: 'exit', code: number, payload: object}}
+ */
+function exitWith(code, success, message, data) {
+    const payload = data === undefined ? { success, message } : { success, message, data };
+    return { action: 'exit', code, payload };
+}
+
+/** Print an exit outcome's payload and return its exit code (#4434). */
+function emit(outcome) {
+    console.log(JSON.stringify(outcome.payload));
+    return outcome.code;
+}
+
+/**
+ * The retries made so far, attached to a payload's data (#4289): the latest
+ * as `retry` and all of them as `retried`. No retry leaves data as it is.
+ * @param {object} data
+ * @param {Map<number, object>} retries
+ */
+function withRetries(data, retries) {
+    if (!retries.size) return data;
+    const retried = [...retries.values()];
+    return { ...data, retry: retried[retried.length - 1], retried };
+}
+
+/**
+ * The stuck-job step of one poll (#4289, #4415, split out of run() by #4434).
+ * A job that never started, or runs with no runner, gets its run one retry.
+ * Each run id is retried at most once, never a second time: a stuck job in a
+ * run already re-run, or a retry that could not complete, stops the wait.
+ * Another run on the commit stuck later gets its own one retry. A stuck run
+ * that already holds a failed job is not retried (`--failed` would run that
+ * job again and could turn the run green): the failure is the verdict.
+ *
+ * Outcomes:
+ * - null — nothing stuck, or no retry may start (the --max-total budget is
+ *   spent): the timeout step decides.
+ * - continue — a retry was made, or the run finished on its own while it was
+ *   being made: the next poll takes the verdict.
+ * - exit FAILURE (data with no status) — a failed job stops the retry, before
+ *   it or while the cancel settled.
+ * - exit JOB_STUCK (`job_stuck`) — the retry failed, or a job is stuck again
+ *   in a run already retried.
+ *
+ * @param {object|null} stuck - findStuckJob()'s result
+ * @param {object} ctx
+ * @param {object} ctx.target - the tracked run
+ * @param {Map<number, object>} ctx.retries - retries made, by run id; a new one is added here
+ * @param {number} ctx.deadline - startTime + --max-total
+ * @param {object} ctx.retryDeps - `cancelRun`, `rerunRun`, `fetchRun`, `fetchJobs`, `wait`
+ * @returns {Promise<{action: 'continue'}|{action: 'exit', code: number, payload: object}|null>}
+ */
+async function handleStuckJob(stuck, { target, retries, deadline, retryDeps }) {
+    if (!stuck) return null;
+    const prior = retries.get(stuck.runId);
+    const failedBeforeRetry = (failed, what, retry) => {
+        const failing = failed.map(j => ({ runId: stuck.runId, job: j.name, jobId: j.id, conclusion: j.conclusion }));
+        return exitWith(EXIT_CODES.FAILURE, false,
+            `CI workflow failed: ${failing.map(f => `${f.job} (${f.conclusion})`).join(', ')} in run ${stuck.runId}; job ${stuck.job.name} ${describeCondition(stuck.condition)}, and the run was ${what}, as a re-run would repeat the failed job.`,
+            { runId: stuck.runId, conclusion: failing[0].conclusion, branch: target.headBranch, sha: target.headSha, failing, stuck: { job: stuck.job, condition: stuck.condition, waitedMs: stuck.waitedMs }, retry: retry || null });
+    };
+    if (!prior && stuck.failed.length) return failedBeforeRetry(stuck.failed, 'not retried');
+    // With the --max-total budget spent, no retry starts: the cap decides.
+    if (!prior && Date.now() >= deadline) return null;
+    let retry = prior;
+    if (!prior) {
+        retry = await retryStuckRun(stuck, { ...retryDeps, deadline });
+        // null: the run finished on its own; the next poll takes its verdict.
+        if (!retry) return CONTINUE;
+        // A job failed before the cancel settled: the run stays cancelled.
+        if (retry.failed) return failedBeforeRetry(retry.failed, 'cancelled and not re-run', retry);
+        retries.set(stuck.runId, retry);
+        if (!retry.error) return CONTINUE;
+    }
+    const what = `Job ${stuck.job.name} in run ${stuck.runId} ${describeCondition(stuck.condition)} after ${Math.round(stuck.waitedMs / 1000)}s`;
+    return exitWith(EXIT_CODES.JOB_STUCK, false,
+        prior
+            ? `${what} on the re-run; one retry was made (run ${retry.runId} cancelled and re-run), and none more is made.`
+            : `${what}; the one retry failed (${retry.error}).`,
+        {
+            status: 'job_stuck',
+            runId: stuck.runId,
+            job: stuck.job,
+            condition: stuck.condition,
+            waitedMs: stuck.waitedMs,
+            retries: 1,
+            retry,
+            retried: [...retries.values()]
+        });
+}
+
+/**
+ * The timeout step of one poll (#2257, #4196, split out of run() by #4434),
+ * reached once `elapsed` is at or past `timeout`. Running jobs are counted on
+ * the runs that matched the filter, not everything gh returned; a tracked run
+ * re-checked by id is counted even when the listing dropped it, or the gate
+ * would time out on a run still executing (#3241).
+ *
+ * Outcomes:
+ * - continue, with `timeout` — jobs are running under the cap: the deadline
+ *   is extended by one step.
+ * - exit TIMEOUT_RUNNING (`timeout_running`) — jobs still running at the cap.
+ * - exit TIMEOUT (`timeout`) — no jobs running.
+ *
+ * @param {object} ctx
+ * @param {Array<object>} ctx.runs - this poll's listing
+ * @param {object} ctx.filter
+ * @param {object} ctx.target - the tracked run
+ * @param {number} ctx.elapsed
+ * @param {number} ctx.timeout - the current deadline
+ * @param {number} ctx.maxTotalMs
+ * @param {number} ctx.extensionMs
+ * @param {Map<number, object>} ctx.retries
+ * @returns {{action: 'continue', timeout: number}|{action: 'exit', code: number, payload: object}}
+ */
+function handleTimeout({ runs, filter, target, elapsed, timeout, maxTotalMs, extensionMs, retries }) {
+    const scoped = (runs || []).filter(r => matchesFilter(r, filter));
+    if (!scoped.some(r => r.databaseId === target.databaseId)) {
+        scoped.push(target);
+    }
+    const { hasRunning, runningJobs } = checkRunningJobs(scoped);
+    const adaptive = getAdaptiveTimeout({
+        elapsed,
+        currentTimeout: timeout,
+        hasRunningJobs: hasRunning,
+        maxCap: maxTotalMs,
+        extensionMs
+    });
+    const jobDetails = runningJobs.map(j => `${j.name} (${j.status})`).join(', ');
+
+    if (adaptive.extended) {
+        const stepMs = adaptive.newTimeout - timeout;
+        const newTimeout = adaptive.newTimeout;
+        console.error(`CI jobs still running at ${Math.round(elapsed / 1000)}s: ${jobDetails}. Extending timeout by ${Math.round(stepMs / 1000)}s to ${Math.round(newTimeout / 1000)}s of ${maxTotalMs / 1000}s...`);
+        return { action: 'continue', timeout: newTimeout };
+    }
+    if (adaptive.capped && hasRunning) {
+        // Hit the total cap (15 minutes, or --max-total) with jobs still running.
+        // The deadline actually used, never the configured --max-total (#4202).
+        return exitWith(EXIT_CODES.TIMEOUT_RUNNING, false,
+            `CI jobs still running after ${Math.round(elapsed / 60000)} minutes: ${jobDetails}. The ${Math.round(timeout / 60000)}-minute ceiling was reached.`,
+            withRetries({ status: 'timeout_running', timeoutMs: timeout, runningJobs }, retries));
+    }
+    // No jobs running — standard timeout
+    return exitWith(EXIT_CODES.TIMEOUT, false, 'CI workflow did not complete in time',
+        withRetries({ status: 'timeout', timeoutMs: timeout }, retries));
 }
 
 /**
  * Run the CI gate and return an exit code.
  * @param {string[]} argv - Arguments after the node/script pair
- * @param {object} [deps] - Injectable boundaries: `fetchRuns(cmd)` and `sleep(ms)`
+ * @param {object} [deps] - Injectable boundaries: `fetchRuns(cmd)`, `fetchRun(id)`,
+ *   `fetchJobs(id)`, `cancelRun(id)`, `rerunRun(id)` and `sleep(ms)`
  * @returns {Promise<number>} process exit code
  */
 async function run(argv = [], deps = {}) {
     const fetchRuns = deps.fetchRuns || defaultFetchRuns;
     const fetchRun = deps.fetchRun || defaultFetchRun;
     const wait = deps.sleep || sleep;
+    // #4289: the job boundaries are live only beside a live run listing. A
+    // caller that scripts the listing has made-up run ids; reading, cancelling
+    // or re-running those on GitHub would touch whatever real run has the id.
+    const live = !deps.fetchRuns;
+    const notInjected = (name) => () => { throw new Error(`${name} is not injected beside a scripted run listing`); };
+    const fetchJobs = deps.fetchJobs || (live ? defaultFetchJobs : () => []);
+    const cancelRun = deps.cancelRun || (live ? defaultCancelRun : notInjected('cancelRun'));
+    const rerunRun = deps.rerunRun || (live ? defaultRerunRun : notInjected('rerunRun'));
+    const retryDeps = { cancelRun, rerunRun, fetchRun, fetchJobs, wait };
+    const badArguments = (message) => emit(exitWith(EXIT_CODES.FAILURE, false, message, { status: 'bad_arguments' }));
 
     if (argv[0] === '--pr-tested') return runPrTested(argv, deps);
 
     if (argv.includes('--schema')) {
-        if (argv.some(a => a !== '--schema')) {
-            console.log(JSON.stringify({
-                success: false,
-                message: '--schema cannot be combined with other arguments.',
-                data: { status: 'bad_arguments' }
-            }));
-            return EXIT_CODES.FAILURE;
-        }
+        if (argv.some(a => a !== '--schema')) return badArguments('--schema cannot be combined with other arguments.');
         console.log(JSON.stringify(schema(), null, 2));
         return EXIT_CODES.SUCCESS;
     }
 
     const parsed = parseArgs(argv);
-    if (!parsed.ok) {
-        console.log(JSON.stringify({
-            success: false,
-            message: parsed.error,
-            data: { status: 'bad_arguments' }
-        }));
-        return EXIT_CODES.FAILURE;
-    }
+    if (!parsed.ok) return badArguments(parsed.error);
 
     if (parsed.commit) {
         try {
             parsed.commit = resolveCommit(parsed.commit, deps);
         } catch (e) {
-            console.log(JSON.stringify({
-                success: false,
-                message: e.message,
-                data: { status: 'bad_arguments' }
-            }));
-            return EXIT_CODES.FAILURE;
+            return badArguments(e.message);
         }
     } else if (parsed.branch) {
         // #4081: a completed run on any other commit must never decide.
@@ -555,6 +944,11 @@ async function run(argv = [], deps = {}) {
         // is waiting on a run, that run's own state decides the verdict even
         // if the branch listing later stops returning it.
         let trackedRunId = null;
+        // #4289: when each job was first seen stuck, and the one retry made
+        // per run id, in the order made. A payload carries the latest as
+        // `retry` and all of them as `retried` (withRetries).
+        const firstSeen = new Map();
+        const retries = new Map();
 
         while (true) {
             const elapsed = Date.now() - startTime;
@@ -574,12 +968,9 @@ async function run(argv = [], deps = {}) {
             } catch (fetchErr) {
                 consecutiveFailures++;
                 if (consecutiveFailures >= MAX_FETCH_ATTEMPTS) {
-                    console.log(JSON.stringify({
-                        success: false,
-                        message: `CI check failed: gh unavailable after ${consecutiveFailures} attempts (${fetchErr.message})`,
-                        data: { status: 'gh_unavailable', attempts: consecutiveFailures }
-                    }));
-                    return EXIT_CODES.FAILURE;
+                    return emit(exitWith(EXIT_CODES.FAILURE, false,
+                        `CI check failed: gh unavailable after ${consecutiveFailures} attempts (${fetchErr.message})`,
+                        { status: 'gh_unavailable', attempts: consecutiveFailures }));
                 }
                 console.error(`gh call failed (${fetchErr.message}) — retry ${consecutiveFailures}/${MAX_FETCH_ATTEMPTS}`);
                 await wait(POLL_INTERVAL);
@@ -602,17 +993,14 @@ async function run(argv = [], deps = {}) {
                 // since only the first means a real run may still be coming.
                 const nonExecuting = (runs || []).filter(r => matchesFilter(r, filter));
                 if (nonExecuting.length > 0) {
-                    console.log(JSON.stringify({
-                        success: false,
-                        message: `No CI runs executed${scope} (${nonExecuting.length} run(s) matched but concluded ${[...new Set(nonExecuting.map(r => r.conclusion))].join('/')})`,
-                        data: {
+                    return emit(exitWith(EXIT_CODES.NO_RUNS, false,
+                        `No CI runs executed${scope} (${nonExecuting.length} run(s) matched but concluded ${[...new Set(nonExecuting.map(r => r.conclusion))].join('/')})`,
+                        {
                             status: 'no_executing_runs',
                             branch: parsed.branch,
                             commit: parsed.commit,
                             nonExecutingRunIds: nonExecuting.map(r => r.databaseId)
-                        }
-                    }));
-                    return EXIT_CODES.NO_RUNS;
+                        }));
                 }
                 // Nothing matched at all. Keep polling until the registration
                 // window is spent — a run that is about to exist must not read
@@ -623,100 +1011,52 @@ async function run(argv = [], deps = {}) {
                     registrationWaited += REGISTRATION_INTERVAL;
                     continue;
                 }
-                console.log(JSON.stringify({
-                    success: false,
-                    message: `No CI runs found${scope} after waiting ${Math.round(registrationWaited / 1000)}s for one to register`,
-                    data: {
+                return emit(exitWith(EXIT_CODES.NO_RUNS, false,
+                    `No CI runs found${scope} after waiting ${Math.round(registrationWaited / 1000)}s for one to register`,
+                    {
                         status: 'no_runs',
                         branch: parsed.branch,
                         commit: parsed.commit,
                         waitedMs: registrationWaited,
                         registrationWindowMs: REGISTRATION_WINDOW
-                    }
-                }));
-                return EXIT_CODES.NO_RUNS;
+                    }));
             }
 
             if (target.status === 'completed') {
                 // The whole commit decides, not the run listed first (#3046).
                 const verdict = decideVerdict(runs, filter, target);
                 if (verdict.state === 'pass') {
-                    console.log(JSON.stringify({
-                        success: true,
-                        message: 'CI workflow completed successfully',
-                        data: { runId: target.databaseId, branch: target.headBranch, sha: target.headSha }
-                    }));
-                    return EXIT_CODES.SUCCESS;
+                    return emit(exitWith(EXIT_CODES.SUCCESS, true, 'CI workflow completed successfully',
+                        withRetries({ runId: target.databaseId, branch: target.headBranch, sha: target.headSha }, retries)));
                 }
                 if (verdict.state === 'fail') {
                     const failing = verdict.failing.map(f => ({ runId: f.databaseId, name: f.name, conclusion: f.conclusion }));
-                    console.log(JSON.stringify({
-                        success: false,
-                        message: `CI workflow failed: ${failing.map(f => `${f.name} (${f.conclusion})`).join(', ')}`,
-                        data: {
+                    return emit(exitWith(EXIT_CODES.FAILURE, false,
+                        `CI workflow failed: ${failing.map(f => `${f.name} (${f.conclusion})`).join(', ')}`,
+                        withRetries({
                             runId: verdict.failing[0].databaseId,
                             conclusion: verdict.failing[0].conclusion,
                             branch: target.headBranch,
                             sha: target.headSha,
                             failing
-                        }
-                    }));
-                    return EXIT_CODES.FAILURE;
+                        }, retries)));
                 }
                 // 'waiting': a sibling on the same commit is still running —
-                // fall through to the timeout and poll path below.
+                // fall through to the stuck check, the timeout and the poll.
             }
 
-            // Check if we've exceeded current timeout
-            if (elapsed >= timeout) {
-                // Check for running jobs before giving up — scoped to the runs
-                // that matched the filter, not everything gh returned. A tracked
-                // run re-checked by id is counted even when the listing dropped
-                // it, or the gate would time out on a run still executing (#3241).
-                const scoped = (runs || []).filter(r => matchesFilter(r, filter));
-                if (!scoped.some(r => r.databaseId === target.databaseId)) {
-                    scoped.push(target);
-                }
-                const { hasRunning, runningJobs } = checkRunningJobs(scoped);
-                const adaptive = getAdaptiveTimeout({
-                    elapsed,
-                    currentTimeout: timeout,
-                    hasRunningJobs: hasRunning,
-                    maxCap: parsed.maxTotalMs,
-                    extensionMs: parsed.extensionMs
-                });
+            // #4289/#4415: a stuck job gets its run one retry. An outcome of
+            // null leaves the decision to the timeout step below.
+            const stuck = await findStuckJob(inFlightRuns(runs, filter, target), { fetchJobs, startTimeoutMs: parsed.startTimeoutMs, firstSeen });
+            const stuckOutcome = await handleStuckJob(stuck, { target, retries, deadline: startTime + parsed.maxTotalMs, retryDeps });
+            if (stuckOutcome && stuckOutcome.action === 'exit') return emit(stuckOutcome);
+            if (stuckOutcome) continue;
 
-                if (adaptive.extended) {
-                    const stepMs = adaptive.newTimeout - timeout;
-                    timeout = adaptive.newTimeout;
-                    const jobDetails = runningJobs.map(j => `${j.name} (${j.status})`).join(', ');
-                    console.error(`CI jobs still running at ${Math.round(elapsed / 1000)}s: ${jobDetails}. Extending timeout by ${Math.round(stepMs / 1000)}s to ${Math.round(timeout / 1000)}s of ${parsed.maxTotalMs / 1000}s...`);
-                    // Continue polling
-                } else if (adaptive.capped && hasRunning) {
-                    // Hit the total cap (15 minutes, or --max-total) with jobs still running
-                    const jobDetails = runningJobs.map(j => `${j.name} (${j.status})`).join(', ');
-                    const elapsedMin = Math.round(elapsed / 60000);
-                    // The deadline actually used, never the configured --max-total (#4202).
-                    const ceilingMin = Math.round(timeout / 60000);
-                    console.log(JSON.stringify({
-                        success: false,
-                        message: `CI jobs still running after ${elapsedMin} minutes: ${jobDetails}. The ${ceilingMin}-minute ceiling was reached.`,
-                        data: {
-                            status: 'timeout_running',
-                            timeoutMs: timeout,
-                            runningJobs: runningJobs
-                        }
-                    }));
-                    return EXIT_CODES.TIMEOUT_RUNNING;
-                } else {
-                    // No jobs running — standard timeout
-                    console.log(JSON.stringify({
-                        success: false,
-                        message: 'CI workflow did not complete in time',
-                        data: { status: 'timeout', timeoutMs: timeout }
-                    }));
-                    return EXIT_CODES.TIMEOUT;
-                }
+            // Past the current deadline: extend it while jobs run, else stop.
+            if (elapsed >= timeout) {
+                const timeoutOutcome = handleTimeout({ runs, filter, target, elapsed, timeout, maxTotalMs: parsed.maxTotalMs, extensionMs: parsed.extensionMs, retries });
+                if (timeoutOutcome.action === 'exit') return emit(timeoutOutcome);
+                timeout = timeoutOutcome.timeout;
             }
 
             const elapsedSec = Math.round(elapsed / 1000);
@@ -725,11 +1065,7 @@ async function run(argv = [], deps = {}) {
         }
 
     } catch (err) {
-        console.log(JSON.stringify({
-            success: false,
-            message: `CI check failed: ${err.message}`
-        }));
-        return EXIT_CODES.FAILURE;
+        return emit(exitWith(EXIT_CODES.FAILURE, false, `CI check failed: ${err.message}`));
     }
 }
 
@@ -762,6 +1098,82 @@ function defaultFetchRun(runId, deps = {}) {
     const exec = deps.execSync || execSync;
     const runJson = exec(buildRunViewCommand(runId), { encoding: 'utf8', timeout: GH_CALL_TIMEOUT });
     return JSON.parse(runJson);
+}
+
+/**
+ * Validate a run id before it reaches a gh command line.
+ * @param {number|string} runId
+ * @returns {string}
+ * @throws {Error} when the id is not a plain positive integer
+ */
+function safeRunId(runId) {
+    if (!/^[0-9]+$/.test(String(runId))) {
+        throw new Error(`Unsafe run id: ${String(runId).substring(0, 40)}`);
+    }
+    return String(runId);
+}
+
+/**
+ * Run one gh command for the stuck-job boundaries (#4289): through
+ * execFileSync with an argument array (no shell, so the `{owner}`
+ * placeholders and `?` reach gh as written), with the per-call timeout, and
+ * through the implementer guard (#4090), which refuses `run cancel` and
+ * `run rerun` inside an implementer run.
+ * @param {string[]} argv - arguments after `gh`
+ * @param {object} [deps] - `execFileSync` override for tests
+ * @returns {string} stdout
+ */
+function ghSync(argv, deps = {}) {
+    const exec = deps.execFileSync || require('child_process').execFileSync;
+    guardGhArgs(argv, { spawnFns: [exec], source: 'wait-for-ci.js' });
+    return String(exec('gh', argv, { encoding: 'utf8', timeout: GH_CALL_TIMEOUT, stdio: ['ignore', 'pipe', 'pipe'] }));
+}
+
+/**
+ * Default jobs boundary (#4289): the REST jobs of a run's latest attempt,
+ * which carry `runner_name` and a per-job `created_at`. Every page is read
+ * (`--paginate`, split by parseJsonPages), so a stuck job past the first 100
+ * is seen.
+ * @param {number} runId
+ * @param {object} [deps] - `execFileSync` override for tests
+ * @returns {Array<object>}
+ */
+function defaultFetchJobs(runId, deps = {}) {
+    const out = ghSync(['api', '--paginate', `repos/{owner}/{repo}/actions/runs/${safeRunId(runId)}/jobs?per_page=100`], deps);
+    return parseJsonPages(out).flatMap(page => page.jobs || []);
+}
+
+/** Default cancel boundary (#4289): `gh run cancel <id>`. */
+function defaultCancelRun(runId, deps = {}) {
+    ghSync(['run', 'cancel', safeRunId(runId)], deps);
+}
+
+/**
+ * Default re-run boundary (#4289, #4415): `gh run rerun <run id> --failed`,
+ * which starts again, in a new attempt of the run, every job the retry's
+ * whole-run cancel stopped, with their dependents, and carries over each job
+ * that completed before the cancel, so a publish on a tag-triggered deploy
+ * run is not run a second time.
+ *
+ * Evidence: idpf-praxis-dev Tests run 49043553629 (#4415), read with
+ * `gh api …/runs/49043553629/attempts/<n>/jobs`. After `gh run cancel`, four
+ * jest shards and `worktree-tests-windows`, cancelled while running with
+ * runners, and `coverage` (needs: jest), cancelled without starting, were
+ * all started again as new jobs by `--failed`; `test`, which had succeeded,
+ * was carried over unchanged (attempt 1's started_at and completed_at).
+ * Run 49042392542 shows the same for a single cancelled leg. This replaces
+ * #4412's `--job <job id>`, which re-ran only the stuck job and left every
+ * other leg the cancel stopped cancelled.
+ *
+ * Not recorded: `--failed` on a job cancelled while queued with no runner
+ * (the not_started case). Its conclusion is `cancelled` like the jobs above,
+ * but no recording shows that case; run 45475748161 (#3916) shows only
+ * `--job` restarting such a leg.
+ * @param {number} runId
+ * @param {object} [deps] - `execFileSync` override for tests
+ */
+function defaultRerunRun(runId, deps = {}) {
+    ghSync(['run', 'rerun', safeRunId(runId), '--failed'], deps);
 }
 
 // --- Post-merge skip decision (#3444) ---
@@ -1217,8 +1629,14 @@ module.exports = {
     NON_EXECUTING_CONCLUSIONS,
     defaultFetchRuns,
     defaultFetchRun,
+    defaultFetchJobs,
+    defaultCancelRun,
+    defaultRerunRun,
     checkRunningJobs,
+    detectStuckJob,
     getAdaptiveTimeout,
+    handleStuckJob,
+    handleTimeout,
     EXIT_CODES,
     DEFAULT_TIMEOUT,
     POLL_INTERVAL,
@@ -1228,5 +1646,8 @@ module.exports = {
     MAX_CAP,
     MAX_TOTAL_CEILING,
     GH_CALL_TIMEOUT,
-    MAX_FETCH_ATTEMPTS
+    MAX_FETCH_ATTEMPTS,
+    DEFAULT_START_TIMEOUT,
+    RETRY_SETTLE_INTERVAL,
+    RETRY_SETTLE_WINDOW
 };

@@ -1,6 +1,6 @@
 {
   "name": "idpf-praxis",
-  "version": "0.130.0",
+  "version": "0.131.0",
   "description": "IDPF — Interactive Development Process Frameworks",
   "scripts": {
     "lint": "eslint .",
@@ -27,6 +27,7 @@
     "eslint": "^10.15.0",
     "eslint-plugin-security": "^4.2.1",
     "globals": "^17.14.0",
+    "istanbul-lib-coverage": "^3.2.2",
     "jest": "^30.5.2",
     "js-yaml": "^5.5.0"
   },

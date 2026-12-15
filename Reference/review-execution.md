@@ -1,5 +1,5 @@
 # Review Execution Rule
-**Version:** v0.130.0
+**Version:** v0.131.0
 **Source:** Reference/review-execution.md
 Auto-loaded execution rule for `/review-issue` and `/resolve-review` (hybrid shell + rule). The shells `.claude/commands/review-issue.md` and `.claude/commands/resolve-review.md` carry arguments, prerequisites and error handling; this rule carries the Workflow for both.
 **Both commands are MANAGED with zero `USER-EXTENSION` blocks.** The three retired points live on in `extension-points.json` `deprecatedExtensionPoints`, beside `/work`'s four from #2368.
@@ -119,7 +119,7 @@ Iterate `findings.autoFixable`. Apply and report:
 - **Missing labels:** `gh issue edit $ISSUE --add-label {label}` — inferred
 Report each under `Auto-resolved:` as `✓ <change>`.
 ### Step 3: Pass 2 — User Input
-Iterate `findings.needsUserInput`. **Print the finding as markdown before each `AskUserQuestion`** (issue, criterion, full detail; the proposed change as its complete BEFORE and AFTER text, quoted — never a summary line), in the same message as the `AskUserQuestion` call with no other output between them — a transcript record, readable after the dialog closes; collapsed once a tool call precedes it, so the user decides from the question text. Then:
+Iterate `findings.needsUserInput`. **Print the finding as markdown before each `AskUserQuestion`** (`change-preview.js` `printedContext` verbatim (issue, criterion, detail), never a hand-written heading; then complete BEFORE and AFTER, quoted — never a summary line), in the same message as the `AskUserQuestion` call with no other output between them — a transcript record, readable after the dialog closes; collapsed once a tool call precedes it, so the user decides from the question text. Then:
 ```javascript
 AskUserQuestion({
   questions: [{
@@ -134,14 +134,14 @@ AskUserQuestion({
   }]
 });
 ```
-**The change goes in the question text, never a `preview`** (2.1.339 refuses it): the question, a blank line, the exact change verbatim; a named reviewer's alternative goes after AFTER under `Provide alternative:`.
+**The change goes in the question text, never a `preview`** (2.1.339 refuses it): the question, a blank line, the exact change verbatim; a reviewer's alternative goes after AFTER under `Provide alternative:`.
 **Change shown is summary, BEFORE, AFTER, never the proposed text alone** (`{frameworkPath}/Reference/AskUserQuestion-Shape.md` § Changes shown in the question): BEFORE quotes the replaced text verbatim, or states the section is absent, or quotes the placeholder replaced; AFTER is the exact text written.
 **The summary is yours:** two `/bluf`-style one-clause lines, `Changes: <clause>` and `Effect: <clause>`; `not stated` for a clause the finding does not support, never invented.
-**Change text and description come from `change-preview.js` — never composed by hand.** Write the criterion, summary, BEFORE (empty when the section is absent) and AFTER to four files in the session scratchpad, then:
+**Change text and description come from `change-preview.js` — never composed by hand.** Write the criterion, one-clause detail, summary, BEFORE (empty if the section is absent) and AFTER to five scratchpad files, then:
 ```bash
-node .claude/scripts/shared/lib/change-preview.js --issue $ISSUE --criterion-file <criterion> --summary-file <summary> --before-file <before> --after-file <after> --scratch-dir <session scratchpad>
+node .claude/scripts/shared/lib/change-preview.js --issue $ISSUE --criterion-file <criterion> --summary-file <summary> --before-file <before> --after-file <after> --scratch-dir <session scratchpad> --detail-file <detail>
 ```
-The criterion is the finding's `criterion`, never its id. `questionText` is the `question`, sentence first — never append one; `description` is `Accept suggestion`'s, verbatim; `ok: false` → report `error.message`, never fall back to a hand-built change; no summary is `SUMMARY_REQUIRED`, no criterion `CRITERION_REQUIRED`. Against the budget (same § of `AskUserQuestion-Shape.md`): within it, summary, the whole BEFORE, then the whole AFTER, a file only if `preview` clips (`previewDescription`); over it, summary, BEFORE kept as one clipped line under `BEFORE (clipped)`, AFTER clipped with a `… (+N more lines)` marker, the complete change written to `.tmp-<issue>-change-<random>.md` in the scratch directory, its full path named in `description`, never the question text. The printed text is the transcript record; on a multi-issue run it may be collapsed — the file stays reachable. **A scratch directory inside the repository root is refused** (`SCRATCH_IN_REPO`): a root `.tmp-` file lands in the tree a still-running reviewer reads.
+The criterion is the finding's `criterion`, not its id. `questionText` is the `question`, sentence first — never append one; `description` is `Accept suggestion`'s, verbatim; `ok: false` → report `error.message`, never fall back to a hand-built change; no summary is `SUMMARY_REQUIRED`, no criterion `CRITERION_REQUIRED`, a multi-line detail `DETAIL_NOT_ONE_CLAUSE`. Against the budget (same § of `AskUserQuestion-Shape.md`): within it, summary, the whole BEFORE, then the whole AFTER, a file only if `preview` clips (`previewDescription`); over it, summary, BEFORE kept as one clipped line under `BEFORE (clipped)`, AFTER clipped with a `… (+N more lines)` marker, the complete change written to `.tmp-<issue>-change-<random>.md` in the scratch directory, its full path named in `description`, never the question text. **A scratch directory inside the repository root is refused** (`SCRATCH_IN_REPO`): a root `.tmp-` file lands in the tree a still-running reviewer reads.
 **A suggestion asserting runtime behavior** (reproduction steps, a command and its claimed result) **is run before the `AskUserQuestion`**: print the command and its captured output in the finding markdown; if it cannot be run, label the finding `unverified — <reason>` (`01-anti-hallucination.md` § Claim Labeling and Enumeration). Both directives govern `/review-issue` Step 3c's inline pass.
 - **Accept:** apply, `"✓ {change applied}"`
 - **Alternative:** ask conversationally, apply
@@ -153,7 +153,7 @@ The closing report lists each auto-accepted finding and each held one with its r
 **Both prompts name the issue.** The number is `$N`, derived from `$ISSUE` at Step 1, never a `resolve-preamble.js` context field.
 **Accepted suggestions that add or reword an AC are authored AC text — apply Step 1b before writing them.**
 **Body-modifying** (`repair` set): `repair.description` shapes the change; its question text and description come from `change-preview.js` as above; an added AC skeleton is authored AC text — apply Step 1b before writing it. `deployment-impact`: `replaceDeploymentImpact()` gives BEFORE/AFTER and the Accept `body`; `applied: false` → `reason`.
-**Title rewording:** Propose new title from content, print both titles as markdown, present "Accept", "Edit", "Skip"; question text and `Accept` `description` from `change-preview.js` as above, criterion `Title clear?`, sentence (`For Issue: #${N}`) first — BEFORE the current title, AFTER the proposed one.
+**Title rewording:** Propose new title from content, print `printedContext` and both titles, present "Accept", "Edit", "Skip"; question text and `Accept` `description` from `change-preview.js` as above, criterion `Title clear?`, sentence (`For Issue: #${N}`) first — BEFORE the current title, AFTER the proposed one.
 **Flagged `severity-proportionate`:** re-read `.claude/metadata/priority-rubric.json`, derive it as `/bug` Step 2c does, offer it with the matched class id and the board priority; **Accept** or an alternative on the board's scale → `gh pmu move $ISSUE --priority <p>`. **Never auto-fix it** — `priority-set` fills only a *missing* priority.
 ### Step 3a: Report Suggestions
 Iterate `suggestions` — free-text findings that are **not** criteria. Report each verbatim as a bullet under `Suggestions from {reviewType} Review #M (not auto-resolved):`, and take no action. Empty array → **report nothing**: no heading, no "none" line.

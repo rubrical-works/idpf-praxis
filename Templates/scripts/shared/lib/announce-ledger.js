@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.130.0
+ * @framework-script 0.131.0
  *
  * Sender-side record of peer announcements, and the opener/closer
  * reconciliation over it (#2790).
@@ -613,13 +613,19 @@ function record(entry, options = {}) {
  * Record-only entries are left out unless `includeRecordOnly` is set (#2871),
  * and are never counted malformed: they are well-formed rows this reader was
  * simply not asked for. The default is what every pre-#2871 caller receives.
+ *
+ * `ledgerWarning` is present only when the path fell back to the working tree
+ * on a transient rev-parse failure — resolveLedgerPath's warning (#3946).
  */
 function readLedger(options = {}) {
   const cwd = options.cwd || process.cwd();
-  const file = ledgerPath(cwd);
+  // The same resolution record() and appendUpdate() write through, `_git`
+  // included, so an update checks the file it appends to (#3946).
+  const { path: file, warning } = resolveLedgerPath(cwd, { git: options._git });
   // `path` names the file rows are written to; legacy files are read beside it.
   const includeRecordOnly = options.includeRecordOnly === true;
-  const empty = { entries: [], malformed: 0, exists: false, path: file };
+  const reported = warning ? { ledgerWarning: warning } : {};
+  const empty = { entries: [], malformed: 0, exists: false, path: file, ...reported };
   let raw = '';
   try {
     // Legacy rows first, oldest location first: they were written before any
@@ -658,7 +664,7 @@ function readLedger(options = {}) {
     if (target) foldUpdate(target, u);
   }
   const entries = includeRecordOnly ? rows : rows.filter((r) => TRACKED_EVENTS.includes(r.event));
-  return { entries, malformed, exists: true, path: file };
+  return { entries, malformed, exists: true, path: file, ...reported };
 }
 
 /**

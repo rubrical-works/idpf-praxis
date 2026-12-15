@@ -311,10 +311,9 @@ All three commands are fully interactive, asking questions via prompts to guide 
 
 | Flag | Command | Effect |
 |------|---------|--------|
-| `--serve [{Name}]` | `/mockups` | Starts a local static server over `Mockups/` (or a single set) so you can browse the mockups in a browser. Add `--port <N>` to pin the port and `--open` to launch your browser automatically. |
-| `--showcase` | all three | Launches the Living Style Guide — a browser review surface where you Approve, Reject, or Annotate each item. Decisions are captured to `Design-System/showcase/decisions.json` and applied on the next run of the same command. |
-| `--apply-decisions` | all three | Applies pending showcase decisions without launching a browser. |
 | `--from-image <path>` | `/mockups` | Uses a reference image as the visual baseline for the mockup. |
+
+**Viewing mockups:** the commands write files and start no server. Open this project in Praxis Hub Manager to view `Mockups/`.
 
 **When to use it:**
 - A proposal introduces new screens — run `/design-system` to establish tokens, `/catalog-screens` to describe the screens, then `/mockups` sourcing "From screen catalog"

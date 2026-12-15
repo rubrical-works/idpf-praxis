@@ -1,5 +1,5 @@
 ---
-version: "v0.130.0"
+version: "v0.131.0"
 description: Tag a beta from a feature branch without merging to main, using the IDPF framework.
 argument-hint: "[--skip-coverage] [--skip-review] [--dry-run] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -137,6 +137,7 @@ grep -lE '^[[:space:]]*tags:' .github/workflows/*.yml .github/workflows/*.yaml 2
 node .claude/scripts/shared/wait-for-ci.js --branch $VERSION --timeout 900
 ```
 **If the run fails or times out, STOP and report** its URL and conclusion.
+**On exit 6 (`job_stuck`), STOP and report the named job:** `data.job.name`, `data.condition` (`not_started` or `stalled`), `data.waitedMs`. The job stuck again after the script's one cancel and re-run, or the retry itself failed — then `data.retry.error` names the failed step and the run may be left cancelled, not re-run. Check the runner before re-running this step (#4289).
 **Scope to the TAG, not the checked-out branch (#2889, #2653):** a tag-triggered run carries the tag name as `headBranch`; the checked-out branch would match the Step 4.1 branch-push run instead. **`--branch` is not optional (#2464):** bare, the newest run repo-wide supplies the verdict — and this is the only CI check on the beta path. `--timeout 900` states the 15-minute budget explicitly (#2257) — `wait-for-ci.js`'s `MAX_CAP`, so the whole request is enforced; a larger one is clamped and reported (#3022).
 ### Step 4.4: Update Release Notes
 ```bash

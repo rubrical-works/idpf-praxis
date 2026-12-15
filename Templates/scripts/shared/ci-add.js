@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.130.0
+ * @framework-script 0.131.0
  * @description Add selected CI features to a project's GitHub Actions workflows. Applies feature templates with YAML merging, handles confirmation prompts, and provides error recovery. Part of the /ci --add subcommand.
  * @checksum sha256:placeholder
  *
@@ -15,6 +15,7 @@ const yaml = require('yaml');
 const { loadFeatureRegistry, detectStructurally } = require('./ci-list.js');
 const { modifyWorkflow, validateYaml, writeWithBackup, serializeEdited } = require('./ci-modify.js');
 const { suggestWorkflowForFeature } = require('./ci-detect-workflow.js');
+const { testScaffoldPointer } = require('./lib/test-scaffold-pointer.js');
 
 /**
  * Feature types determine how the template is applied to the workflow.
@@ -1142,6 +1143,13 @@ if (require.main === module) {
 
   const result = addCIFeature(projectDir, args.featureId, { skipConfirm: true, file: args.file, paths: args.paths });
   console.log(result.message);
+  // /ci --add ends a successful add with the /test-scaffold pointer when a
+  // covered testing domain is active and the skill is installed (#4419). It is
+  // printed here, once per invocation, not folded into addCIFeature's message:
+  // ci-apply.js calls addCIFeature once per applied recommendation, and the
+  // pointer is not a per-feature result. A refused add prints none.
+  const pointer = result.success ? testScaffoldPointer(projectDir) : '';
+  if (pointer) console.log(pointer);
   process.exit(result.success ? 0 : 1);
 }
 

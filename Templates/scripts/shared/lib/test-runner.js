@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.130.0
+ * @framework-script 0.131.0
  * test-runner.js — suite resolution, scoped routing, sweep sets, run
  * classification (#2852).
  *
@@ -996,6 +996,17 @@ function declaresWorktreeExclude(suite) {
 }
 
 /**
+ * Whether a suite's runner stays out of `.tmp-wt-*` worktrees: it declares a
+ * `worktreeExclude` argument (#4089), or `worktreeExcludeInConfig` naming
+ * where its own config already excludes them (#4441). The latter appends
+ * nothing — a Jest CLI `--testPathIgnorePatterns` would replace the config list.
+ */
+function excludesWorktrees(suite) {
+  return declaresWorktreeExclude(suite)
+    || (typeof suite.worktreeExcludeInConfig === 'string' && suite.worktreeExcludeInConfig.trim() !== '');
+}
+
+/**
  * A root-launched, whole-tree command with the suite's declared
  * `worktreeExclude` appended (#4089). The project names the argument — the
  * framework ships no runner table (#3132) — so an undeclared suite's command
@@ -1008,7 +1019,8 @@ function withWorktreeExclude(suite, command) {
 /**
  * The preflight a `--concurrent` plan reports before its first spawn (#4094):
  * one `WORKTREE_EXCLUDE_UNDECLARED` warning per suite a root run reaches (all
- * but manual-only) that declares no `worktreeExclude`. The post-merge pass and
+ * but manual-only) that declares no `worktreeExclude` and no
+ * `worktreeExcludeInConfig` (#4441). The post-merge pass and
  * Step 4f run at the root while member worktrees are live, so such a suite
  * collects their tests too. The argument is the project's to name, as
  * withWorktreeExclude() says; the warning names the suite and what to declare.
@@ -1017,10 +1029,10 @@ function withWorktreeExclude(suite, command) {
  * @returns {Array<{code: string, suite: string, message: string}>}
  */
 function worktreeExcludeWarnings(suites = []) {
-  return suites.filter((s) => s && !isManualOnly(s) && !declaresWorktreeExclude(s)).map((s) => ({
+  return suites.filter((s) => s && !isManualOnly(s) && !excludesWorktrees(s)).map((s) => ({
     code: 'WORKTREE_EXCLUDE_UNDECLARED',
     suite: s.id,
-    message: `Suite ${s.id} declares no worktreeExclude: under --concurrent its root-launched runs — the post-merge pass and Step 4f — collect the tests of every live ${WORKTREE_PREFIX}* member worktree too. Declare its runner's own exclusion of ${WORKTREE_PREFIX}* as testing.suites[].worktreeExclude for ${s.id} (e.g. Jest --testPathIgnorePatterns=<rootDir>/\\.tmp-wt-). Until then a failure located only under a live worktree is attributed to that member, and each live worktree adds its tests to the run.`,
+    message: `Suite ${s.id} declares no worktreeExclude: under --concurrent its root-launched runs — the post-merge pass and Step 4f — collect the tests of every live ${WORKTREE_PREFIX}* member worktree too. If its runner config already excludes ${WORKTREE_PREFIX}* (e.g. Jest testPathIgnorePatterns in jest.config.js), declare testing.suites[].worktreeExcludeInConfig for ${s.id}, naming where; nothing is appended. Otherwise declare the runner argument that excludes ${WORKTREE_PREFIX}* as testing.suites[].worktreeExclude — not a Jest CLI --testPathIgnorePatterns where the config has a list: the CLI flag replaces the config list rather than adding to it. Until then a failure located only under a live worktree is attributed to that member, and each live worktree adds its tests to the run.`,
   }));
 }
 
@@ -1034,8 +1046,10 @@ function worktreeExcludeWarnings(suites = []) {
  * and the run continues.
  *
  * #4089: a suite declaring `worktreeExclude` keeps its root-launched,
- * whole-tree runs out of these directories. Each path is reported `excluded`
- * when every suite a root run reaches (all but manual-only) declares one;
+ * whole-tree runs out of these directories, as does one declaring
+ * `worktreeExcludeInConfig` — its runner config excludes them (#4441). Each
+ * path is reported `excluded` when every suite a root run reaches (all but
+ * manual-only) declares either;
  * otherwise `possibly-collected`, naming each suite that declares none —
  * `possibly collected — declare worktreeExclude for <suite>`. `suites`
  * defaults to the project's own declaration, resolved from `root`; with no
@@ -1059,11 +1073,11 @@ function leftoverWorktrees({ root, fs = require('fs'), suites } = {}) {
   if (paths.length === 0) return { paths, report: null };
 
   const reached = (Array.isArray(suites) ? suites : resolveSuites(root).suites).filter((s) => s && !isManualOnly(s));
-  const collecting = reached.filter((s) => !declaresWorktreeExclude(s)).map((s) => s.id);
+  const collecting = reached.filter((s) => !excludesWorktrees(s)).map((s) => s.id);
   const status = reached.length > 0 && collecting.length === 0 ? 'excluded' : 'possibly-collected';
   const entries = paths.map((p) => ({ path: p, status, suites: [...collecting] }));
   const describe = () => {
-    if (status === 'excluded') return 'excluded from the sweep — every suite declares worktreeExclude';
+    if (status === 'excluded') return 'excluded from the sweep — every suite declares worktreeExclude or worktreeExcludeInConfig';
     if (reached.length === 0) return "possibly collected by the project's suites";
     return `possibly collected — declare worktreeExclude for ${collecting.join(', ')}`;
   };

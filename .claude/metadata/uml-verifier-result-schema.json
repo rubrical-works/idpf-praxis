@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "uml-verifier-result-schema.json",
+  "title": "idpf-uml-verifier result",
+  "description": "The JSON result one idpf-uml-verifier instance returns for the one diagram /uml --verify asked it to check (#4310). The parent validates it with .claude/scripts/shared/lib/subagent-result.js before it reports anything; a result failing validation, an empty reply or an errored Agent call is that verification's error, never a pass. Role contract: Reference/Agent-Architecture.md. An outcome of \"error\" is the verifier reporting its own failure (a source it could not read) with the message in error. An outcome of \"checked\" carries one elements[] entry per diagram element, across every file of a split diagram.",
+  "type": "object",
+  "required": ["diagram", "outcome"],
+  "additionalProperties": false,
+  "properties": {
+    "diagram": {
+      "type": "string",
+      "pattern": "^(Sequence|Class|State|Activity|UseCase|Component|Deployment|Package|Object|InteractionOverview)/[a-z0-9]+(-[a-z0-9]+)*$",
+      "description": "The diagram checked, as <Type>/<short-description> — the argument /uml --verify was given."
+    },
+    "outcome": {
+      "type": "string",
+      "enum": ["checked", "error"],
+      "description": "checked — every element was compared against the source; error — the check could not run, and error says why."
+    },
+    "filesRead": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "The diagram files read: one, or every --overview and --<part> file of a split diagram."
+    },
+    "sourcesRead": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "The source pointers read: repo-relative file paths, or #N for an issue."
+    },
+    "elements": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["file", "element", "status", "evidence"],
+        "additionalProperties": false,
+        "properties": {
+          "file": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The diagram file the element is drawn in."
+          },
+          "element": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The element as the diagram draws it: a participant, message, class, member, relationship, state or transition."
+          },
+          "status": {
+            "type": "string",
+            "enum": ["confirmed", "contradicted", "not-found"],
+            "description": "confirmed — the source shows it as drawn; contradicted — the source shows something different; not-found — the source does not show it."
+          },
+          "evidence": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Where in the source the verdict comes from (path and line, or the issue section), or what was searched for and not found."
+          }
+        }
+      },
+      "description": "One entry per diagram element. A finding is any entry whose status is not confirmed."
+    },
+    "error": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Required when outcome is error: the failure, verbatim."
+    },
+    "notes": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Anything the verifier must report that is not an element, such as working without a specialist."
+    }
+  },
+  "if": {
+    "properties": { "outcome": { "const": "error" } },
+    "required": ["outcome"]
+  },
+  "then": {
+    "required": ["diagram", "outcome", "error"]
+  },
+  "else": {
+    "required": ["diagram", "outcome", "filesRead", "sourcesRead", "elements"],
+    "properties": { "elements": { "minItems": 1 } }
+  }
+}

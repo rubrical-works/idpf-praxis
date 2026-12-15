@@ -1,7 +1,7 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.130.0
- * @description Compose a proposed change for an AskUserQuestion prompt as summary, then BEFORE, then AFTER: the whole change within the budget, or BEFORE kept as one clipped line and AFTER clipped, plus the complete change in a scratch file outside the repository root. Returned as questionText, the question sentence first, within a character budget for the active question-field shape, and as preview within the 14-line budget for the suspended preview shape (#3859, #3848, #3909, #4353, #4372, #4396).
+ * @framework-script 0.131.0
+ * @description Compose a proposed change for an AskUserQuestion prompt as summary, then BEFORE, then AFTER: the whole change within the budget, or BEFORE kept as one clipped line and AFTER clipped, plus the complete change in a scratch file outside the repository root. Returned as questionText, the question sentence first, within a character budget for the active question-field shape, and as preview within the 14-line budget for the suspended preview shape, and printedContext, the Finding-resolution fields printed before the call (#3859, #3848, #3909, #4353, #4372, #4396, #4409).
  *
  * change-preview.js
  *
@@ -25,6 +25,12 @@
  * shape is suspended; `preview` stays built and tested so restoring that
  * shape is a spec change only.
  *
+ * Beside them it builds `printedContext`, the three bold-label fields
+ * AskUserQuestion-Shape.md § Finding resolution prints before the call —
+ * `**Issue:** #N`, `**Criterion:** <criterion>`, `**Detail:** <clause>` —
+ * so the transcript record follows the template rather than a hand-written
+ * heading (#4409). The detail is one clause; none given is `not stated`.
+ *
  * Each form has its own budget (#4396). Claude Code cuts the `question` text
  * at 2,000 characters and silently drops the rest, while the field scrolls
  * rather than clipping by height, so the whole questionText — sentence,
@@ -34,10 +40,10 @@
  * alone. `condensed` and `description` follow questionText, the active shape;
  * `previewCondensed` and `previewDescription` follow preview.
  *
- *   node .claude/scripts/shared/lib/change-preview.js --issue N --criterion-file <path> \
+ *   node .claude/scripts/shared/lib/change-preview.js --issue N --criterion-file <path> [--detail-file <path>] \
  *     --summary-file <path> --before-file <path> --after-file <path> --scratch-dir <dir> [--budget N]
  *
- * prints `{ ok, questionText, preview, description, previewDescription, scratchPath, condensed, previewCondensed, lines }`, or
+ * prints `{ ok, printedContext, questionText, preview, description, previewDescription, scratchPath, condensed, previewCondensed, lines }`, or
  * `{ ok: false, error: { code, message } }`. Exit 0 / 1.
  *
  * The scratch directory is refused when it lies inside the repository root: a
@@ -95,6 +101,8 @@ const BEFORE_WIDTH = 120;
 /** Heading over BEFORE's one clipped line when the change is over budget (#3909). */
 const CLIPPED_HEADING = 'BEFORE (clipped)';
 const ABSENT = '(section absent)';
+/** A printed field with no honest one-clause answer (AskUserQuestion-Shape.md § Templates). */
+const NOT_STATED = 'not stated';
 /** The accepting option's description when its form shows the whole change. */
 const SHOWN = 'Apply the change shown';
 /**
@@ -196,6 +204,22 @@ function checkCriterion(criterion) {
 }
 
 /**
+ * Validate the finding's detail for the `**Detail:**` field: one clause, so
+ * one line, as checkSummary() holds the summary to its two lines (#4409).
+ * Absent or blank is allowed and prints `not stated`.
+ *
+ * @param {*} detail
+ * @returns {{ detail: string } | { error: object }}
+ */
+function checkDetail(detail) {
+  const text = normalize(detail).trim();
+  if (text.includes('\n')) {
+    return { error: fail('DETAIL_NOT_ONE_CLAUSE', 'The detail must be one clause on one line: it is printed as the one-line Detail field.') };
+  }
+  return { detail: text };
+}
+
+/**
  * Over the budget: the summary, then BEFORE as exactly one clipped line under
  * CLIPPED_HEADING, then AFTER clipped with a `… (+N more lines)` marker when
  * it overflows. A blank line follows the summary and precedes AFTER, as in
@@ -277,6 +301,22 @@ function clippedQuestion(sentence, summary, before, after) {
   return { text: `${text}${ending(remaining)}` };
 }
 
+/**
+ * The Finding-resolution fields printed before the call
+ * (AskUserQuestion-Shape.md § Finding resolution): `**Issue:** #N`, then
+ * `**Criterion:** <criterion>`, then `**Detail:** <clause>`, one line each,
+ * in the template's order. A missing or blank detail is `not stated`, never
+ * an inferred clause (#4409).
+ *
+ * @param {number} issue
+ * @param {string} criterion - trimmed, one line
+ * @param {string} detail - trimmed, one line; '' when none was given
+ * @returns {string}
+ */
+function printedFields(issue, criterion, detail) {
+  return [`**Issue:** #${issue}`, `**Criterion:** ${criterion}`, `**Detail:** ${detail === '' ? NOT_STATED : detail}`].join('\n');
+}
+
 function fail(code, message) {
   return { ok: false, error: { code, message } };
 }
@@ -287,6 +327,7 @@ function fail(code, message) {
  * @param {object} input
  * @param {number} input.issue - the issue the change is for (names the scratch file and the question sentence)
  * @param {string} input.criterion - the criterion's human-readable question, one line; required
+ * @param {string} [input.detail] - the finding's detail, one clause; absent or blank prints `not stated`
  * @param {string} input.summary - two lines, `Changes: <clause>` then `Effect: <clause>`; required
  * @param {string} input.before - text replaced, verbatim; '' when the section is absent
  * @param {string} input.after - text that would be written
@@ -295,8 +336,9 @@ function fail(code, message) {
  * @param {string} [input.repoRoot] - defaults to the git root above the cwd
  * @param {object} [input.fs] - injectable `{ writeFileSync, existsSync }`
  * @param {Function} [input.random] - injectable suffix generator
- * @returns {{ ok: true, questionText: string, preview: string, description: string, previewDescription: string, scratchPath: ?string, condensed: boolean, previewCondensed: boolean, lines: number }
+ * @returns {{ ok: true, printedContext: string, questionText: string, preview: string, description: string, previewDescription: string, scratchPath: ?string, condensed: boolean, previewCondensed: boolean, lines: number }
  *   | { ok: false, error: { code: string, message: string } }}
+ *   printedContext is the three Finding-resolution fields, one line each.
  *   questionText is the question sentence, a blank line, the change whole or
  *   clipped to QUESTION_CHAR_BUDGET characters, then a trailing blank line;
  *   condensed and description say whether it is clipped. preview is the
@@ -326,6 +368,9 @@ function buildChangePreview(input = {}) {
   const named = checkCriterion(input.criterion);
   if (named.error) return named.error;
   const sentence = questionSentence(issue, named.criterion);
+  const detailed = checkDetail(input.detail);
+  if (detailed.error) return detailed.error;
+  const printedContext = printedFields(issue, named.criterion, detailed.detail);
   const before = normalize(input.before);
   const after = normalize(input.after);
   const whole = fullPreview(summary, before, after);
@@ -335,7 +380,7 @@ function buildChangePreview(input = {}) {
   const condensed = wholeQuestion.length > QUESTION_CHAR_BUDGET;
   const previewCondensed = wholeLines > budget;
   if (!condensed && !previewCondensed) {
-    return { ok: true, questionText: wholeQuestion, preview: whole, description: SHOWN, previewDescription: SHOWN, scratchPath: null, condensed: false, previewCondensed: false, lines: wholeLines };
+    return { ok: true, printedContext, questionText: wholeQuestion, preview: whole, description: SHOWN, previewDescription: SHOWN, scratchPath: null, condensed: false, previewCondensed: false, lines: wholeLines };
   }
   const question = condensed ? clippedQuestion(sentence, summary, before, after) : { text: wholeQuestion };
   if (question.error) return question.error;
@@ -356,6 +401,7 @@ function buildChangePreview(input = {}) {
   const clippedDescription = `Change clipped — complete change in ${scratchPath}`;
   return {
     ok: true,
+    printedContext,
     questionText: question.text,
     preview,
     description: condensed ? clippedDescription : SHOWN,
@@ -370,6 +416,7 @@ function buildChangePreview(input = {}) {
 const FLAGS = {
   '--issue': 'issue',
   '--criterion-file': 'criterionFile',
+  '--detail-file': 'detailFile',
   '--summary-file': 'summaryFile',
   '--before-file': 'beforeFile',
   '--after-file': 'afterFile',
@@ -401,6 +448,7 @@ function parseArgs(argv) {
  * buildChangePreview() result, or `{ ok: false, error: { code, message } }`
  * with code INVALID_ARGS, FILE_UNREADABLE, INVALID_ISSUE, INVALID_BUDGET,
  * SUMMARY_REQUIRED, INVALID_SUMMARY, CRITERION_REQUIRED, INVALID_CRITERION,
+ * DETAIL_NOT_ONE_CLAUSE,
  * QUESTION_TOO_LONG, SCRATCH_IN_REPO, SCRATCH_DIR_REQUIRED, SCRATCH_UNWRITABLE or INTERNAL (an
  * unexpected throw).
  *
@@ -437,9 +485,13 @@ function run(argv, emit) {
   // quote in it would break a shell-quoted argument (#4372).
   const criterion = args.criterionFile ? read(args.criterionFile) : { text: undefined };
   if (criterion.error) return emit(criterion.error);
+  // No --detail-file is a finding with no detail: printed as `not stated`.
+  const detail = args.detailFile ? read(args.detailFile) : { text: undefined };
+  if (detail.error) return emit(detail.error);
   return emit(buildChangePreview({
     issue: args.issue,
     criterion: criterion.text,
+    detail: detail.text,
     summary: summary.text,
     before: before.text,
     after: after.text,

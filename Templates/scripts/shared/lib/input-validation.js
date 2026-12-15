@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.130.0
+ * @framework-script 0.131.0
  * @description Input validation utilities to prevent command injection, path traversal, and ReDoS from externally-sourced inputs. Exports validateIssueNumber(), validateBranchName(), validatePath(), and related guards. Used by all preamble scripts accepting user input.
  * @checksum sha256:placeholder
  *
@@ -13,6 +13,7 @@
  */
 
 const path = require('path');
+const fs = require('fs');
 
 // Shell metacharacters that enable command injection. Includes \n and \r:
 // an embedded newline acts as a command separator when a "validated" value is
@@ -256,6 +257,15 @@ function validateVersion(version) {
   return version;
 }
 
+// Whether `target` lies outside directory `dir`. path.relative, not a
+// `dir + sep` prefix check (#3770): a filesystem root keeps its trailing
+// separator, so the prefix became 'C:\\\\' or '//' and every child was rejected.
+// On win32 path.relative also compares case-insensitively.
+function escapes(dir, target) {
+  const rel = path.relative(dir, target);
+  return rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel);
+}
+
 /**
  * Validate a file path stays within a base directory (prevents traversal).
  * @param {string} base - Base directory (must be absolute)
@@ -265,15 +275,215 @@ function validateVersion(version) {
  */
 function safePath(base, userPath) {
   const resolved = path.resolve(base, userPath);
-  const normalizedBase = path.resolve(base);
-  // path.relative, not a `base + sep` prefix check (#3770): a filesystem root
-  // keeps its trailing separator, so the prefix became 'C:\\\\' or '//' and every
-  // child was rejected. On win32 path.relative also compares case-insensitively.
-  const rel = path.relative(normalizedBase, resolved);
-  if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+  if (escapes(path.resolve(base), resolved)) {
     throw new Error(`Path traversal detected: ${String(userPath).substring(0, 60)} escapes ${base}`);
   }
   return resolved;
+}
+
+// realpath codes that mean the path, or a component of it, does not exist yet.
+const MISSING_PATH_CODES = new Set(['ENOENT', 'ENOTDIR']);
+// Linux MAXSYMLINKS: the most links the kernel itself follows in one lookup.
+const SYMLINK_HOP_LIMIT = 40;
+
+/**
+ * The real path a write to `p` would land on, for a path that may not exist
+ * yet (#4466). An existing path is fs.realpathSync's answer. A missing one is
+ * its real parent joined with its name, except that a dangling symlink is
+ * followed to its target, which is resolved the same way: a chain of dangling
+ * links is judged on its final target, not on the first link's text.
+ * Only ENOENT and ENOTDIR mean "missing": any other realpath error (EACCES,
+ * ELOOP) throws, and following more than SYMLINK_HOP_LIMIT dangling links
+ * throws as a symlink loop.
+ * @param {string} p - Absolute path
+ * @param {number} [hops=0] - Dangling links followed so far
+ * @returns {string} Real path of `p`, or of the file a write to `p` would create
+ * @throws {Error} On a symlink loop or a realpath error other than a missing path
+ */
+function resolveWriteTarget(p, hops = 0) {
+  try { return fs.realpathSync(p); } catch (e) {
+    if (e.code === 'ELOOP') throw new Error(`Path resolves through a symlink loop: ${p}`);
+    if (!MISSING_PATH_CODES.has(e.code)) throw e;
+  }
+  const parent = path.dirname(p);
+  if (parent === p) return p;
+  const realParent = resolveWriteTarget(parent, hops);
+  const here = path.join(realParent, path.basename(p));
+  let link = null;
+  try { link = fs.readlinkSync(here); } catch (e) {
+    // EINVAL: `here` exists but is not a link; ENOENT/ENOTDIR: it is missing.
+    if (e.code !== 'EINVAL' && !MISSING_PATH_CODES.has(e.code)) throw e;
+  }
+  if (link === null) return here;
+  if (hops >= SYMLINK_HOP_LIMIT) throw new Error(`Path resolves through a symlink loop: ${p}`);
+  return resolveWriteTarget(path.resolve(realParent, link), hops + 1);
+}
+
+/**
+ * safePath plus symlink containment (#4463): safePath is lexical, so a symlink
+ * inside the base that points outside passed it and the read or write that
+ * followed went through the link. This resolves the real path a read or write
+ * would reach (resolveWriteTarget: for a file not yet created, its real parent
+ * joined with its name, a dangling link chain followed to its final target,
+ * #4466) and requires it to stay inside the real base. A symlink whose target
+ * is still inside the base is allowed. Returns the lexical resolved path, as
+ * safePath does.
+ * @param {string} base - Base directory (must be absolute)
+ * @param {string} userPath - User-provided path (relative or absolute)
+ * @returns {string} Resolved, validated absolute path
+ * @throws {Error} If the path escapes the base lexically or through a symlink,
+ *   resolves through a symlink loop, or hits a realpath error other than
+ *   ENOENT/ENOTDIR
+ */
+function safeRealPath(base, userPath) {
+  return checkedTarget(base, userPath).resolved;
+}
+
+/**
+ * safeRealPath's check, returning both the lexical path and the real target
+ * it checked (#4468), so a caller opens the very target that was checked
+ * rather than resolving the path a second time — a link swapped in between
+ * two resolutions would be opened unchecked.
+ * @returns {{resolved: string, target: string}} target equals resolved when
+ *   the base does not exist (it holds no links)
+ */
+function checkedTarget(base, userPath) {
+  const resolved = safePath(base, userPath);
+  let realBase;
+  try { realBase = fs.realpathSync(base); } catch (e) {
+    // A missing base holds no links, so the lexical check suffices.
+    if (MISSING_PATH_CODES.has(e.code)) return { resolved, target: resolved };
+    throw e;
+  }
+  const target = resolveWriteTarget(resolved);
+  if (escapes(realBase, target)) {
+    throw new Error(`Path escapes ${base} through a symlink: ${String(userPath).substring(0, 60)}`);
+  }
+  return { resolved, target };
+}
+
+/**
+ * Throw unless the object `fd` holds is the one at `filePath`'s real path, and
+ * that real path is inside the real base (#4468) — the check openVerified in
+ * local-server.js makes (#4098). dev and ino are compared as BigInt, so a
+ * Windows file index compares exactly.
+ * @param {string} base - Base directory
+ * @param {string} filePath - Absolute path that was opened
+ * @param {number} fd - Descriptor opened from filePath
+ * @param {string} userPath - The caller's path, for the message
+ * @throws {Error} If the path now resolves outside the base or to another object
+ */
+function verifyOpenedInside(base, filePath, fd, userPath) {
+  const refuse = (cause) => new Error(`Path escaped ${base} after it was opened: ${String(userPath).substring(0, 60)}${cause ? ` (${cause})` : ''}`);
+  const held = fs.fstatSync(fd, { bigint: true });
+  let real, atReal;
+  try {
+    real = fs.realpathSync(filePath);
+    atReal = fs.statSync(real, { bigint: true });
+  } catch (e) {
+    // Vanished or unresolvable between the open and the verify: refused, its cause named.
+    throw refuse(e.code || e.message);
+  }
+  if (escapes(fs.realpathSync(base), real)) throw refuse();
+  if (atReal.dev !== held.dev || atReal.ino !== held.ino) throw refuse();
+}
+
+function closeQuietly(fd) {
+  try { fs.closeSync(fd); } catch (_e) { /* already closed */ }
+}
+
+/**
+ * Open the real target checkedTarget returned — the one containment was
+ * checked on, never a second resolution — without following a link at its
+ * last component (#4468): a link that appears there after the check makes the
+ * open fail rather than reach (or, with O_CREAT, create) the object it points
+ * to. Where there is no O_NOFOLLOW (Windows) a link there is refused by lstat
+ * first, as hook-heartbeat.js does — a narrower window, not none.
+ * @param {string} target - Real path to open
+ * @param {number} flags - open(2) flags, O_NOFOLLOW added here
+ * @param {string} userPath - The caller's path, for the message
+ * @param {number} [noFollow] - Test seam: the O_NOFOLLOW value to use (0 = absent)
+ * @returns {number} Descriptor
+ */
+function openNoFollow(target, flags, userPath, noFollow = fs.constants.O_NOFOLLOW || 0) {
+  const becameLink = () => new Error(`Path became a symlink before it was opened: ${String(userPath).substring(0, 60)}`);
+  if (!noFollow) {
+    let isLink = false;
+    try { isLink = fs.lstatSync(target).isSymbolicLink(); } catch (e) { if (!MISSING_PATH_CODES.has(e.code)) throw e; }
+    if (isLink) throw becameLink();
+  }
+  try { return fs.openSync(target, flags | noFollow, 0o666); } catch (e) {
+    if (e.code === 'ELOOP') throw becameLink();
+    throw e;
+  }
+}
+
+/**
+ * Read a file contained in `base` through a descriptor proven inside it
+ * (#4468). safeRealPath alone is check-then-act: an entry swapped for an
+ * escaping link after the check is followed by a later read by path. This
+ * checks, opens the checked real target without following a link at its last
+ * component (openNoFollow, so a link swapped in before the open is never
+ * opened), then verifies the descriptor (verifyOpenedInside) and reads only
+ * from it. A missing file rethrows the open's ENOENT unchanged.
+ * @param {string} base - Base directory (must be absolute)
+ * @param {string} userPath - User-provided path (relative or absolute)
+ * @param {object} [opts]
+ * @param {string} [opts.encoding='utf8']
+ * @param {Function} [opts._beforeOpen] - Test seam run between the check and the open
+ * @param {Function} [opts._afterOpen] - Test seam run between the open and the verify
+ * @param {number} [opts._noFollow] - Test seam: the O_NOFOLLOW value (0 = the Windows branch)
+ * @returns {string} File content
+ * @throws {Error} As safeRealPath, the open's own error, on a link at the
+ *   last component, or on a failed verify
+ */
+function readFileContained(base, userPath, opts = {}) {
+  const { target } = checkedTarget(base, userPath);
+  if (typeof opts._beforeOpen === 'function') opts._beforeOpen();
+  const fd = openNoFollow(target, fs.constants.O_RDONLY, userPath, opts._noFollow);
+  try {
+    if (typeof opts._afterOpen === 'function') opts._afterOpen();
+    verifyOpenedInside(base, target, fd, userPath);
+    return fs.readFileSync(fd, opts.encoding === undefined ? 'utf8' : opts.encoding);
+  } finally {
+    closeQuietly(fd);
+  }
+}
+
+/**
+ * Write a file contained in `base` through a descriptor proven inside it
+ * (#4468). Opens the real target safeRealPath checked, not the lexical path,
+ * without truncating and without following a link at its last component
+ * (O_WRONLY | O_CREAT | O_NOFOLLOW): a link that appears there after the
+ * check makes the open fail instead of creating the file where the link
+ * points, while a write through an in-root link still reaches its in-root
+ * target (openNoFollow; on Windows an lstat check, a narrower window, not
+ * none). It then verifies the descriptor (verifyOpenedInside) and only then
+ * truncates and writes through it, so a refused write changes no file's
+ * content. A directory above the last component swapped for a link before the
+ * open is not closed here: Node has no directory-relative open.
+ * @param {string} base - Base directory (must be absolute)
+ * @param {string} userPath - User-provided path (relative or absolute)
+ * @param {string|Buffer} data
+ * @param {object} [opts]
+ * @param {Function} [opts._beforeOpen] - Test seam run between the check and the open
+ * @param {Function} [opts._afterOpen] - Test seam run between the open and the verify
+ * @param {number} [opts._noFollow] - Test seam: the O_NOFOLLOW value (0 = the Windows branch)
+ * @throws {Error} As safeRealPath, the open's own error, on a link at the
+ *   last component, or on a failed verify
+ */
+function writeFileContained(base, userPath, data, opts = {}) {
+  const { target } = checkedTarget(base, userPath);
+  if (typeof opts._beforeOpen === 'function') opts._beforeOpen();
+  const fd = openNoFollow(target, fs.constants.O_WRONLY | fs.constants.O_CREAT, userPath, opts._noFollow);
+  try {
+    if (typeof opts._afterOpen === 'function') opts._afterOpen();
+    verifyOpenedInside(base, target, fd, userPath);
+    fs.ftruncateSync(fd, 0);
+    fs.writeFileSync(fd, data);
+  } finally {
+    closeQuietly(fd);
+  }
 }
 
 // Reserved DOS device names (#3772), including COM/LPT with a superscript digit
@@ -490,6 +700,9 @@ module.exports = {
   validateNpmPackageName,
   validateVersion,
   safePath,
+  safeRealPath,
+  readFileContained,
+  writeFileContained,
   validateFilename,
   safeRegex,
   escapeRegExp,

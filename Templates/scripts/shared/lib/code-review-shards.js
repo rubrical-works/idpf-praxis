@@ -1,7 +1,7 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.130.0
- * @description The /code-review reviewer split (#3167). Exports partitionQueue(), mergeShardResults() and validateShardResult(): shard the Step 4 queue for at most N reviewer Agents, then validate and merge their results with the parent assigning every --diff tag. Under --refactor (#3797) the briefs carry the refactor criteria and wideScanCandidates() lists the merged findings the parent scans all files for.
+ * @framework-script 0.131.0
+ * @description The /code-review reviewer split (#3167). Exports partitionQueue(), shardReport(), mergeShardResults() and validateShardResult(): shard the Step 4 queue for at most N reviewer Agents, each shard held to SHARD_LINE_CAP lines where a split can do it and every shard still over it reported before spawning (#4323), then validate and merge their results with the parent assigning every --diff tag. Under --refactor (#3797) the briefs carry the refactor criteria and wideScanCandidates() lists the merged findings the parent scans all files for.
  * @checksum sha256:placeholder
  *
  * This script is provided by the framework and may be updated.
@@ -59,10 +59,38 @@ function validateShardResult(result) {
 const toEntry = (f) => (typeof f === 'string' ? { path: f, lines: 1 } : { path: f.path, lines: Math.max(1, f.lines || 1) });
 
 /**
+ * The measured shard size (#3513): the most reviewable lines one shard
+ * reviewer is given. partitionQueue() splits a directory group over it, and
+ * shardReport() names every shard still over it (#4323).
+ */
+const SHARD_LINE_CAP = 5000;
+
+const weightOf = (g) => g.reduce((sum, e) => sum + e.lines, 0);
+
+/** Halve a multi-file group by line count: heaviest file first onto the lighter side. */
+function halve(group) {
+  const left = [];
+  const right = [];
+  let l = 0;
+  let r = 0;
+  const sorted = [...group].sort((a, b) => b.lines - a.lines || a.path.localeCompare(b.path));
+  for (const e of sorted) {
+    if (l <= r) { left.push(e); l += e.lines; } else { right.push(e); r += e.lines; }
+  }
+  return [left, right];
+}
+
+/**
  * Split the queue into at most `n` non-empty shards, each file in exactly one.
  * Files are grouped by directory and the groups placed largest-first on the
- * lightest shard, by line count. When there are fewer directories than `n`,
- * the heaviest groups are split file by file so every reviewer gets work.
+ * lightest shard, by line count. A group over SHARD_LINE_CAP lines is halved
+ * into pieces of at most SHARD_LINE_CAP before placement, and a piece of such
+ * a group that would push the lightest shard over the cap is halved again
+ * (#4323); a group at or under the cap stays whole. When there are fewer
+ * groups than `n`, the heaviest groups are split file by file so every
+ * reviewer gets work. A single file is never split, and when the pieces
+ * cannot fit under the cap in `n` shards they still go on the lightest shard:
+ * shardReport() names any shard left over the cap.
  *
  * @param {Array<string|{path:string,lines?:number}>} files
  * @param {number} n positive integer — the --agents cap
@@ -81,30 +109,99 @@ function partitionQueue(files, n) {
     if (!byDir.has(dir)) byDir.set(dir, []);
     byDir.get(dir).push(e);
   }
-  let groups = [...byDir.values()];
-  const weight = (g) => g.reduce((sum, e) => sum + e.lines, 0);
+  // A piece of a group over the cap may be halved again during placement; a
+  // group at or under the cap never is.
+  const splittable = new Set();
+  let groups = [];
+  const pending = [...byDir.values()];
+  while (pending.length > 0) {
+    const g = pending.pop();
+    const oversized = weightOf(g) > SHARD_LINE_CAP && g.length > 1;
+    if (!oversized) { groups.push(g); continue; }
+    for (const piece of halve(g)) {
+      splittable.add(piece);
+      pending.push(piece);
+    }
+  }
   const target = Math.min(n, entries.length);
 
   // Fewer groups than reviewers: split the heaviest multi-file group in half.
   while (groups.length < target) {
-    groups.sort((a, b) => weight(b) - weight(a));
+    groups.sort((a, b) => weightOf(b) - weightOf(a));
     const idx = groups.findIndex((g) => g.length > 1);
     if (idx < 0) break;
-    const g = [...groups[idx]].sort((a, b) => b.lines - a.lines);
-    const left = [];
-    const right = [];
-    for (const e of g) (weight(left) <= weight(right) ? left : right).push(e);
-    groups.splice(idx, 1, left, right);
+    const pieces = halve(groups[idx]);
+    if (splittable.has(groups[idx])) pieces.forEach((p) => splittable.add(p));
+    groups.splice(idx, 1, ...pieces);
   }
 
-  groups.sort((a, b) => weight(b) - weight(a) || a[0].path.localeCompare(b[0].path));
+  const order = (a, b) => weightOf(b) - weightOf(a) || a[0].path.localeCompare(b[0].path);
+  groups.sort(order);
   const shards = Array.from({ length: target }, () => ({ files: [], load: 0 }));
-  for (const g of groups) {
+  while (groups.length > 0) {
+    const g = groups.shift();
     const lightest = shards.reduce((min, s) => (s.load < min.load ? s : min), shards[0]);
+    if (lightest.load + weightOf(g) > SHARD_LINE_CAP && g.length > 1 && splittable.has(g)) {
+      const pieces = halve(g);
+      pieces.forEach((p) => splittable.add(p));
+      groups.push(...pieces);
+      groups.sort(order);
+      continue;
+    }
     lightest.files.push(...g.map((e) => e.path));
-    lightest.load += weight(g);
+    lightest.load += weightOf(g);
   }
   return shards.map((s) => s.files).filter((s) => s.length > 0);
+}
+
+/**
+ * What partitionQueue(files, n) returns, with each shard's line total and the
+ * shards over SHARD_LINE_CAP (#4323) — for the parent to report before it
+ * spawns a reviewer. A shard of one file over the cap is `unbounded`: no
+ * --agents value splits a single file. `agents` is the smallest --agents value
+ * at or above `n` that leaves every shard at or under the cap or holding a
+ * single file; `message` states each oversized shard and that value, or is
+ * null when no shard is over the cap.
+ *
+ * @param {Array<string|{path:string,lines?:number}>} files — as partitionQueue() takes them
+ * @param {number} n positive integer — the --agents cap
+ * @returns {{cap: number, shards: Array<{files: string[], lines: number}>,
+ *   oversized: Array<{shard: number, lines: number, files: string[], unbounded: boolean}>,
+ *   agents: number, message: string|null}}
+ */
+function shardReport(files, n) {
+  const lines = new Map((files || []).map(toEntry).map((e) => [e.path, e.lines]));
+  const measure = (k) => partitionQueue(files, k).map((s) => ({
+    files: s,
+    lines: s.reduce((sum, p) => sum + lines.get(p), 0),
+  }));
+  const over = (shards) => shards
+    .map((s, shard) => ({ shard, lines: s.lines, files: s.files, unbounded: s.files.length === 1 }))
+    .filter((s) => s.lines > SHARD_LINE_CAP);
+
+  const shards = measure(n);
+  const oversized = over(shards);
+  let agents = n;
+  if (oversized.some((o) => !o.unbounded)) {
+    // Each file over the cap needs a shard of its own and the rest fill shards
+    // of at most the cap, so no smaller value can bound them; lines.size
+    // shards hold one file each, so the search always ends.
+    const big = [...lines.values()].filter((l) => l > SHARD_LINE_CAP);
+    const rest = [...lines.values()].reduce((sum, l) => sum + l, 0) - big.reduce((sum, l) => sum + l, 0);
+    const floor = big.length + Math.ceil(rest / SHARD_LINE_CAP);
+    for (agents = Math.max(n + 1, floor); agents < lines.size; agents++) {
+      if (over(measure(agents)).every((o) => o.unbounded)) break;
+    }
+  }
+
+  let message = null;
+  if (oversized.length > 0) {
+    const fmt = (x) => x.toLocaleString('en-US');
+    const out = oversized.map((o) => `Shard ${o.shard + 1}/${shards.length} (${o.files.join(', ')}): ${fmt(o.lines)} lines, over the ${fmt(SHARD_LINE_CAP)}-line shard size${o.unbounded ? ' — a single file; no --agents value splits a single file' : ''}.`);
+    if (agents > n) out.push(`--agents ${agents} bounds every shard that is not a single file to ${fmt(SHARD_LINE_CAP)} lines.`);
+    message = out.join('\n');
+  }
+  return { cap: SHARD_LINE_CAP, shards, oversized, agents, message };
 }
 
 function lineCountOf(file, options, cache) {
@@ -342,7 +439,9 @@ module.exports = {
   refactorCriteriaText,
   wideScanCandidates,
   SCHEMA_PATH,
+  SHARD_LINE_CAP,
   partitionQueue,
+  shardReport,
   mergeShardResults,
   validateShardResult,
   buildShardRequest,

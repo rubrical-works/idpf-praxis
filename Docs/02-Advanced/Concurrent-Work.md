@@ -1,6 +1,6 @@
 # Concurrent Work Within One Epic
 
-**Version:** v0.130.0
+**Version:** v0.131.0
 **Topic:** How `/work --concurrent` runs several sub-issues of one epic or branch tracker at the same time without giving up the gates, the attribution or the audit trail a sequential run leaves behind.
 
 ---
@@ -94,7 +94,7 @@ Each suite in `testing.suites[]` carries a `concurrency` field, written by `/cha
 - `exclusive` suites — browser-bound, port-bound, host-bound — are **deferred**: the parent runs each once, serially, on the tracker branch after the group's merge-back and worktree teardown, scoped to the union of the group's changed files including regenerated paths. They are never skipped.
 - `manual-only` suites are in neither set and are named as declared-but-not-run.
 
-A suite can also declare `worktreeExclude` — the argument that keeps its runner out of `.tmp-wt-*` directories, such as Jest's `--testPathIgnorePatterns=<rootDir>/.tmp-wt-`. The framework appends it to the suite's whole-tree runs started from the project root (the Step 4f sweep, the post-merge pass, the deferred-suites run and the pre-push full run), never to a run narrowed to named files or to a member's run inside its own worktree; the next section explains why it matters. An invalid `concurrency` value is reported as invalid and never defaulted to `parallel`.
+A suite can also declare `worktreeExclude` — the argument that keeps its runner out of `.tmp-wt-*` directories. The framework appends it to the suite's whole-tree runs started from the project root (the Step 4f sweep, the post-merge pass, the deferred-suites run and the pre-push full run), never to a run narrowed to named files or to a member's run inside its own worktree; the next section explains why it matters. The argument form suits a runner with no config-level exclusion. For Jest, put the pattern in `jest.config.js` instead (shown below): a CLI `--testPathIgnorePatterns` replaces the config list rather than adding to it, so appending one drops every other pattern the config names. A suite whose runner config already excludes `.tmp-wt-*`, or whose command runs an explicit list of files, declares `worktreeExcludeInConfig` instead — a note naming where the exclusion lives, such as `jest.config.js testPathIgnorePatterns`. It counts as excluded, and nothing is appended to its commands. An invalid `concurrency` value is reported as invalid and never defaulted to `parallel`.
 
 ---
 
@@ -102,7 +102,7 @@ A suite can also declare `worktreeExclude` — the argument that keeps its runne
 
 Framework worktrees are created under the project root as `.tmp-wt-<name>` (branch `wt/<name>`), with the hub links recreated inside them by the `WorktreeCreate` hook so framework scripts resolve. That placement has one consequence you need to know about: **a test or lint run you start from the root during a concurrent run collects the worktree files too**, unless that runner ignores `.tmp-wt-*`.
 
-The framework's own root runs — the deferred suites, the post-merge pass and Step 4f — come after teardown of the group's merged worktrees, but none of them waits for every worktree to go away: one may still be live then, kept from a halt or, on the rolling schedule, a sibling still running. Each live `.tmp-wt-*` path is named, and a suite that declares `worktreeExclude` (see Test Execution above) leaves it out of the run, which reports the path as excluded. A suite that declares none gets nothing added, the path is reported as possibly collected with the suite to declare it for, and the run warns before the first member starts for each such suite. In that case a failure is blamed on a member only when the runner's summary (Jest, or `node --test`'s spec reporter) accounts for the whole failure with failing tests located under that member's live worktree; anything else stays the tracker's failure. Your own runs from the root, during a run, need the runner told too. Worked examples:
+The framework's own root runs — the deferred suites, the post-merge pass and Step 4f — come after teardown of the group's merged worktrees, but none of them waits for every worktree to go away: one may still be live then, kept from a halt or, on the rolling schedule, a sibling still running. Each live `.tmp-wt-*` path is named, and a suite that declares `worktreeExclude` or `worktreeExcludeInConfig` (see Test Execution above) leaves it out of the run, which reports the path as excluded. A suite that declares neither gets nothing added, the path is reported as possibly collected with the suite to declare it for, and the run warns before the first member starts for each such suite. In that case a failure is blamed on a member only when the runner's summary (Jest, or `node --test`'s spec reporter) accounts for the whole failure with failing tests located under that member's live worktree; anything else stays the tracker's failure. Your own runs from the root, during a run, need the runner told too. Worked examples:
 
 **Jest** — add the pattern to *both* lists, and anchor it:
 

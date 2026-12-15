@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.130.0
+ * @framework-script 0.131.0
  * @description Validate a framework subagent's returned result against its role's schema before the parent uses it (#3499)
  *
  * The role contract (`Reference/Agent-Architecture.md` § Role Contract,
@@ -13,6 +13,8 @@
  *   idpf-issue-reviewer → .claude/metadata/issue-reviewer-result-schema.json
  *   idpf-diff-reviewer  → .claude/skills/diff-review/output-schema.json
  *   idpf-code-reviewer  → .claude/scripts/shared/lib/code-review-findings-schema.json
+ *   idpf-uml-verifier   → .claude/metadata/uml-verifier-result-schema.json
+ *   idpf-mockup-generator → .claude/metadata/mockup-generator-result-schema.json
  *
  * A reply that is empty, not JSON, invalid against the schema, or the result
  * of an errored Agent call is that instance's error — `ok: false`, with the
@@ -24,6 +26,10 @@
  * `.claude/skills/diff-review/review-criteria.json` exactly once. JSON Schema
  * cannot read that file, so the ids are checked here at run time (#4150): an
  * id missed, repeated or unknown to the file is that instance's error.
+ *
+ * The `validate` CLI also stages a valid implementer result's self-check
+ * layer for the run's `### Verification layers` record (#4410), so no
+ * separate step the parent could skip records it.
  *
  * Runtime dependencies: Node built-ins and `ajv` (declared in
  * framework-manifest.json runtimeNpmDependencies).
@@ -40,6 +46,8 @@ const ROLE_SCHEMAS = Object.freeze({
   'idpf-issue-reviewer': '.claude/metadata/issue-reviewer-result-schema.json',
   'idpf-diff-reviewer': '.claude/skills/diff-review/output-schema.json',
   'idpf-code-reviewer': '.claude/scripts/shared/lib/code-review-findings-schema.json',
+  'idpf-uml-verifier': '.claude/metadata/uml-verifier-result-schema.json',
+  'idpf-mockup-generator': '.claude/metadata/mockup-generator-result-schema.json',
 });
 
 const compiled = new Map();
@@ -200,21 +208,58 @@ function isProjectScratch(file, root) {
 }
 
 /**
- * CLI: `validate --role <role> --file <.tmp- file at the root>` — the parent's
- * check on a result an instance wrote (#3502). A missing file is an empty result.
+ * Stage a validated idpf-implementer result's self-check layer (#4410) in the
+ * issue's `.tmp-gate-<N>-layers.json`, through merge-back-gate.js
+ * stageSelfCheckLayer — the path `record-layer --member-result` takes. That
+ * module ships with the GitHub workflow only (constants.js gates it), so a
+ * load failure is reported as `layerRecordWarning`, never dropped. A result
+ * file named for another issue stages nothing and is reported.
+ *
+ * @returns {{layerRecord: object} | {layerRecordWarning: string}}
  */
-function cli(argv, root = process.cwd()) {
+function stageSelfCheck({ root, file, result, workRoot, seams = {} }) {
+  const named = /^\.tmp-gate-(\d+)-member\.json$/.exec(path.basename(file));
+  if (named && Number(named[1]) !== result.issue) {
+    return { layerRecordWarning: `${file} names #${named[1]} but the result is #${result.issue}: the self-check layer was not staged` };
+  }
+  let gate;
+  try {
+    gate = (seams.loadGate || (() => require('./merge-back-gate.js')))();
+  } catch (e) {
+    return { layerRecordWarning: `the self-check layer was not staged: merge-back-gate.js could not be loaded (${e.code || e.message})` };
+  }
+  try {
+    const staged = gate.stageSelfCheckLayer({ root, issue: result.issue, selfCheck: result.selfCheck, workRoot: workRoot === undefined ? result.issue : Number(workRoot), sessionPid: seams.sessionPid });
+    const { warning, ...layerRecord } = staged;
+    return { layerRecord, ...(warning ? { layerRecordWarning: warning } : {}) };
+  } catch (e) {
+    return { layerRecordWarning: `the self-check layer was not staged: ${e.message}` };
+  }
+}
+
+/**
+ * CLI: `validate --role <role> --file <.tmp- file at the root> [--work-root N]`
+ * — the parent's check on a result an instance wrote (#3502). A missing file
+ * is an empty result. A valid idpf-implementer result also stages its
+ * self-check layer (#4410), stamped with the /work invocation of `--work-root`
+ * (the issue /work was given; default the result's own issue).
+ */
+function cli(argv, root = process.cwd(), seams = {}) {
   const [cmd, ...rest] = argv;
   const opt = (name) => { const i = rest.indexOf(name); return i === -1 ? undefined : rest[i + 1]; };
   const role = opt('--role');
   const file = opt('--file');
-  if (cmd !== 'validate' || !role || !file || !isProjectScratch(file, root)) {
-    return { ok: false, error: 'usage', errors: ['usage: subagent-result.js validate --role <role> --file <.tmp- file inside the project root>'] };
+  const workRoot = opt('--work-root');
+  const { isIssueNumber } = require('./input-validation.js');
+  if (cmd !== 'validate' || !role || !file || !isProjectScratch(file, root) || (workRoot !== undefined && !isIssueNumber(workRoot))) {
+    return { ok: false, error: 'usage', errors: ['usage: subagent-result.js validate --role <role> --file <.tmp- file inside the project root> [--work-root <issue number /work was given>]'] };
   }
   const abs = path.resolve(root, file);
   // nosemgrep: fs-exists-then-use -- existence only selects the missing-file branch; nothing is trusted on it, and a file removed in between makes the read fail (#4366 triage)
   const text = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : '';
-  return validateResult({ role, text, root, instance: file });
+  const out = validateResult({ role, text, root, instance: file });
+  if (!out.ok || role !== 'idpf-implementer') return out;
+  return { ...out, ...stageSelfCheck({ root, file, result: out.result, workRoot, seams }) };
 }
 
 if (require.main === module) {

@@ -1,5 +1,5 @@
 ---
-version: "v0.130.0"
+version: "v0.131.0"
 description: View, create, or manage this project's charter, using the IDPF framework.
 argument-hint: "[--update | --refresh [--dry-run] | --testing [--dry-run | --check] | --sweep-e2e on|off [--sweep-scope all|touched] [--dry-run] | --sweep-scope all|touched [--dry-run] | --ac-scope paired|default [--dry-run] | --register-proj | --deregister-proj <owner/name> | --list-proj] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -344,8 +344,9 @@ Analyze baseline answers for gaps/ambiguities; simple projects 0-1 follow-ups, c
 1. Write `activeDomains` array to `framework-config.json` (lowercase domain IDs: `"security"`, `"accessibility"`, `"seo"`, `"privacy"`, `"observability"`, `"i18n"`, `"api-design"`, `"performance"`, `"chaos"`, `"contract"`, `"qa"`)
 2. Report: `"Active domains: {list}. These auto-apply to /review-issue; /code-review applies them only when --with is passed."`
    **Name the commands, do not say "review commands" (#2810).** `/review-issue` reads `activeDomains` additively via `resolveAutoInclusion`; `/code-review` consults the key only inside its Step 5a `--with` path.
-**Step 4: Charter refresh** (`/charter --refresh`): Re-evaluate: compare `activeDomains` with auto-detection from the updated tech stack.
-**Step 5: Charter update** (`/charter --update`): Allow adding/removing active domains via multi-select.
+3. **Test-scaffold pointer (#4419):** run `node .claude/scripts/shared/lib/test-scaffold-pointer.js` and print its output as one line after the report (active testing domains the `test-scaffold` skill covers, only when installed on disk). No output → print nothing; never compose the line or domain list here.
+**Step 4: Charter refresh** (`/charter --refresh`): Re-evaluate: compare `activeDomains` with auto-detection from the updated tech stack. After writing any change, print the test-scaffold pointer as Step 3 item 3 does.
+**Step 5: Charter update** (`/charter --update`): Allow adding/removing active domains via multi-select. After writing, print the test-scaffold pointer as Step 3 item 3 does.
 #### Artifact Generation from Answers
 **Answer-to-Artifact Mapping:**
 | Answer | Primary Artifact |
@@ -462,6 +463,7 @@ A filled cell — `bidirectional` included — is **never prompted**. Ask one co
 **Step 5d — Report directories (#2925):** when `Construction/Reports/Daily-Logs` or `Construction/Reports/Stats` is absent, offer to create the absent ones; create them only on acceptance, each with its `.gitkeep` (`Construction/Reports/Daily-Logs/.gitkeep`, `Construction/Reports/Stats/.gitkeep`) so the empty directory can be committed (#3678), else change nothing.
 **Step 5e — Project `.npmrc` (#3016):** when the trigger in **Project `.npmrc` Offer** holds and the file is absent, make the offer; an existing file is left alone without comment.
 **Step 6:** Trigger skill and recipe suggestions. Copy new `defaultSkills` (`.claude/metadata/skill-keywords.json`) not in `projectSkills` from `{frameworkPath}/.claude/skills/`, add them additively, and report additions. If tech stack changed, trigger keyword-based skill suggestions (NEW items only).
+**Step 6a — Active domains and test-scaffold pointer (#4419):** after Step 6, re-evaluate `activeDomains` as Domain Profiling Step 4 does, then print the test-scaffold pointer as Domain Profiling Step 3 item 3 does — every refresh, changed or not (Step 6 may have installed the skill).
 **Step 7 — Commit offer (#3659):** the last refresh step — after Step 6 (§ Step 1 and § Step 2 below), before **Closing Cleanup**. List every path this run changed: CHARTER.md, each file the legacy-shape repair, the shape step or an accepted offer wrote, moved or deleted, `framework-config.json`, each skill copied into `.claude/skills/`, an accepted `.npmrc`, each `.gitkeep` Step 5d created (#3678), and the retired `domain-entities.json` deletion (**Retired File Removal**). Take the list from the paths this run wrote, never from the whole tree.
 - A run that changed nothing reports `nothing to commit` and asks nothing.
 - Otherwise **ASK USER** via `AskUserQuestion` whether to commit the listed paths as `Charter refresh`. Accept → `git add -- <paths>`, then `git commit -m "Charter refresh" -- <paths>`; never `git add -A` or `git add .`. Decline → commit nothing and list the uncommitted paths.

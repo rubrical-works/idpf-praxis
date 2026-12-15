@@ -1,7 +1,7 @@
 {
   "$schema": "./.claude/scripts/framework/manifest-schema.json",
   "name": "IDPF Framework",
-  "version": "0.130.0",
+  "version": "0.131.0",
   "description": "Interactive Development Process Frameworks for AI-assisted software development",
   "consumerCompatibility": {
     "praxisHubManager": {
@@ -523,6 +523,12 @@
           "env": "both"
         },
         {
+          "id": "uml",
+          "file": "uml.md",
+          "marker": "managed",
+          "env": "both"
+        },
+        {
           "id": "work",
           "file": "work.md",
           "marker": "managed",
@@ -612,10 +618,6 @@
           "review-state.js",
           "scope-drift-check.js",
           "select-related-tests.js",
-          "showcase-apply-decisions.js",
-          "showcase-bundle.js",
-          "showcase-resume.js",
-          "showcase-server.js",
           "stats-collect.js",
           "statusline-check.js",
           "switch-branch.js",
@@ -659,6 +661,7 @@
           "command-args.js",
           "companion-projects.js",
           "concurrency-plan.js",
+          "concurrent-orchestration-cli.js",
           "concurrent-orchestration.js",
           "create-backlog-review-gate.js",
           "cross-session-config.js",
@@ -711,6 +714,7 @@
           "merge-back-gate.js",
           "merge-driver-config.js",
           "minimize-byproducts.js",
+          "mockup-brief.js",
           "navigation-graph.js",
           "normalize-eol.js",
           "output.js",
@@ -752,11 +756,13 @@
           "subagent-fallback.js",
           "subagent-result.js",
           "test-runner.js",
+          "test-scaffold-pointer.js",
           "tmp-cleanup.js",
           "token-drift-report.js",
           "token-propagation.js",
           "token-update-mode.js",
           "topo-order.js",
+          "uml-verifier-brief.js",
           "upstream-upgrade-check.js",
           "work-conditional-sections.js",
           "work-task-definitions-schema.json",
@@ -1040,11 +1046,6 @@
           "description": "JSON schema (Draft 2020-12) for commit-checkpoint-signals.json (#2557)"
         },
         {
-          "name": "decisions-schema",
-          "source": ".claude/metadata/decisions.schema.json",
-          "description": "JSON schema (Draft 2020-12) for Living Style Guide showcase decision records (#2430, AC1.1.5)"
-        },
-        {
           "name": "design-system-init-categories",
           "source": ".claude/metadata/design-system-init-categories.json",
           "description": "Source-of-truth category enumeration for /design-system init AskUserQuestion (#2397)"
@@ -1118,6 +1119,16 @@
           "name": "issue-reviewer-result-schema",
           "source": ".claude/metadata/issue-reviewer-result-schema.json",
           "description": "JSON Schema (Draft 2020-12) for the result an idpf-issue-reviewer instance returns; validated by subagent-result.js before the parent uses it (#3499)"
+        },
+        {
+          "name": "uml-verifier-result-schema",
+          "source": ".claude/metadata/uml-verifier-result-schema.json",
+          "description": "JSON Schema (Draft 2020-12) for the per-element result an idpf-uml-verifier instance returns for /uml --verify; validated by subagent-result.js before the parent uses it (#4310)"
+        },
+        {
+          "name": "mockup-generator-result-schema",
+          "source": ".claude/metadata/mockup-generator-result-schema.json",
+          "description": "JSON Schema (Draft 2020-12) for the result an idpf-mockup-generator instance returns for one /mockups screen; validated by mockup-brief.js check-result before the parent records the screen (#4424)"
         },
         {
           "name": "issue-review-steps",
@@ -1466,7 +1477,7 @@
       "source": ".claude/agents/idpf/",
       "target": ".claude/agents/idpf/",
       "deploymentMode": "symlinked",
-      "description": "The four framework agent definitions (idpf-implementer, idpf-diff-reviewer, idpf-issue-reviewer, idpf-code-reviewer — #3495). Praxis Hub Manager creates a real .claude/agents/ in the project and inside it a junction (Windows) or directory symlink idpf/ to this folder in the installed framework_root_<version>, repointed in the upgrade transaction; agent discovery traverses the junction (proposal § 4, § 6 spike 1). The user's own agents stay at the top level. framework-dev.md is dev-only and stays outside this folder (#3509)."
+      "description": "The six framework agent definitions (idpf-implementer, idpf-diff-reviewer, idpf-issue-reviewer, idpf-code-reviewer — #3495; idpf-uml-verifier — #4310; idpf-mockup-generator — #4424). Praxis Hub Manager creates a real .claude/agents/ in the project and inside it a junction (Windows) or directory symlink idpf/ to this folder in the installed framework_root_<version>, repointed in the upgrade transaction; agent discovery traverses the junction (proposal § 4, § 6 spike 1). The user's own agents stay at the top level. framework-dev.md is dev-only and stays outside this folder (#3509)."
     }
   },
   "deprecatedCommands": [

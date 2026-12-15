@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.130.0
+ * @framework-script 0.131.0
  * @description DTCG token generation, directory scaffolding, and file writing.
  *   Creates default token sets conforming to the DTCG specification,
  *   scaffolds the Design-System directory structure, and writes token/schema files.
@@ -227,13 +227,26 @@ function scaffoldDirectory(targetDir) {
  * @param {string} targetDir - Path to the Design-System directory
  * @param {object} tokens - DTCG token object
  * @param {object} schema - JSON Schema object
+ * @param {object} [options]
+ * @param {boolean} [options.keepExistingSchema] - keep an existing schema file instead of replacing it (the inline creation path)
  */
-function writeTokenFiles(targetDir, tokens, schema) {
+function writeTokenFiles(targetDir, tokens, schema, options = {}) {
   const tokenPath = path.join(targetDir, 'idpf-design.tokens.json');
   const schemaPath = path.join(targetDir, 'idpf-design.schema.json');
 
   fs.writeFileSync(tokenPath, JSON.stringify(tokens, null, 2) + '\n', 'utf8');
-  fs.writeFileSync(schemaPath, JSON.stringify(schema, null, 2) + '\n', 'utf8');
+  const schemaJson = JSON.stringify(schema, null, 2) + '\n';
+  if (!options.keepExistingSchema) {
+    fs.writeFileSync(schemaPath, schemaJson, 'utf8');
+    return;
+  }
+  // Claim the schema file with an exclusive create: an existing regular file
+  // (another session, a concurrent /design-system) is kept, never overwritten (#4459).
+  try {
+    fs.writeFileSync(schemaPath, schemaJson, { encoding: 'utf8', flag: 'wx' });
+  } catch (err) {
+    if (err.code !== 'EEXIST' || !fs.statSync(schemaPath).isFile()) throw err;
+  }
 }
 
 module.exports = {

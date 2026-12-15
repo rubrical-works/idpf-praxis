@@ -1,6 +1,6 @@
 {
   "$schema": "./imported-skills-schema.json",
-  "lastUpdated": "2026-12-05T03:03:26.286Z",
+  "lastUpdated": "2026-12-10T23:38:16.700Z",
   "count": 18,
   "skills": [
     "ci-cd-pipeline-design",
@@ -41,6 +41,6 @@
     "tdd-refactor-coverage-audit": "86f05aac2cfbef3a5c9957c76203a764b6169987",
     "codebase-analysis": "694e194bd9194eeb4f4d3c8a14bb65e7391d9c3c",
     "diff-review": "93be6948f377df1765370e05e78d7968f193020b",
-    "mermaid-uml": "a004a0f2d117de58940975d55090e5f9dda62d83"
+    "mermaid-uml": "030c57073ac448af1d314d0588db690984be951c"
   }
 }

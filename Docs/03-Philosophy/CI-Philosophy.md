@@ -38,7 +38,7 @@ Code is tested on the developer's machine before it is pushed, and CI runs at th
 | Each acceptance criterion (`/work` Step 3) | The project's suites, scoped to the files the criterion changed | That criterion's commit |
 | Before In review (`/work` Step 4f) | Every declared suite over the issue's changed files | The `in_review` move |
 | Before a push (`/done` Step 0, `/prepare-release` Step 3.2) | `pre-push-tests.js` over the unpushed commits | The push |
-| Pull request into `main` | `test.yml` (lint, full Jest with coverage, the `node --test` set, Windows worktree tests), Semgrep, Gitleaks | The merge |
+| Pull request into `main` | `test.yml` (lint, full Jest with coverage as a matrix of shards whose merged coverage is checked against `jest.config.js` thresholds (#4367), the `node --test` set, Windows worktree tests), Semgrep, Gitleaks | The merge |
 | After the merge | `test.yml` dispatched on `main`, only when the PR never tested that exact tree (`/prepare-release` Step 4.4a) | The tag |
 | Weekly | Semgrep and Gitleaks on the default branch | Nothing |
 
@@ -149,7 +149,7 @@ Full test runs on GitHub-hosted runners are expensive when they are frequent. Fo
 | Driver | Evidence |
 |---|---|
 | **How often runs start** | 408 runs in 30 days before #3970, about 74% of them from branch pushes; every `/done` push started three workflows |
-| **How long a run lasts** | PR `Tests` took 13–15 min, against about 2¼ min for the local sweep (#3149). Coverage alone added about 40% locally (62 s → 88 s) |
+| **How long a run lasts** | PR `Tests` took 13–15 min, against about 2¼ min for the local sweep (#3149). Coverage alone added about 40% locally (62 s → 88 s). By the release PR of run 48133958625 the Jest-with-coverage step alone took 19 of the job's 21 minutes, which #4367 split into shards |
 | **Runner type** | Windows and macOS minutes are billed at a multiple of Linux minutes on private repositories (GitHub's published pricing; not re-checked for this draft). #3317 removed the Windows job from branch pushes for that reason, and #3149's matrix must stay narrow for the same one |
 | **Duplicate runs** | The push/pull-request double run (#2571), the release suite running twice (#3971) and the re-run on `main` (#3972) each paid for a result already known |
 
@@ -160,7 +160,7 @@ Full test runs on GitHub-hosted runners are expensive when they are frequent. Fo
 3. **Schedule a safety net.** A nightly or weekly full run on the default branch catches what selective or skipped runs missed, at a fixed cost rather than a cost per push. Semgrep and Gitleaks already run weekly.
 4. **Select tests in CI too.** This repository's push runs selected tests (`select-tests.js`) and dropped selection with them. When selection fell back to the full suite, those runs took over half the push minutes (#3970), so a selector must be trusted before it saves anything.
 5. **Do not pay twice for one result.** Cancel superseded runs, skip when the tree is unchanged (#3676), and leave coverage out of gate runs if only the release needs it.
-6. **Mostly not worth it here.** Self-hosted runners move the cost to your own machine and are risky on public repositories. Sharding shortens the wait but not the billed minutes, since each extra job repeats setup. Merge queues pay off for teams with many concurrent PRs, not for a solo flow that merges at release.
+6. **Mostly not worth it here.** Self-hosted runners move the cost to your own machine and are risky on public repositories. Sharding shortens the wait but not the billed minutes, since each extra job repeats setup; #4367 adopted it anyway for the one run that gates every merge, once no other change could shorten that run, merging the shards' coverage in a final job so the threshold still applies to the whole suite. Merge queues pay off for teams with many concurrent PRs, not for a solo flow that merges at release.
 
 ### A candidate position
 

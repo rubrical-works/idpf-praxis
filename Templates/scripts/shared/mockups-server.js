@@ -1,7 +1,15 @@
 /**
- * @framework-script 0.130.0
+ * @framework-script 0.131.0
  *
- * Static file server for /mockups --serve, built on http-server (#3023).
+ * Static file server for a project's Mockups/, built on http-server (#3023).
+ *
+ * CONSUMER: Praxis Hub Manager. It spawns this script from the hub's framework
+ * root to display a project's mockups (px-manager mockup-server.ts). The
+ * framework no longer starts it itself: the /mockups serve flags were removed
+ * (#4253), so nothing in this repository calls it, and that is expected. Keep
+ * the script, its CLI and banner contract, and the http-server entry in
+ * framework-manifest.json runtimeNpmDependencies;
+ * tests/scripts/shared/mockups-server-retained.test.js fails if either goes.
  *
  * http-server's programmatic createServer provides the directory listing for
  * a set with no index.html and the 405 for a method other than GET or HEAD.
@@ -9,7 +17,7 @@
  * itself from a descriptor the shared openVerified has proved is inside the
  * root (#4254), with http-server's MIME lookup. This wrapper keeps the
  * contracts http-server does not provide:
- *   - the single-line boot banner /mockups Step 9 parses for the URL;
+ *   - the single-line boot banner the spawning process parses for the URL;
  *   - port fallback through the shared lib/local-server.js (#2430);
  *   - the shared request-safety primitives (#2468), run as an http-server
  *     `before` middleware so they see every request before http-server does.

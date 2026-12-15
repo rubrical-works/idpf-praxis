@@ -1,7 +1,7 @@
 ---
-version: "v0.130.0"
+version: "v0.131.0"
 description: Plan concurrent workstreams for parallel epic development, using the IDPF framework.
-argument-hint: "<epic-numbers> [--streams N] [--dry-run] [--prefix <prefix>] [--profile [--min-pairs N]] [--cancel] [--help]"
+argument-hint: "<epic-numbers> [--streams N] [--dry-run] [--prefix <prefix>] [--profile [--min-pairs N]] [--cancel [--force]] [--help]"
 copyright: "Rubrical Works (c) 2026"
 ---
 

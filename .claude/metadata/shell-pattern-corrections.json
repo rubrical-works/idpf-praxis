@@ -17,6 +17,22 @@
       },
       "hookOrdering": "unverifiable — whether this advice reaches the session before the built-in prompt for the same command was not observable in auto mode; the PreToolUse hook runs before the tool call, so the advice is at least present for the retry.",
       "disposition": "advise, not block: the flagged set beyond `rm $R/$F` is unverified, and a block on an unverified shape would stop legitimate commands (see detectors: precision for block). The CommandsSrc `rm $X` occurrences are left unchanged because single-variable `rm $X` is not shown to be flagged (#3324 AC4 condition not established)."
+    },
+    "hubLinkedRead": {
+      "issue": "#4294",
+      "observed": "2026-12-04, /review-issue reviewer runs in two user projects: `sed -n '/^function X/,/^}/p'` and `grep … | head` on review-repair.js and review-dispatch-plan.js under .claude/scripts/shared/ raised a permission prompt naming an edit of a sensitive file outside the allowed working directories.",
+      "reach": "Matches sed, awk, head, tail or grep (and gawk, egrep, fgrep) as a whole word after any unquoted token boundary — the start, whitespace, ; & | ( a backtick or a newline — so shell keywords (do, then, else), wrappers (xargs, env, sudo, time, nice) and substitutions are covered, when an argument after at most 64 others, or a redirect (<), names a path under .claude/scripts/shared, .claude/hooks, .claude/metadata or .claude/recipes: unquoted, or quoted with spaces before .claude (C:/Users/John Smith/...), forward or back slashes, piped on or not.",
+      "knownNonMatches": [
+        "a path preceded by more than 64 other arguments (the cap keeps the scan linear: unbounded, 80 KB of repeated grep words took 5.6 s; capped, 73 ms)",
+        "a path held in a variable or reached by cd (head $F, cd .claude/hooks && head x.js)",
+        "a read from stdin (cat <path> | head, git diff <path> | tail)",
+        "a command inside a quoted string (bash -c \"head .claude/hooks/x\")",
+        "a path attached to a flag (grep --file=.claude/hooks/x, grep -f.claude/hooks/x)"
+      ],
+      "knownFalsePositives": [
+        "a grep whose pattern is a hub path (grep -rn .claude/hooks docs/)",
+        "a command word passed as a plain argument before a hub path (echo head .claude/hooks/x)"
+      ]
     }
   },
   "corrections": {
@@ -147,6 +163,14 @@
       },
       "disposition": "advise",
       "text": "**rm on a Variable Path:** Claude Code holds `rm $R/$F` (an unquoted variable in the path) for approval as a possibly-empty variable path, and auto-denies it in an unattended session. Use one of:\n```bash\nrm .tmp-3324.md                                   # literal relative .tmp- path, from the repo root\nrm \"${F:?}\"                                       # quoted; fails loudly if F is empty\nnode -e \"require('fs').unlinkSync('.tmp-3324.md')\"\n```"
+    },
+    "hubLinkedRead": {
+      "detector": {
+        "source": "^(?:[^'\"]|'[^']*'|\"(?:[^\"\\\\]|\\\\.)*\")*?(?:^|[\\s;&|(`])(?:sed|g?awk|head|tail|[ef]?grep)(?:[ \\t]+(?:[^\\s'\"\\n;&|<]|'[^']*'|\"(?:[^\"\\\\\\n]|\\\\.)*\")+){0,64}?(?:[ \\t]+|[ \\t]*<[ \\t]*)(?:\"(?:[^\"\\n]*?[\\\\/])?|'(?:[^'\\n]*?[\\\\/])?|(?:[^\\s'\";&|]*[\\\\/])?)\\.claude[\\\\/](?:scripts[\\\\/]shared|hooks|metadata|recipes)(?=[\\\\/\\s'\";&|)`]|$)",
+        "flags": ""
+      },
+      "disposition": "advise",
+      "text": "**Reading a Hub-Linked Path:** In a user project, `.claude/scripts/shared/`, `.claude/hooks/`, `.claude/metadata/` and `.claude/recipes/` are symlinks into the shared hub framework. Claude Code presents `sed`, `awk`, `head`, `tail` or `grep` on a path under them as an edit of a sensitive file outside the allowed working directories and asks for permission, even for a read; its \"always allow\" option would grant write access to the hub every project on the machine uses. Read the file with the Read tool instead, using `offset`/`limit` for a range. Find the line with the Grep tool first; for a whole function, Read its line range."
     }
   }
 }

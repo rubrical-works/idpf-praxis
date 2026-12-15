@@ -7,7 +7,7 @@ const { readFileSafe } = require('./lib/shell-safe.js');
 const { formatTarget } = require('./ci-recommend-ui.js');
 
 /**
- * @framework-script 0.130.0
+ * @framework-script 0.131.0
  * @description Orchestrate application of selected CI recommendations with sequential execution, confirmation prompts, error recovery, and summary reporting. Accepts recommendation objects from ci-recommend.js and applies them via ci-add.js. Part of the /ci apply subcommand.
  * @checksum sha256:placeholder
  *
@@ -552,6 +552,14 @@ if (require.main === module) {
   } else {
     const results = applyRecommendations(dir, selected, { confirmed: true });
     console.log(formatApplyReport(results));
+    // #4419: /ci --recommend adds workflows here, so a run that applied
+    // anything ends with the /test-scaffold pointer /ci --add prints — once
+    // per run, never per recommendation (addCIFeature's message carries none).
+    if (results.some(r => r.status === 'applied')) {
+      const { testScaffoldPointer } = require('./lib/test-scaffold-pointer.js');
+      const pointer = testScaffoldPointer(dir);
+      if (pointer) console.log(pointer);
+    }
     if (results.some(r => r.status === 'failed')) process.exitCode = 1;
   }
 }

@@ -1,5 +1,5 @@
 ---
-version: "v0.130.0"
+version: "v0.131.0"
 description: Read or edit this project's IDPF active domains.
 argument-hint: "--add {domain} | --remove {domain} | --list [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -61,6 +61,7 @@ fwconfig.write(process.cwd(), config);
 ```
 **`fwconfig.write` validates against the schema before writing.** If it throws, report the error and STOP — **NEVER** retry with a raw `fs.writeFileSync`. Bypassing the helper lets schema-invalid config reach disk, and this key is read by three consumers that would then fail in three different places.
 An absent `activeDomains` key is created by this step — the intended way to configure a project that never had one, not a migration.
+4. **Test-scaffold pointer (#4419).** Run `node .claude/scripts/shared/lib/test-scaffold-pointer.js` and print its output as one line in the Step 6 report: every active testing domain the `test-scaffold` skill covers, only when installed on disk. No output → print nothing. The helper owns which domains count; never list them here. Run it only after a write: a no-op or a rejection prints no pointer.
 ### Step 5: `--remove` — Remove One Domain
 1. **No-op check.** Not present → report the no-op and STOP. Nothing is written. Reported rather than silently succeeding: "removed" and "was never there" mean different things to a user who expected it configured.
 2. **Write through the helper**, same contract as Step 4:

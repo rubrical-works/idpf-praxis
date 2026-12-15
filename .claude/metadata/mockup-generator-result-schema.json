@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "mockup-generator-result-schema.json",
+  "title": "idpf-mockup-generator result",
+  "description": "The JSON result one idpf-mockup-generator instance returns for the one screen /mockups asked it to write (#4424). The parent validates it with .claude/scripts/shared/lib/mockup-brief.js check-result before it records the screen; a result failing validation, an empty reply or an errored Agent call is that screen's error, never a written mockup. Role contract: Reference/Agent-Architecture.md. An outcome of \"error\" is the generator reporting its own failure with the message in error. An outcome of \"written\" lists every target written.",
+  "type": "object",
+  "required": ["screen", "mode", "outcome"],
+  "additionalProperties": false,
+  "properties": {
+    "screen": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The screen name the brief gives."
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["create", "update"],
+      "description": "create — a new mockup; update — an existing mockup regenerated (a Step 1e pending regeneration, a Step 3 overwrite or a Modify-existing change)."
+    },
+    "outcome": {
+      "type": "string",
+      "enum": ["written", "error"],
+      "description": "written — every target was written; error — the generation could not complete, and error says why."
+    },
+    "filesWritten": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Every target written, repo-relative, as the brief names it."
+    },
+    "preview": {
+      "type": "string",
+      "minLength": 1,
+      "description": "A short text preview for the parent's Q5 review: the ASCII layout, or a few lines describing the HTML states."
+    },
+    "tokenDependencies": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^--[A-Za-z0-9_-]+$" },
+      "description": "The CSS custom properties the HTML mockup references; the parent records them in the catalog upsert. Empty for an ASCII-only screen."
+    },
+    "error": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Required when outcome is error: the failure, verbatim."
+    },
+    "notes": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Anything the generator must report that is not a file, such as working without a specialist."
+    }
+  },
+  "if": {
+    "properties": { "outcome": { "const": "error" } },
+    "required": ["outcome"]
+  },
+  "then": {
+    "required": ["screen", "mode", "outcome", "error"]
+  },
+  "else": {
+    "required": ["screen", "mode", "outcome", "filesWritten", "preview", "tokenDependencies"],
+    "properties": { "filesWritten": { "minItems": 1 } }
+  }
+}

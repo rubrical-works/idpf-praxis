@@ -1,8 +1,9 @@
 /**
- * @framework-script 0.130.0
+ * @framework-script 0.131.0
  *
- * Shared 127.0.0.1 server infrastructure used by /mockups --serve (#2377) and
- * /design-system --showcase (#2429, Story 1.1). Provides:
+ * Shared 127.0.0.1 server infrastructure (#2377, #2429). Its server consumer is
+ * mockups-server.js, which Praxis Hub Manager spawns to display Mockups/ (#4253);
+ * command-help.js uses openBrowserCrossPlatform. Provides:
  *
  *   - tryListen(server, port)                — promise-wrapped listen on 127.0.0.1
  *   - findAvailablePort(preferred, opts)    — try preferred then walk a small range;
@@ -11,7 +12,7 @@
  *   - openBrowserCrossPlatform(url)         — process.platform dispatch (no throw on fail)
  *   - attachGracefulShutdown(server, onClose) — SIGINT/SIGTERM clean shutdown wiring
  *
- * Zero npm dependencies. Built-ins only: http, child_process. Both consumers run from
+ * Zero npm dependencies. Built-ins only: http, child_process. Its consumers run from
  * a framework root without populated node_modules — see
  * .claude/rules/04-deployment-awareness.md "Runtime Dependency Contract".
  *
@@ -232,6 +233,22 @@ function attachGracefulShutdown(server, onShutdown) {
 // single review miss cannot again produce two vulnerable call sites.
 
 /**
+ * Decode a raw request path: the query and hash are dropped, then the path is
+ * percent-decoded; an empty path is `/`.
+ *
+ * @param {string} urlPath Raw request path (may contain query/hash/encoding)
+ * @returns {string|null} The decoded pathname, or null on malformed percent-encoding
+ */
+function decodePathname(urlPath) {
+  try {
+    const p = decodeURIComponent(String(urlPath == null ? '' : urlPath).split('?')[0].split('#')[0]);
+    return p === '' ? '/' : p;
+  } catch (_e) {
+    return null; // malformed percent-encoding — caller should answer 400
+  }
+}
+
+/**
  * Resolve a request URL path to an absolute file path strictly inside `root`.
  *
  * Containment uses path.relative() rather than string prefix comparison.
@@ -250,15 +267,6 @@ function attachGracefulShutdown(server, onShutdown) {
  * @param {string} urlPath Raw request path (may contain query/hash/encoding)
  * @returns {string|null} Absolute path inside root, or null if unsafe/undecodable
  */
-function decodePathname(urlPath) {
-  try {
-    const p = decodeURIComponent(String(urlPath == null ? '' : urlPath).split('?')[0].split('#')[0]);
-    return p === '' ? '/' : p;
-  } catch (_e) {
-    return null; // malformed percent-encoding — caller should answer 400
-  }
-}
-
 function resolveSafe(root, urlPath) {
   let p = decodePathname(urlPath);
   if (p === null) return null;

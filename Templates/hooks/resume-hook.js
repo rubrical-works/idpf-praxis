@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.130.0
+ * @framework-script 0.131.0
  * Resume Hook — SessionStart:resume
  * Fires when resuming a previous session.
  */

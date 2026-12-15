@@ -1,5 +1,5 @@
 # AskUserQuestion Shape
-**Version:** v0.130.0
+**Version:** v0.131.0
 **Source:** Reference/AskUserQuestion-Shape.md
 **Purpose:** How a prompt sent through `AskUserQuestion` is laid out. On demand; rule `06-runtime-triggers.md` points here, and every `.claude/hooks/ask-question-shape-hook.js` correction closes with a pointer here (#3233, #3440).
 ## Why
@@ -56,6 +56,7 @@ One finding needing a decision; the proposed change goes in the question text be
 **Detail:** <what was found>
 Question: For Issue: #<n> — <criterion>? How should this be resolved?
 ```
+The three fields are `change-preview.js` `printedContext`, printed verbatim in the same message as the call, ahead of the complete BEFORE and AFTER; the script is their only builder — never hand-written, never a bold heading and prose sentence (#4409). Detail is one clause via `--detail-file`; none → `not stated`; more than one line → `DETAIL_NOT_ONE_CLAUSE`, nothing printed.
 ### Choice
 Candidates, one (multi-select: several) proceeds; listed as a context table.
 ```

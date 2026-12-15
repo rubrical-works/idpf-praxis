@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.130.0
+ * @framework-script 0.131.0
  * @description List available CI features with enabled/disabled status. Detects active features by scanning workflow YAML files and formats output with status indicators. Part of the /ci --list subcommand.
  * @checksum sha256:placeholder
  *
@@ -12,6 +12,7 @@
 const fs = require('fs');
 const path = require('path');
 const yaml = require('yaml');
+const { testScaffoldPointer } = require('./lib/test-scaffold-pointer.js');
 
 /**
  * List available CI features with enabled/disabled status
@@ -25,8 +26,11 @@ function listCIFeatures(projectDir = process.cwd()) {
   // Detect which features are enabled
   const enabledFeatures = detectEnabledFeatures(workflowsPath, registry);
 
-  // Format output
-  return formatFeatureList(registry, enabledFeatures);
+  // Format output, ending with the /test-scaffold pointer when a covered
+  // testing domain is active and the skill is installed (#4419)
+  const list = formatFeatureList(registry, enabledFeatures);
+  const pointer = testScaffoldPointer(projectDir);
+  return pointer ? `${list}${pointer}\n` : list;
 }
 
 /**

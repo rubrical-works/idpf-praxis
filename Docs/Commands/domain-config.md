@@ -30,6 +30,7 @@ Exactly one mode per invocation.
 - **Idempotent.** `--add` on a domain already present, and `--remove` on one that is absent, are reported as no-ops and write nothing — no spurious change to `framework-config.json`.
 - `--remove` does not validate against the registry. An id already stored is removable whether or not it is still registered, so a stale entry can always be cleared.
 - A change takes effect on the next review. Nothing in the current session is re-resolved.
+- **Test-scaffold pointer.** After a successful `--add`, the report ends with one line naming every active testing domain the `test-scaffold` skill covers — the one just added or one already there — but only when that skill is installed. A no-op or a rejected id prints no pointer.
 
 ## Limitations
 

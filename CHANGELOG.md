@@ -8,6 +8,91 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.131.0] - 2026-12-14
+
+New `/uml` command creates, updates and verifies UML diagrams stored under `Construction/UML-Diagrams/`.
+`/mockups` now generates each screen through a dedicated agent and always works from a design system,
+creating one inline when none exists. `/prepare-release` and `/prepare-beta` turn a release test plan's
+manual cases into tracked QA issues, and `/work` records its verification layers without depending on the
+parent session. The concurrent-orchestration commands refuse any `--ledger`, `--state`, `--input`,
+`--brief` or `--file` path that leaves the project root, symlinks included.
+
+**Upgrade notes:**
+
+- **`/mockups` requires a design system (#4420).** With no `Design-System/idpf-design.tokens.json` it runs
+  the `/design-system --init` walkthrough inline; a token file that fails validation stops the run.
+  Pass `--no-design-system` to skip it for one throwaway mockup.
+- **The showcase stack and the `/mockups` serve flags are removed (#4253).** `mockups-server.js` stays as
+  Praxis Hub Manager's helper; open mockups there instead.
+
+### Added
+
+- `/uml`: creates, updates or verifies a UML diagram under `Construction/UML-Diagrams/`, asking one
+  question at a time and regenerating in place (#4310)
+- `idpf-mockup-generator` agent writes each screen's mockup and its screen spec for `/mockups` (#4424)
+- `/prepare-release` and `/prepare-beta` offer to file `qa-required` issues for a test plan's manual
+  cases (#3245)
+- `/charter --refresh`, `/ci` and `/domain-config` point to the test-scaffold skill when a testing domain
+  is active (#4419)
+- Argument-hint completeness guard across all commands (#4418); the `/mockups` and `/design-system`
+  argument-hint parity check is restored (#4400)
+- Shell-safety hook suggests the Read tool over `sed`, `awk`, `head` and `tail` on hub-symlinked paths
+  (#4294)
+- `wait-for-ci.js` detects a job that never starts or runs with no runner, retries once, then fails
+  (#4289)
+- `change-preview.js` builds the printed Issue, Criterion and Detail fields of a finding-resolution
+  prompt (#4409)
+- A suite can declare that its runner config already excludes `.tmp-wt-*` worktrees (#4441)
+- Measurement of `/work`'s spawn-versus-inline default and per-layer verification yield (#4406)
+
+### Changed
+
+- `/mockups` always works from a design system (#4420); `/paths --auto` writes each category's description
+  under its heading (#4423); `/create-prd` writes the `.html` viewer beside each diagram's Mermaid `.md`
+  file (#4436)
+- `/prepare-release` names the release test plan `v{version}-release-test-plan.md` (#4416)
+- `/work` records its verification layers without depending on the parent: an automatic self-check and
+  enforced judgment layers (#4410); Step 4g passes `--work-root` to the re-read record and to
+  `review-outcome` (#4439); `/work` harness and prompt audit findings resolved (#4402, #4403)
+- The pull-request `Tests` run is sharded, with coverage merged in a final job (#4367); `partitionQueue`
+  splits a directory group that exceeds the per-shard line cap (#4323)
+- Oversized `run()` in `wait-for-ci.js` and the schedules in `concurrent-orchestration.js` split, and
+  layer-check usage exits aligned (#4434); doc-comment and usage accuracy fixes across `merge-back-gate.js`,
+  `uml-verifier-brief.js`, `subagent-result.js` and related files (#4435)
+- Low-severity review findings resolved in `constants.js` (#3958), `hook-heartbeat.js` (#3947) and
+  `announce-ledger.js` (#3946)
+
+### Fixed
+
+- Path containment: `--ledger` and `--state` are contained in the project root (#4450), including through
+  a symlink (#4463) and a dangling symlink chain (#4466); `safeRealPath` no longer leaves a check-then-use
+  window for a swapped symlink (#4468); the remaining windows are recorded in a threat model (#4469)
+- `uml-verifier-brief.js` verifies the recorded `--sha`, checks every split file type and contains
+  `check-result --file` (#4454); recorded code sources are no longer passed to git as ordinary pathspecs
+  (#4401); approximation and source text from the diagram frontmatter are no longer trusted (#4428)
+- `dtcg-token-reader.js` validates the theme name, reports an unreadable theme and catches cleanup
+  failures (#4459)
+- `wait-for-ci.js` stuck-run retry re-runs every stuck job rather than the first (#4415), no longer
+  re-runs a run that finished green after the cancel (#4430), and its listing poll and `gh run rerun`
+  use are corrected (#4413, #4412)
+- `hook-heartbeat.js` no longer writes its marker index into a predictable shared temp directory (#4433)
+  and `sweepFallbackMarkers` refuses what the writer would refuse (#4440)
+- `merge-back-gate.js` staged layer record: consistent run attribution, checked shape and cleanup (#4432);
+  `--no-review` and `workReview: off` no longer leave the staged layer record (#4408); sequential `/work`
+  implementer validation passes `--work-root` (#4429); regression tests cover an unrecorded layer under
+  another session's `/work` invocation (#4422) and a spawned sub-issue run's Verification layers section
+  (#4421)
+- `mockup-brief.js` reads each screen target through one `readTarget` helper instead of checking
+  existence first, so a file changing between check and read no longer slips through (#4473)
+- `mockup-brief.js` refuses names that do not round-trip on Windows or break brief quoting (#4431) and
+  `generationPlan`'s duplicate check is no longer an exact string comparison (#4426)
+- `/paths` frontmatter `argument-hint` shows every option (#4417); user docs for `/mockups`,
+  `/design-system` and `/catalog-screens` no longer name the removed flags (#4437)
+- Extension-registry staleness tests no longer compare file mtimes (#4405); `coverage-merge.test.js` no
+  longer fails in `/work --concurrent` member worktrees (#4411)
+
+---
+
 ## [0.130.0] - 2026-12-09
 
 `/qa` now verifies a QA gate on recorded evidence without running tests by default; the new `--full-test`
@@ -4522,7 +4607,7 @@ else is a fix, a rule correction, or documentation.
 
 ### Fixed
 
-- **Start script version injection** (#1956) — Added `.cmd` and `.sh` to `deploy-dist.yml` version injection step; `v0.130.0` now substituted in start scripts
+- **Start script version injection** (#1956) — Added `.cmd` and `.sh` to `deploy-dist.yml` version injection step; `v0.131.0` now substituted in start scripts
 - **create-backlog priority consistency** (#1962) — Added explicit `--priority` flags to epic and story creation with documented derivation rules
 
 ---
@@ -4815,7 +4900,7 @@ else is a fix, a rule correction, or documentation.
 ### Fixed
 
 - **Test step references** updated after #1729 renumber, new commands registered (#1729)
-- **`code-path-discovery.zip`** — rebuilt with version substitution (was containing `v0.130.0` placeholder)
+- **`code-path-discovery.zip`** — rebuilt with version substitution (was containing `v0.131.0` placeholder)
 - **Orphaned files** — removed 2 orphaned docs files from `.min-mirror/` and temp file from `code-path-discovery/`
 
 ---
@@ -5186,13 +5271,13 @@ else is a fix, a rule correction, or documentation.
 
 ### Fixed
 
-- **framework-manifest.json version placeholder**: Replace hardcoded version with `v0.130.0` placeholder, matching the deployment pattern used by all other framework files (#1479)
-- **generate-test-plan.js**: Handle `v0.130.0` placeholder gracefully by falling through to `vX.Y.Z` default (#1479)
-- **audit.js**: Skip version mismatch check when manifest uses `v0.130.0` placeholder in dev environment (#1479)
+- **framework-manifest.json version placeholder**: Replace hardcoded version with `v0.131.0` placeholder, matching the deployment pattern used by all other framework files (#1479)
+- **generate-test-plan.js**: Handle `v0.131.0` placeholder gracefully by falling through to `vX.Y.Z` default (#1479)
+- **audit.js**: Skip version mismatch check when manifest uses `v0.131.0` placeholder in dev environment (#1479)
 
 ### Added
 
-- Manifest version validation test accepting both semver and `v0.130.0` placeholder (#1479)
+- Manifest version validation test accepting both semver and `v0.131.0` placeholder (#1479)
 
 ---
 
@@ -5890,15 +5975,15 @@ else is a fix, a rule correction, or documentation.
 ## [0.34.2] - 2026-01-29
 
 ### Fixed
-- **#1059** - Skills retain v0.130.0 placeholder after packaging
+- **#1059** - Skills retain v0.131.0 placeholder after packaging
   - Added version substitution to `/minimize-files` Step 5 (sed replacement during packaging)
   - Added MAINTENANCE.md auto-generation to `/minimize-files` Step 6
-  - Added v0.130.0 detection check to `/skill-validate` (Check 2.6)
+  - Added v0.131.0 detection check to `/skill-validate` (Check 2.6)
   - Fixed `validate-helpers.js` to validate against actual directories (removed hardcoded values)
   - All 25 skill packages now contain actual version numbers
 
 - **#1092** - Standardize skill version format to YAML frontmatter
-  - Updated all 25 skill source files to use `version: "v0.130.0"` in YAML frontmatter
+  - Updated all 25 skill source files to use `version: "v0.131.0"` in YAML frontmatter
   - Removed `**Version:**` lines from skill bodies
   - Fixed 2 malformed skills (anti-pattern-analysis, uml-generation) with proper frontmatter structure
   - All skills now have consistent frontmatter: `name`, `description`, `version`, `license`
@@ -6058,7 +6143,7 @@ else is a fix, a rule correction, or documentation.
 
 ### Changed
 - **#1019** - Standardized JS versioning with `@framework-script` tag
-  - All 52 framework JS files now use `@framework-script v0.130.0` pattern
+  - All 52 framework JS files now use `@framework-script v0.131.0` pattern
   - Added regression test to catch future non-compliant JS files
   - Replaces inconsistent `// **Version:** X.X.X` comments
 - Updated skill counts in documentation (22 → 25)
@@ -6166,7 +6251,7 @@ else is a fix, a rule correction, or documentation.
 - Moved CI wait and release notes from user extension to core steps in `/prepare-release`
 
 ### Fixed
-- **#951** - Replace hardcoded versions with `v0.130.0` placeholder
+- **#951** - Replace hardcoded versions with `v0.131.0` placeholder
 - **#956** - Clarify proposal acceptance criteria placement in documentation
 - `gh pmu sub list --json` flag usage (boolean flag, not field selector)
 - Workflow scripts: explicit JSON fields and safe parsing
@@ -6197,8 +6282,8 @@ else is a fix, a rule correction, or documentation.
   - Renamed category in `framework-manifest.json` to match filesystem path
   - Updated `deployment.js` to use consistent category name
   - Fixes "Untracked - File not in manifest" audit errors for lib files
-- **#933** - v0.130.0 tokens in 12 script files
-  - Replaced hardcoded version numbers with `v0.130.0` placeholder
+- **#933** - v0.131.0 tokens in 12 script files
+  - Replaced hardcoded version numbers with `v0.131.0` placeholder
   - Enables automatic version stamping during deployment
   - Affected: analyze-commits.js, recommend-version.js, wait-for-ci.js, and 9 others
 - **#934** - Audit scope detection for non-IDPF projects
@@ -6339,7 +6424,7 @@ else is a fix, a rule correction, or documentation.
 - **#889** - Replaced deprecated `--release` flag with `--branch` in `assign-branch.js`
   - Updated to use current gh-pmu API before deprecation period ends
 - **#900** - Fixed stale `frameworkVersion` in `framework-config.json`
-  - Changed hardcoded version to `v0.130.0` placeholder
+  - Changed hardcoded version to `v0.131.0` placeholder
   - Added self-hosted config update step to `/prepare-release` Phase 3
 - **#899** - Standardized GitHub release page formatting
   - `update-release-notes.js` now transforms CHANGELOG to formatted release pages
@@ -6379,7 +6464,7 @@ else is a fix, a rule correction, or documentation.
 ## [0.26.1] - 2026-01-17
 
 ### Fixed
-- **#887** - `framework-manifest.json` now uses `v0.130.0` placeholder for proper version injection during deployment
+- **#887** - `framework-manifest.json` now uses `v0.131.0` placeholder for proper version injection during deployment
   - Root cause of `fetch-updates.js` version verification failures on Windows
 
 ---
@@ -6456,10 +6541,10 @@ else is a fix, a rule correction, or documentation.
   - Priority distribution validation for generated backlogs
 - **#847** - Tag format standardization
   - Commands now use versionless `<!-- EXTENSIBLE -->` / `<!-- MANAGED -->`
-  - Frontmatter uses `v0.130.0` placeholder instead of hardcoded versions
+  - Frontmatter uses `v0.131.0` placeholder instead of hardcoded versions
   - Installer regex updated for backward compatibility
 - **#840** - PRD directory structure: `PRD/Active/` and `PRD/Implemented/`
-- **#821** - README-DIST.md now uses `v0.130.0` placeholder
+- **#821** - README-DIST.md now uses `v0.131.0` placeholder
 
 ### Removed
 - **#842** - Deprecated IDPF-PRD framework removed
@@ -6576,7 +6661,7 @@ else is a fix, a rule correction, or documentation.
 
 ### Infrastructure
 - **minimize-config.json** - Removed overly broad "Merge" pattern that excluded merge-branch.md
-- **Rules rebuild from minimized sources** - All rules now use v0.130.0 placeholder
+- **Rules rebuild from minimized sources** - All rules now use v0.131.0 placeholder
 
 ---
 
@@ -6624,7 +6709,7 @@ else is a fix, a rule correction, or documentation.
 ### Internal
 - Integrated extensibility.js into deployment workflow
 - Lowered coverage thresholds to match actual coverage
-- Restored v0.130.0 placeholders to 209 framework source files
+- Restored v0.131.0 placeholders to 209 framework source files
 
 ---
 
@@ -6692,12 +6777,12 @@ else is a fix, a rule correction, or documentation.
 ## [0.20.1] - 2026-01-02
 
 ### Fixed
-- **Version placeholder handling** - `parseManifest()` now correctly handles `v0.130.0` placeholder in `Templates/framework-manifest.json`
+- **Version placeholder handling** - `parseManifest()` now correctly handles `v0.131.0` placeholder in `Templates/framework-manifest.json`
 - **Skill count documentation** - Updated skill count from 21 to 22 across all documentation (Framework-Overview.md, Framework-Summary.md, Framework-Skills.md, README.md) to include `promote-to-prd` skill
 
 ### Changed
 - **Installer charter support** - Charter feature files (Charter-Enforcement.md, Runtime-Artifact-Triggers.md) now deployed by installer
-- **Version placeholder standardized** - All version tokens now use `v0.130.0` format for consistent replacement
+- **Version placeholder standardized** - All version tokens now use `v0.131.0` format for consistent replacement
 
 ---
 
@@ -6766,7 +6851,7 @@ else is a fix, a rule correction, or documentation.
 - **`gh pmu --body-file` flags** (#620) - Documented `-F/--body-file` support across `gh pmu create`, `gh pmu view`, and `gh pmu edit` commands
 
 ### Fixed
-- **Template version placeholders** (#627) - Fixed 35+ Template files missing `v0.130.0` placeholder. Commands, scripts, and shell scripts now properly receive version during installation.
+- **Template version placeholders** (#627) - Fixed 35+ Template files missing `v0.131.0` placeholder. Commands, scripts, and shell scripts now properly receive version during installation.
 - **Release branch prefix** (#625) - Fixed `/open-release` incorrectly prefixing branch names with `release/release/`
 
 ---
