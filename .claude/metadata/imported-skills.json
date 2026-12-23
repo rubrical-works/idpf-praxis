@@ -1,6 +1,6 @@
 {
   "$schema": "./imported-skills-schema.json",
-  "lastUpdated": "2026-12-10T23:38:16.700Z",
+  "lastUpdated": "2026-12-15T00:12:59.965Z",
   "count": 18,
   "skills": [
     "ci-cd-pipeline-design",
@@ -40,7 +40,7 @@
     "engage-exocortex": "fd49513ac4c159af27fcf003840b1423d597a25a",
     "tdd-refactor-coverage-audit": "86f05aac2cfbef3a5c9957c76203a764b6169987",
     "codebase-analysis": "694e194bd9194eeb4f4d3c8a14bb65e7391d9c3c",
-    "diff-review": "93be6948f377df1765370e05e78d7968f193020b",
+    "diff-review": "ed5bb40cedc0d9171c0dcb296bb3782257ea28f8",
     "mermaid-uml": "030c57073ac448af1d314d0588db690984be951c"
   }
 }

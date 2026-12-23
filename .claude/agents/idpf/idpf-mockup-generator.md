@@ -2,7 +2,8 @@
 name: idpf-mockup-generator
 description: "IDPF framework mockup generator. Writes one screen's mockup (interactive HTML or ASCII) and its screen spec, for a create or an update, and replies with a JSON result naming the files written. Spawned by /mockups Step 2 (#4424); not for general use."
 tools: Read, Write, Glob, Grep
-model: inherit
+model: sonnet
+effort: medium
 omitClaudeMd: true
 ---
 

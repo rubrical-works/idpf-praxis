@@ -10,6 +10,26 @@
     "frameworkPath"
   ],
   "additionalProperties": false,
+  "$defs": {
+    "agentOverride": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "description": "One agent's override (#4553): `model`, `effort`, or both; an entry setting neither is a rejection. Each value travels on the Agent request, so each accepts only what the Agent call's parameter accepts.",
+      "properties": {
+        "model": {
+          "type": "string",
+          "enum": ["sonnet", "opus", "haiku", "fable"],
+          "description": "A model alias. The Agent call's `model` parameter takes an alias only — never a full model ID and never `inherit` — so neither is accepted here. Unset → the definition's `model` frontmatter decides."
+        },
+        "effort": {
+          "type": "string",
+          "enum": ["low", "medium", "high", "xhigh", "max"],
+          "description": "A reasoning effort level; the levels available depend on the model. It overrides the session effort, but not the CLAUDE_CODE_EFFORT_LEVEL environment variable. Unset → the definition's `effort` frontmatter decides."
+        }
+      }
+    }
+  },
   "not": {
     "required": [
       "testing",
@@ -283,7 +303,7 @@
               "worktreeExcludeInConfig": {
                 "type": "string",
                 "minLength": 1,
-                "description": "Optional note naming where this suite's runner configuration already keeps it out of `.tmp-wt-*` worktrees (#4441), e.g. `jest.config.js testPathIgnorePatterns and modulePathIgnorePatterns`, `eslint.config.js ignores`, or `the full command runs an explicit file list`. Declaring it counts the suite as excluding worktrees: the `--concurrent` preflight emits no `WORKTREE_EXCLUDE_UNDECLARED` for it and `leftoverWorktrees()` counts it as excluded. Nothing is appended to any of its commands, so the config's own ignore list stays in force — use it in place of `worktreeExclude` wherever a CLI flag would replace that list (Jest's `--testPathIgnorePatterns`). The framework does not read the named file: the note is the project's statement, and a config that stops excluding `.tmp-wt-*` makes it false."
+                "description": "Optional note naming where this suite's runner configuration already keeps it out of `.tmp-wt-*` worktrees (#4441), e.g. `jest.config.js testPathIgnorePatterns and modulePathIgnorePatterns`, `eslint.config.js ignores`, or `the full command runs an explicit file list`. Declaring it counts the suite as excluding worktrees: the preflight a `/work` concurrency plan reports before its first spawn emits no `WORKTREE_EXCLUDE_UNDECLARED` for it and `leftoverWorktrees()` counts it as excluded. Nothing is appended to any of its commands, so the config's own ignore list stays in force — use it in place of `worktreeExclude` wherever a CLI flag would replace that list (Jest's `--testPathIgnorePatterns`). The framework does not read the named file: the note is the project's statement, and a config that stops excluding `.tmp-wt-*` makes it false."
               },
               "concurrency": {
                 "type": "string",
@@ -368,7 +388,7 @@
     },
     "nonstopFixes": {
       "type": "object",
-      "description": "Bounds on the automatic fix loops `/work --nonstop` (and `--nonstop --concurrent`) runs instead of halting (#4035): a test failing after GREEN inside an AC's TDD cycle, and a failing end-of-run Step 4f sweep attributed to its owning member. Default mode keeps its unbounded fix loop because a human steps in at every STOP; an unattended run needs a limit, or it can keep committing guesses. An object like reviewExpansion, so later nonstop-fix settings join it rather than adding top-level keys. Read through .claude/scripts/shared/lib/framework-config.js resolveNonstopFixes(), once per invocation; attempts are counted by announce-ledger.js `fix-attempt`, never by the session, so the limit survives compaction. An absent, unreadable or invalid value resolves to the default, never to an unbounded loop. It lives here rather than in .claude/metadata/ for the reason #2702 recorded: that directory is a read-only hub junction in deployed projects. Recorded in Construction/Design-Decisions/2026-11-28-nonstop-fix-vs-halt.md.",
+      "description": "Bounds on the automatic fix loops every `/work` run makes instead of halting (#4035, #4527): a test failing after GREEN inside an AC's TDD cycle, and a failing end-of-run Step 4f sweep attributed to its owning member. A run has no STOP until its end, so nobody steps in between members; an unattended run needs a limit, or it can keep committing guesses. An object like reviewExpansion, so later nonstop-fix settings join it rather than adding top-level keys. Read through .claude/scripts/shared/lib/framework-config.js resolveNonstopFixes(), once per invocation; attempts are counted by announce-ledger.js `fix-attempt`, never by the session, so the limit survives compaction. An absent, unreadable or invalid value resolves to the default, never to an unbounded loop. It lives here rather than in .claude/metadata/ for the reason #2702 recorded: that directory is a read-only hub junction in deployed projects. Recorded in Construction/Design-Decisions/2026-11-28-nonstop-fix-vs-halt.md.",
       "properties": {
         "attempts": {
           "type": "integer",
@@ -385,13 +405,26 @@
       "minimum": 1,
       "maximum": 5,
       "default": 2,
-      "description": "Review fix cycles a review asks for before the run halts on a `fail` or files a still-flagged correctness finding (#4117, #4340): the /work Step 4g review (merge-back-gate.js review-outcome) and the --concurrent Merge-Back Review Gate (outcome) alike, the same limit in every /work mode — neither flag, --nonstop, --concurrent or both. Distinct from nonstopFixes.attempts, which counts Step 4f sweep fix attempts. Top-level since #4340; a project still carrying the retired nonstopFixes.reviewCycles has it honored with a warning naming it retired, and the top-level value wins when both are set. Read through framework-config.js resolveReviewCycles(); set with /nonstop-config --review-cycles N. Absent → 2. Recorded in Construction/Design-Decisions/2026-12-07-step-4g-rubric-file-log-split.md."
+      "description": "Review fix cycles a review asks for before the run halts on a `fail` or files a still-flagged correctness finding (#4117, #4340): the /work Step 4g review (merge-back-gate.js review-outcome) and the Merge-Back Review Gate (outcome) alike, the same limit on every /work run. Distinct from nonstopFixes.attempts, which counts Step 4f sweep fix attempts. Top-level since #4340; a project still carrying the retired nonstopFixes.reviewCycles has it honored with a warning naming it retired, and the top-level value wins when both are set. Read through framework-config.js resolveReviewCycles(); set with /nonstop-config --review-cycles N. Absent → 2. Recorded in Construction/Design-Decisions/2026-12-07-step-4g-rubric-file-log-split.md."
+    },
+    "agents": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Per-project, per-agent model and effort override for the IDPF framework agents (#4553), the contract Praxis Hub Manager (rubrical-worker/px-manager#1775) writes. Keys are the agent names an override may target — exactly the six definitions under .claude/agents/idpf/; an unknown name is a rejection. Each value is an agentOverride: a `model` alias, an `effort` level, or both. The hub's shared .claude/agents/idpf/*.md definitions are never edited: they reach every project on a hub through one link, so the override lives here and travels on the spawn request instead. Read through .claude/scripts/shared/lib/agent-override.js readAgentOverride(), which every idpf-* spawn-request builder applies: a set value is put on the Agent request (a request's `model` and `effort` take precedence over the definition's frontmatter); an unset one is left off, so the definition's `model` and `effort` frontmatter decide — the defaults a reader displays come from that frontmatter. Under CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1 Claude Code refuses a model on the Agent call, so a set `model` is left off too and `effort` still travels (#4593). ABSENT MEANS the definitions' defaults. Recorded in Construction/Design-Decisions/2026-12-20-per-agent-model-effort-defaults.md, which narrows #4044's no-`model` rule to no `model` unless this block sets one.",
+      "properties": {
+        "idpf-implementer": { "$ref": "#/$defs/agentOverride" },
+        "idpf-diff-reviewer": { "$ref": "#/$defs/agentOverride" },
+        "idpf-issue-reviewer": { "$ref": "#/$defs/agentOverride" },
+        "idpf-code-reviewer": { "$ref": "#/$defs/agentOverride" },
+        "idpf-mockup-generator": { "$ref": "#/$defs/agentOverride" },
+        "idpf-uml-verifier": { "$ref": "#/$defs/agentOverride" }
+      }
     },
     "reviewAgents": {
       "type": "integer",
       "minimum": 1,
       "default": 3,
-      "description": "Project default for the concurrent-reviewer cap of a multi-issue `/review-issue` (#3803): at most this many `idpf-issue-reviewer` subagents run at once. Resolution order: the `--agents N` flag, then this key, then the built-in 3 (concurrency-plan.js DEFAULT_MAX_AGENTS, shared with `/work --concurrent`). It trades review throughput against the shared `gh` rate-limit budget; 1 selects the sequential path. ABSENT MEANS 3. Read through .claude/scripts/shared/lib/framework-config.js resolveReviewConcurrency(), which reports the source (`flag`, `project-config`, `default`); an invalid value (string, 0, negative, fractional) is named in its warnings and resolves to the default. On a single-issue invocation the cap is moot and the review runs inline. Top-level rather than inside reviewExpansion, which bounds epic expansion against a context budget — a different resource. It lives here rather than in .claude/metadata/ for the reason #2702 recorded: that directory is a read-only hub junction in deployed projects. Name recorded in Construction/Design-Decisions/2026-11-20-review-concurrency-cap-key.md."
+      "description": "Project default for the concurrent-reviewer cap of a multi-issue `/review-issue` (#3803): at most this many `idpf-issue-reviewer` subagents run at once. Resolution order: the `--agents N` flag, then this key, then the built-in 3 (concurrency-plan.js DEFAULT_MAX_AGENTS, the count `/work` falls back to when its machine probe fails). It trades review throughput against the shared `gh` rate-limit budget; 1 selects the sequential path. ABSENT MEANS 3. Read through .claude/scripts/shared/lib/framework-config.js resolveReviewConcurrency(), which reports the source (`flag`, `project-config`, `default`); an invalid value (string, 0, negative, fractional) is named in its warnings and resolves to the default. On a single-issue invocation the cap is moot and the review runs inline. Top-level rather than inside reviewExpansion, which bounds epic expansion against a context budget — a different resource. It lives here rather than in .claude/metadata/ for the reason #2702 recorded: that directory is a read-only hub junction in deployed projects. Name recorded in Construction/Design-Decisions/2026-11-20-review-concurrency-cap-key.md."
     },
     "tmpCleanup": {
       "type": "boolean",
@@ -468,7 +501,7 @@
         "always",
         "off"
       ],
-      "description": "Whether /work runs the independent diff-review of an issue's Refs #N commits (#3457, #4340): the Step 4g review (merge-back-gate.js review-plan) and the --concurrent Merge-Back Review Gate Tier 3 (tier3-plan) alike, the same in every /work mode. `always` (the default when the key is ABSENT) reviews every issue; `off` skips both, each skip reported. `--no-review` skips it for one run. Read through framework-config.js resolveWorkReview(); an unrecognized or retired value resolves to `always` with a warning."
+      "description": "Whether /work runs the independent diff-review of an issue's Refs #N commits (#3457, #4340): the Step 4g review (merge-back-gate.js review-plan) and the Merge-Back Review Gate Tier 3 (tier3-plan) alike, the same on every /work run. `always` (the default when the key is ABSENT) reviews every issue; `off` skips both, each skip reported. `--no-review` skips it for one run. Read through framework-config.js resolveWorkReview(); an unrecognized or retired value resolves to `always` with a warning."
     },
     "testPlanGateConfirmation": {
       "type": "string",

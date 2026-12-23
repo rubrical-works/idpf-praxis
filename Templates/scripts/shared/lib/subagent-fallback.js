@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * @description Fall back to general-purpose when a framework agent type is not found, and report it once per run (#3500)
  *
  * An Agent call naming an unregistered type fails loudly — `Agent type
@@ -18,7 +18,9 @@
  *
  * CLI (for a parent session acting on one failed spawn):
  *   node subagent-fallback.js decide --error "<Agent error text>" [--seen <file>]
- *     → { ok, fallback, role, reason, report[, warning] } ; report is null when
+ *     → { ok, fallback, role, reason, report, spawnLabel[, warning] } ; spawnLabel
+ *       is the `(model, effort)` the re-spawned general-purpose run's description
+ *       ends with (#4566); report is null when
  *       <file> already names the role or the per-role marker <file>.<role>
  *       exists (created exclusively, so concurrent calls report a role once).
  *       A failed append to <file> adds `warning`; a failed read of <file> or a
@@ -31,6 +33,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { spawnLabel, withSpawnLabel, SPAWN_LABEL } = require('./agent-override.js');
 
 // An agent name only: the captured name becomes part of a path, so a
 // separator or a traversal in the host text is never taken from it.
@@ -43,9 +46,22 @@ function notFoundType(errorText) {
   return m ? m[1] : null;
 }
 
-/** The same request as general-purpose: every field, the prompt included, kept. */
-function fallbackRequest(request) {
-  return { ...request, subagent_type: 'general-purpose' };
+/**
+ * The same request as general-purpose: every field, the prompt included, kept,
+ * except a trailing `(model, effort)` label on the description (#4566). The
+ * re-spawned run has no definition, so it is named with the general-purpose
+ * label — the request's plan-time `spawnLabels.generalPurpose` when it carries
+ * one, otherwise the project's override, else `(inherit, default)`, the
+ * session's model and effort. A description without a trailing label is kept.
+ */
+function fallbackRequest(request, root = process.cwd()) {
+  const planned = request && request.spawnLabels && request.spawnLabels.generalPurpose;
+  const label = typeof planned === 'string' && SPAWN_LABEL.test(planned)
+    ? planned
+    : spawnLabel(request && request.subagent_type, root, { definition: false });
+  const out = { ...request, subagent_type: 'general-purpose' };
+  if (typeof out.description === 'string') out.description = withSpawnLabel(out.description, label);
+  return out;
 }
 
 const definitionPath = (role) => `.claude/agents/idpf/${role}.md`;
@@ -93,7 +109,7 @@ function createFallbackRun({ root = process.cwd() } = {}) {
       if (!role) return { fallback: false };
       const reason = fallbackReason(role, root);
       if (!missing.has(role)) missing.set(role, reason);
-      return { fallback: true, role, reason, request: fallbackRequest(request) };
+      return { fallback: true, role, reason, request: fallbackRequest(request, root) };
     },
     missing: () => [...missing].map(([role, reason]) => ({ role, reason })),
     report: () => formatFallbackReport([...missing].map(([role, reason]) => ({ role, reason }))),
@@ -167,12 +183,12 @@ function cli(argv, root = process.cwd()) {
         try {
           fs.appendFileSync(seenFile, `${role}\n`);
         } catch (e) {
-          return { ok: true, fallback: true, role, reason, report, warning: `--seen could not be written: ${(e && (e.code || e.message)) || 'unknown error'}` };
+          return { ok: true, fallback: true, role, reason, report, spawnLabel: spawnLabel(role, root, { definition: false }), warning: `--seen could not be written: ${(e && (e.code || e.message)) || 'unknown error'}` };
         }
       }
     }
   }
-  return { ok: true, fallback: true, role, reason, report };
+  return { ok: true, fallback: true, role, reason, report, spawnLabel: spawnLabel(role, root, { definition: false }) };
 }
 
 if (require.main === module) {

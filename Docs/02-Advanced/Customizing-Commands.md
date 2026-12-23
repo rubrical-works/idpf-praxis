@@ -132,11 +132,12 @@ Lists all recipe categories. Currently available:
 
 | Category | Recipes | Purpose |
 |---|---|---|
-| **ci** | CI gate, CI status check, Cross-OS testing | Block workflow until CI passes |
+| **ci** | CI gate before merge, CI status check | Block workflow until CI passes |
 | **coverage** | Coverage gate, coverage report | Enforce test coverage thresholds |
+| **deployment** | Preview deploys (Vercel, Railway, Render, DigitalOcean), staging deploy on merge, production deploy on tag, health check, rollback on failure | Automate deployment to a hosting platform |
 | **docs** | Auto-changelog | Generate changelog from commits |
 | **notifications** | Slack notification | Alert on release events |
-| **security** | Dependency audit | Check for known vulnerabilities |
+| **security** | Dependency audit, Semgrep SAST | Check for known vulnerabilities and insecure code |
 | **testing** | Node.js, Python, Go, Rust, Java, Ruby, PHP, .NET, test plan generator | Run tests for your language |
 
 **`/extensions --recipes testing`** — Show recipes for a specific category.
@@ -281,15 +282,17 @@ Tell the assistant: "Add a criterion that checks whether the proposal considers 
 
 The same point exists on `/review-prd`. It does **not** exist on `/review-issue`, which is a managed command since 0.101.0: to add accessibility checks to an issue review, run `/review-issue #N --with accessibility` instead of editing an extension block.
 
-### Example 5: Linting Before Work Starts
+### Example 5: Linting Before an Issue Is Closed
 
-You want to run your linter before every `/work` cycle to start from a clean baseline.
+You want to run your linter each time you complete an issue with `/done`.
 
 ```
-/extensions --edit work:pre-work
+/extensions --edit done:pre-done
 ```
 
-Tell the assistant: "Run ESLint with --fix before starting work. Report any unfixable issues but don't block."
+Tell the assistant: "Run ESLint before completing the issue. Report any issues but don't block."
+
+`/work` is a managed command with no extension points, so a step cannot be added there.
 
 ---
 
@@ -348,7 +351,7 @@ In your project's command files, you won't see these markers — they've already
 | Task | Command |
 |---|---|
 | See all extension points | `/extensions --list` |
-| See points for one command | `/extensions --list --command work` |
+| See points for one command | `/extensions --list --command done` |
 | View an extension's content | `/extensions --view prepare-release:pre-tag` |
 | Add or edit an extension | `/extensions --edit prepare-release:pre-tag` |
 | Check formatting | `/extensions --validate` |

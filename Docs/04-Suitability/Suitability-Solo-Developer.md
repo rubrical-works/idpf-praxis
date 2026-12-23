@@ -70,7 +70,7 @@ The charter, the review commands, and the acceptance criteria are the solo devel
 
 ## Domain Specialist Coverage
 
-Solo practitioners typically wear multiple hats — product visioner, requirements author, quality reviewer, process conductor (see `../01-Getting-Started/02-Your-Role.md`). The 22 domain specialists help the AI switch context to match what you're working on:
+Solo practitioners typically wear multiple hats — product visioner, requirements author, quality reviewer, process conductor (see `../01-Getting-Started/02-Your-Role.md`). The 25 domain specialists help the AI switch context to match what you're working on:
 
 | Solo Dev Activity | Specialist | Switch With |
 |---|---|---|
@@ -112,10 +112,11 @@ Skills with lower solo relevance: `electron-development` (niche).
 
 IDPF is token-intensive. A single `/work` cycle on a non-trivial story involves:
 - Reading the command spec (~500 tokens)
-- Generating the todo list (~200 tokens)
+- Generating the task list (~200 tokens)
 - Loading the TDD methodology (~400 tokens)
 - Multiple RED-GREEN-REFACTOR cycles (variable, often 2000+ tokens per cycle)
 - Acceptance criteria verification (~300 tokens)
+- The implementer agent and the independent reviewer agent, each with its own context (variable)
 
 A productive session might work through 3-5 stories, consuming significant token volume. **A Claude subscription (Max or Pro) is the practical approach.** API-based usage works but costs add up quickly for the sustained, multi-cycle interactions that IDPF workflows produce.
 
@@ -186,7 +187,7 @@ The distinction that matters is what each produces. A spike's output is **knowle
 | No built-in time tracking | Low | Track via commit timestamps and issue close dates |
 | Branch management overhead for tiny projects | Low | Use a single `feature/` branch for all work in early stages |
 | Charter feels heavy for weekend projects | Medium | Use extraction mode on existing code; 2-3 minutes once |
-| One story at a time is slow for a reviewed backlog | Medium | `/work <epic> --concurrent` — the solo route to parallelism without setting up workstreams. Stories with disjoint `**Files to modify:**` blocks run at once in framework worktrees and merge back through a review gate; the rest run one at a time. One session, one branch, no `/plan-workstreams` |
+| One story at a time is slow for a reviewed backlog | Medium | `/work <epic>` — the solo route to parallelism without setting up workstreams. Stories with disjoint `**Files to modify:**` blocks run at once in framework worktrees and merge back through a review gate; the rest run one at a time. One session, one branch, no `/plan-workstreams` |
 
 ---
 

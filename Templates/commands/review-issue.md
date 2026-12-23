@@ -1,5 +1,5 @@
 ---
-version: "v0.131.0"
+version: "v0.132.0"
 description: Review issues against the IDPF framework's type-specific criteria.
 argument-hint: "#issue [#issue...] | --status <status> [--agents N] [--sequential] [--with ...] [--without ...] [--mode ...] [--force] [--prior-art] [--accept] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -28,6 +28,7 @@ Delegates setup to `review-preamble.js`, cleanup to `review-finalize.js`.
 
 `--no-redirect` is parsed but deliberately undocumented: internal, used by redirected review commands to avoid routing loops (#2752).
 Multi: `/review-issue #42 #43 #44` — 2+ issues reviewed concurrently by default when the Agent tool is available; one at a time under `--sequential`/`--agents 1`; no Agent tool → sequential, said once. `--status ready` selects a status. Contract: rule 09 § Concurrent multi-issue run.
+One issue: one `idpf-issue-reviewer` agent reviews it when the Agent tool is available, else inline with a one-line notice; the main session still asks every question and runs the Step 3c resolve pass; a `proposal`/`prd`/`test-plan` issue still goes to its review command. Contract: rule 09 § `/review-issue` — Workflow.
 ## Execution Instructions
 **REQUIRED:** Routed command — two-phase task creation:
 1. **Phase 1:** Single `TaskCreate` for preamble step only.
@@ -48,7 +49,7 @@ Follow `.claude/rules/09-review-execution.md` (auto-loaded at session start). It
 | Preamble `ok: false` | Report `errors[0].message` → STOP |
 | Issue not found | Preamble error → STOP |
 | Companion issue (`owner/repo#N` or URL naming another repo) | Preamble returns `COMPANION_ISSUE` naming the owning repo, before any board read → report → STOP; run the command from a checkout of that repo |
-| Issue closed | Ask user (from preamble context) |
+| Issue closed | Preamble returns `CLOSED` with no context to review → report its message, which names the reopen steps (reopen it, move it to Ready, then run `/review-issue` again) → STOP; in a multi-issue run, that member only |
 | Unknown label | Preamble uses generic criteria |
 | Finalize fails | Report error; body may already be updated |
 

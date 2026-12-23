@@ -44,22 +44,24 @@ Placeholder detection treats sections as missing if body is under 20 characters 
 
 ## Review Is Now Load-Bearing for `/work`
 
-Running `/review-issue` on an epic used to be advisory — nothing downstream checked whether it had happened. `/work` now requires a clean review before work starts, and checks review state at two moments.
+Running `/review-issue` on an epic used to be advisory — nothing downstream checked whether it had happened. `/work` now requires a clean review before work starts, and checks review state at three moments.
 
 **Once, up front, over the whole tree.** Before the first sub-issue is worked, `/work` on an epic classifies the epic itself plus every child it will process. Members that were never reviewed, or that changed since their review, are reviewed by `/work` itself — it tells you how many first, then runs each review through one `idpf-issue-reviewer` agent, moving no status while it does. A failed review stops the run; it is never counted as clean. A member found changed since its review keeps its `reviewed` label — the change is read from the body, so `pending` still means only that a review left findings — and it is reviewed again like a never-reviewed one. A member an older version of `/work` moved to `pending` for that reason is moved back to `reviewed` once its body matches its last review again, and the run report names each such restore. Members the run will not work — skipped ones, and those already In review or Done — are classified read-only and keep their labels. What is left is the members carrying unresolved findings, and for those `/work` raises **one** question: resolve them now (it hands off to `/resolve-review` naming every one of them and stops, so you re-run `/work` once they are clean) or stop. No answer proceeds past unresolved findings; only `--unreviewed` waives the requirement, and the run report names each waived issue and its state.
 
-The same up-front gate runs for a branch tracker under `--nonstop` (the tracker itself is not reviewed, since nothing reviews a branch tracker) and for any set of issues typed on one `/work` line. A typed selection of two or more also offers a third answer: exclude the members with findings and proceed with the rest, reporting which were dropped. Removing one hand-typed number from a list is an ordinary answer; removing a sub-issue from an epic is not, which is why the epic form does not offer it.
+The same up-front gate runs for a branch tracker (the tracker itself is not reviewed, since nothing reviews a branch tracker) and for any set of issues typed on one `/work` line. A typed selection of two or more also offers a third answer: exclude the members with findings and proceed with the rest, reporting which were dropped. Removing one hand-typed number from a list is an ordinary answer; removing a sub-issue from an epic is not, which is why the epic form does not offer it.
 
-**Again, per issue, as its turn begins.** Each sub-issue is classified independently when reached. A member the up-front gate already decided is not asked about twice in the same run; a member that gate never saw (added mid-run, or reached after a compaction) is caught here.
+**Again, per issue, as its turn begins.** Each sub-issue is classified independently when reached. A member the up-front gate already decided is not asked about twice in the same run; a member that gate never saw (reached after a compaction, for example) is caught here, once the run is under way. An issue you add mid-run with `add #N to work` is classified as it is added, and refused with the remedy if it has no clean review.
 
-| Review state | Single issue, epic, branch tracker, or batch | `--nonstop` |
+**Once more, before In review.** Work can change what was reviewed: an acceptance criterion reworded, a path added to `**Files to modify:**`. An issue whose reviewed content changed during the run is reviewed again before it moves to In review; findings from that review stop it, and halt a run of several issues.
+
+| Review state | Single issue, or a run's members before it starts | Once the run is under way |
 |---|---|---|
 | Never reviewed, or changed since review | `/work` reviews it first, then acts on the result | `/work` reviews it first, then acts on the result |
 | Reviewed, findings unresolved | Stops and offers `/resolve-review #N` | **Halts** |
 | Reviewed clean | Proceeds | Proceeds |
 | Indeterminate | Proceeds | Proceeds |
 
-**Why the review is required, not advised.** The review is what writes the `**Files to modify:**` declaration into each issue, and later steps depend on it: scope-drift detection during implementation, and the file-overlap planning behind `--concurrent`. Working an unreviewed issue leaves those steps with nothing to check against. **Unresolved findings halt under `--nonstop`** because they need a decision only you can make. `--nonstop` sorts each failure by kind: a failing test is fixed automatically, within a bounded number of attempts (see `/nonstop-config`), but a reviewer's flagged criteria are not something the run can fix on its own, so they are a halt.
+**Why the review is required, not advised.** The review is what writes the `**Files to modify:**` declaration into each issue, and later steps depend on it: scope-drift detection during implementation, and the file-overlap planning that decides which members of a run may work at once. Working an unreviewed issue leaves those steps with nothing to check against. **Unresolved findings met once a run is under way halt it** because they need a decision only you can make, and a run has no STOP between members to ask at. A run sorts each failure by kind: a failing test is fixed automatically, within a bounded number of attempts (see `/nonstop-config`), but a reviewer's flagged criteria are not something the run can fix on its own, so they are a halt.
 
 `--unreviewed` is not `--no-review`. `--unreviewed` waives this gate — the review of the *issue* before work. `--no-review` skips the independent review of the *finished commits* before In review.
 
@@ -69,20 +71,33 @@ An unreadable body, a contradictory `reviewed`+`pending` pair, or a `gh` outage 
 
 ---
 
-## Proposed Work Order (`--nonstop` epics and branch trackers)
+## Proposed Work Order (epics and branch trackers)
 
-Under `--nonstop`, `/work` derives a sub-issue order from declared scope and reports it against the current one before the first sub-issue is worked:
+On every epic and branch tracker run, `/work` reports four inputs together, before the first sub-issue is worked. One is applied, one is derived, one is reported and one is only proposed:
+
+| Input | What it is | Status |
+|---|---|---|
+| **Graph order** | The order the `**Depends on:**` lines force, against the declared order, naming each edge that moved a member | **Applied.** The lines are explicit, so the run works in this order and asks nothing |
+| **Heuristic suggestion** | The order suggested from declared scope (a member that creates a file another declares should come first), with the edges behind it | **Proposed.** Never applied without your acceptance |
+| **Concurrency schedule** | For a run of two or more members: which members start together, what waits on what, the run-last tail, and how many agents run at once and where that count came from | **Derived** from the graph order. Reported, never asked about |
+| **Worktree base** | What the members' worktrees are cut from: always the tracker tip, with the settings layer that registers the `WorktreeCreate` hook | **Reported** on a `worktrees:` line |
 
 ```
-Proposed work order for #2587:
-  current:  #901 → #902
+Work order for #2587:
+  declared: #901 → #902
+  graph:    #901 → #902   (no `**Depends on:**` edge moved a member)
   proposed: #902 → #901
   #902 creates declared scope src/order-helper.js that #901 also declares — provider should precede consumer
+  layers:   [#901] → [#902]; tail: none
+  agents:   3 at once — source probe (sized from this machine); other sessions: 1 counted
+  worktrees: tracker tip (WorktreeCreate hook registered in the project layer)
 ```
 
-If the orders differ you are asked to accept or keep the current one. **Accepting persists the order** into the tracker body's `**Processing Order:**` section, so it survives compaction and later runs; declining writes nothing.
+The proposal can never place a member before one it depends on: the heuristic only breaks ties the graph leaves open, and a declared `**Depends on:**` edge outranks any inference from prose.
 
-It proposes rather than applies because the derivation is deterministic but knowably incomplete — measured across a real epic it surfaced one of two genuine declared-scope collisions and reported 21 boilerplate shared-criteria matches. Since `--nonstop` removes the per-sub-issue stop where you would otherwise catch a bad order, a silent reorder would trade a knowably-wrong order for an unaccountably-wrong one, unattended.
+Only the heuristic suggestion needs acceptance; the other three are applied, derived or reported without asking. If it differs from the order in effect you are asked to accept it or keep the current one; if it matches, `/work` says so and continues. **Accepting persists the order** into the tracker body's `**Processing Order:**` section, so it survives compaction and later runs; declining writes nothing, and the run proceeds in the graph order.
+
+The suggestion is proposed rather than applied because the derivation is deterministic but knowably incomplete — measured across a real epic it surfaced one of two genuine declared-scope collisions and reported 21 boilerplate shared-criteria matches. Since a run has no per-sub-issue stop where you would otherwise catch a bad order, a silent reorder would trade a knowably-wrong order for an unaccountably-wrong one, unattended.
 
 ---
 
@@ -90,7 +105,7 @@ It proposes rather than applies because the derivation is deterministic but know
 
 A common pattern in PRD-derived backlogs: the PRD's sequential story numbering (e.g., 1.1-1.7) implies an implementation order, but the GitHub issues don't formally encode this with `Blocks`/`Blocked by` relationships.
 
-The `**Depends on:**` line in each story body is the framework's own encoding. `/create-prd` infers each story's edges from its acceptance criteria (a story that consumes what another story creates depends on it), asks you to confirm them, and refuses to write a cycle; `/create-backlog` copies the confirmed lines into the story issues as issue numbers, and offers the same inference for an older PRD whose stories state none; `/add-story` infers them for a new story among its siblings. `/work --nonstop` and `--concurrent` order stories from these lines.
+The `**Depends on:**` line in each story body is the framework's own encoding. `/create-prd` infers each story's edges from its acceptance criteria (a story that consumes what another story creates depends on it), asks you to confirm them, and refuses to write a cycle; `/create-backlog` copies the confirmed lines into the story issues as issue numbers, and offers the same inference for an older PRD whose stories state none; `/add-story` infers them for a new story among its siblings. `/work` orders stories from these lines, and runs a story only after every story it depends on has merged back.
 
 | Mode | Dependency Handling |
 |------|---------------------|

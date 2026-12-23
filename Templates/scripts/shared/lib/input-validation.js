@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * @description Input validation utilities to prevent command injection, path traversal, and ReDoS from externally-sourced inputs. Exports validateIssueNumber(), validateBranchName(), validatePath(), and related guards. Used by all preamble scripts accepting user input.
  * @checksum sha256:placeholder
  *
@@ -362,6 +362,8 @@ function checkedTarget(base, userPath) {
   return { resolved, target };
 }
 
+const notRegular = (userPath) => new Error(`Not a regular file: ${String(userPath).substring(0, 60)}`);
+
 /**
  * Throw unless the object `fd` holds is the one at `filePath`'s real path, and
  * that real path is inside the real base (#4468) — the check openVerified in
@@ -376,15 +378,17 @@ function checkedTarget(base, userPath) {
 function verifyOpenedInside(base, filePath, fd, userPath) {
   const refuse = (cause) => new Error(`Path escaped ${base} after it was opened: ${String(userPath).substring(0, 60)}${cause ? ` (${cause})` : ''}`);
   const held = fs.fstatSync(fd, { bigint: true });
-  let real, atReal;
+  if (!held.isFile()) throw notRegular(userPath);
+  let real, atReal, realBase;
   try {
     real = fs.realpathSync(filePath);
     atReal = fs.statSync(real, { bigint: true });
+    realBase = fs.realpathSync(base);
   } catch (e) {
-    // Vanished or unresolvable between the open and the verify: refused, its cause named.
+    // Path or base vanished or unresolvable between the open and the verify: refused, its cause named.
     throw refuse(e.code || e.message);
   }
-  if (escapes(fs.realpathSync(base), real)) throw refuse();
+  if (escapes(realBase, real)) throw refuse();
   if (atReal.dev !== held.dev || atReal.ino !== held.ino) throw refuse();
 }
 
@@ -407,12 +411,14 @@ function closeQuietly(fd) {
  */
 function openNoFollow(target, flags, userPath, noFollow = fs.constants.O_NOFOLLOW || 0) {
   const becameLink = () => new Error(`Path became a symlink before it was opened: ${String(userPath).substring(0, 60)}`);
-  if (!noFollow) {
-    let isLink = false;
-    try { isLink = fs.lstatSync(target).isSymbolicLink(); } catch (e) { if (!MISSING_PATH_CODES.has(e.code)) throw e; }
-    if (isLink) throw becameLink();
-  }
-  try { return fs.openSync(target, flags | noFollow, 0o666); } catch (e) {
+  let st = null;
+  try { st = fs.lstatSync(target); } catch (e) { if (!MISSING_PATH_CODES.has(e.code)) throw e; }
+  if (st && st.isSymbolicLink()) { if (!noFollow) throw becameLink(); }
+  // A FIFO or device would block the open or hand back a non-file (#4470).
+  else if (st && !st.isFile() && !st.isDirectory()) throw notRegular(userPath);
+  // O_NONBLOCK: an object swapped for a FIFO after the lstat fails or returns
+  // at once and verifyOpenedInside refuses it, rather than blocking.
+  try { return fs.openSync(target, flags | noFollow | (fs.constants.O_NONBLOCK || 0), 0o666); } catch (e) {
     if (e.code === 'ELOOP') throw becameLink();
     throw e;
   }

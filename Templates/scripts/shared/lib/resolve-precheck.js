@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * resolve-precheck.js — /resolve-review's deterministic check of its own edits
  * before the Step 4 re-review (#3542).
  *
@@ -37,6 +37,9 @@ const { checkDeclaredScope } = require('./declared-scope-check.js');
 const { stripGateSuffix } = require('./review-body-hash.js');
 // One flag-value reader, shared with review-references.js (#3627, #3664).
 const { readFlagValues } = require('./command-args.js');
+// /review-issue's issue-argument parser (#4217), shared so $ISSUE resolves here
+// exactly as it does in the preambles (#4510).
+const { parseIssueArgument } = require('./issue-ref-match.js');
 
 // gh.js ships only with enableGitHubWorkflow and this script may ship without it,
 // so the implementer guard (#4090, #4109) is loaded at call time and skipped
@@ -222,7 +225,8 @@ function defaultFetchBody(issue) {
  * their edits. An empty body is an error, never a body with no declaration.
  *
  * @param {string[]} argv
- * @param {{ fetchBody?: (issue: number) => string }} [deps]
+ * @param {{ fetchBody?: (issue: number) => string, localRepo?: string|null }} [deps]
+ *   localRepo: this repository's owner/repo; absent reads `.gh-pmu.json` at the checkout root above the cwd
  * @returns {{ ok: true, body: string, issue: number|undefined, source: 'file'|'issue' }
  *   | { ok: false, error: { code: string, message: string } }}
  */
@@ -232,16 +236,25 @@ function resolveBody(argv, deps = {}) {
   // value (#3600, #3664): `--issue --body-file x` must not read `--body-file`
   // as the issue, and `--issue 5 --body-file` must not fetch #5's body.
   const { arg, flagAsValue: missingValue } = readFlagValues(argv);
-  // A positive integer, checked the way review-preamble.js checks it: an
-  // invalid value is named, not reported as a missing argument (#3600).
+  // Checked the way review-preamble.js checks it, through parseIssueArgument:
+  // a positive integer, or owner/repo#N or an issue URL naming this repository
+  // (#4510). An invalid value is named, not reported as a missing argument (#3600).
   const rawIssue = arg('--issue');
   let issue;
   if (rawIssue !== undefined) {
-    const num = parseInt(rawIssue, 10);
-    if (isNaN(num) || num <= 0 || String(num) !== rawIssue) {
-      return fail('INVALID_ARGUMENT', `Invalid --issue value: ${rawIssue} (expected a positive integer)`);
+    // No localRepo → .gh-pmu.json at the checkout root above the cwd, so a run
+    // from a subdirectory still recognizes this repository (#4510).
+    const repoOpts = Object.prototype.hasOwnProperty.call(deps, 'localRepo')
+      ? { localRepo: deps.localRepo }
+      : { root: require('./change-preview.js').findRepoRoot(process.cwd()) };
+    const parsed = parseIssueArgument(rawIssue, repoOpts);
+    if (parsed && parsed.companion) {
+      return fail('COMPANION_ISSUE', `--issue ${parsed.companion.ref} belongs to ${parsed.companion.repo}, not to this repository: resolve-precheck.js checks this repository's issues only.`);
     }
-    issue = num;
+    if (!parsed || !parsed.issue) {
+      return fail('INVALID_ARGUMENT', `Invalid --issue value: ${rawIssue} (expected a positive integer, owner/repo#N or an issue URL naming this repository)`);
+    }
+    issue = parsed.issue;
   }
   const bodyFile = arg('--body-file');
   const beforeFile = arg('--before-file');
@@ -252,7 +265,7 @@ function resolveBody(argv, deps = {}) {
   try {
     if (bodyFile) { body = fs.readFileSync(bodyFile, 'utf8'); source = 'file'; }
     else if (issue) { body = (deps.fetchBody || defaultFetchBody)(issue); source = 'issue'; }
-    else return fail('MISSING_ARGUMENT', 'Usage: resolve-precheck.js --issue <N> [--body-file <path>] [--before-file <path>]');
+    else return fail('MISSING_ARGUMENT', 'Usage: resolve-precheck.js --issue <N|owner/repo#N|issue URL> [--body-file <path>] [--before-file <path>]');
   } catch (e) {
     return fail('BODY_UNREADABLE', `Could not read the body of ${bodyFile || `#${issue}`}: ${e.message}`);
   }

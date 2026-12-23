@@ -3,7 +3,7 @@
   "version": 1,
   "_meta": {
     "description": "Repairable review criteria, keyed by criterion id (#3544). Replaces the hardcoded AUTO_FIXABLE_CRITERIA list in review-format.js. Read by .claude/scripts/shared/lib/review-repair.js for both /review-issue (pre-finalize repairs) and /resolve-review (Pass 1 auto-fix).",
-    "preFinalize": "true: /review-issue writes the repair into the body before Step 3 finalize, without a prompt, when the finding carries a concrete fix. false: /resolve-review Pass 2 asks for it, after finalize, carrying the entry as the finding's repair { kind, description } to shape the change the Accept suggestion question shows — the fix needs content only the user can approve (repro steps, a proposed solution) (#3548).",
+    "preFinalize": "true: /review-issue writes the repair before Step 3 finalize, without a prompt, when the finding carries a concrete fix — into the body, the board priority (priority) or the issue title (title). false: /resolve-review Pass 2 asks for it, after finalize, carrying the entry as the finding's repair { kind, description } to shape the change the Accept suggestion question shows — the fix needs content only the user can approve (repro steps, a proposed solution) (#3548).",
     "types": "Issue types the entry applies to.",
     "modes": "Review modes the entry applies to (review-mode-criteria.json modes).",
     "env": "dev: applies only in the framework dev repo, matching the criterion's own env (CommandsSrc/ present). Absent: everywhere."
@@ -53,11 +53,11 @@
       "description": "Append the test-only acceptance criterion the review wrote, and add its test files to **Files to modify:** (#3588). Guarded by review-repair.js classifyRepair: every path the AC names or adds must be a test path under test-coverage-conventions.json that a declared suite runs; otherwise not repairable, and the finding goes to /resolve-review Pass 2."
     },
     "title-clear": {
-      "kind": "model-authored",
-      "preFinalize": false,
+      "kind": "title",
+      "preFinalize": true,
       "types": ["bug", "enhancement", "story", "epic", "generic"],
       "modes": ["solo", "team", "enterprise"],
-      "description": "Reword the title; /resolve-review shows it in the question."
+      "description": "Rename the issue with the new title the review wrote, keeping the type prefix (review-repair.js applyTitleRepair, #4615). No repair without a concrete new title: the finding goes to /resolve-review Pass 2, which shows the rewording in the question. A branch tracker (a Branch: title) is never renamed: its title holds the branch name."
     },
     "ac-present": {
       "kind": "model-authored",

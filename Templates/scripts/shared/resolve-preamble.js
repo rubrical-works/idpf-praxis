@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * @description Consolidate /resolve-review setup into a single script call. Parses review comments from the issue, extracts individual findings with severity and status, classifies each as auto-fixable or requiring user input, reports the issue's type so an epic can be expanded, and returns structured envelope for LLM-driven resolution.
  * @checksum sha256:placeholder
  *
@@ -15,6 +15,8 @@ const {
   FINDING_LINE_PATTERN,
   FINDING_ID_PATTERN,
   criterionNameKey,
+  acVerdictRows,
+  acVerdictId,
 } = require('./lib/review-format');
 const { repairEntry } = require('./lib/review-repair.js');
 const fs = require('fs');
@@ -22,7 +24,7 @@ const path = require('path');
 const { resolveIssueType } = require('./lib/issue-type.js');
 const { normalizeEol } = require('./lib/normalize-eol.js');
 const { reportUnrecognizedFlags } = require('./lib/command-args.js');
-const { findLatestReview, extractRecommendation, classifyReviewState, STATES } = require('./review-state.js');
+const { findLatestReview, extractRecommendation, classifyReviewState, STATES, readReviewStatusesMarker } = require('./review-state.js');
 const { parseIssueArgument, companionIssueError } = require('./lib/issue-ref-match.js');
 
 // ─── Argument Parsing ───
@@ -138,6 +140,54 @@ function parseFindings(body) {
     }
   }
 
+  return [...findings, ...countedPasses(body, findings)];
+}
+
+/**
+ * The passes a delta re-review counted instead of listing (#4519), read back
+ * from its hidden `review-statuses` line so `passed` holds every criterion, as
+ * it does for a full-format comment. Each comes back as a pass finding keyed by
+ * its criterion id (or, with none, its name key). A comment without the line —
+ * every full-format comment — adds nothing.
+ *
+ * @param {string} body - Review comment body
+ * @param {object[]} listed - the finding lines already parsed from it
+ * @returns {object[]}
+ */
+function countedPasses(body, listed) {
+  const statuses = readReviewStatusesMarker(body);
+  if (!statuses) return [];
+  const keyOf = (f) => f.id || `name:${criterionNameKey(f.criterion)}`;
+  const seen = new Set(listed.map(keyOf));
+  const out = [];
+  for (const [key, status] of Object.entries(statuses.criteria)) {
+    if (status !== 'pass' || seen.has(key)) continue;
+    const named = key.startsWith('name:');
+    const finding = { status: 'pass', criterion: named ? key.slice(5) : key, evidence: 'passes as in the previous review (counted, not repeated)' };
+    if (!named) finding.id = key;
+    out.push(finding);
+  }
+  return out;
+}
+
+// ─── Acceptance-Criterion Verdicts (#4614) ───
+
+/**
+ * The warn and fail rows of a review comment's verdict table as findings. A
+ * verdict has no finding line, so the table is the only place it is recorded.
+ * Kept apart from parseFindings(), which reads finding lines only.
+ *
+ * @param {string} body - Review comment body
+ * @returns {object[]}
+ */
+function parseAcVerdictFindings(body) {
+  const findings = [];
+  for (const [index, emoji, criterion, , evidence = ''] of acVerdictRows(body)) {
+    const status = statusForEmoji(emoji);
+    // A pass or a gate verdict leaves nothing to resolve.
+    if (status !== 'warn' && status !== 'fail') continue;
+    findings.push({ status, criterion, evidence, id: acVerdictId(index) });
+  }
   return findings;
 }
 
@@ -186,6 +236,30 @@ function parseSuggestions(body) {
   return out;
 }
 
+// ─── Repairs (#4615) ───
+
+/**
+ * The criterion ids the review comment's `### Repairs` table records as
+ * repaired (`review-finalize.js` formatRepairsTable). Finalize now records a
+ * repaired finding as passing (`applySettledStatuses`, #4613); in a comment
+ * posted earlier it keeps its warn or fail line, and the table is the only
+ * record that it is settled.
+ *
+ * @param {string} body - Review comment body
+ * @returns {Set<string>}
+ */
+function parseRepaired(body) {
+  const repaired = new Set();
+  const lines = normalizeEol(String(body || '')).split('\n');
+  const start = lines.findIndex((l) => l.trim() === '### Repairs');
+  if (start === -1) return repaired;
+  for (let i = start + 1; i < lines.length && !lines[i].startsWith('#'); i++) {
+    const [, criterion = '', result = ''] = lines[i].split('|').map((c) => c.trim());
+    if (result === `${EMOJI.pass} repaired`) repaired.add(criterion.replace(/`/g, ''));
+  }
+  return repaired;
+}
+
 // ─── Recommendation Extraction ───
 
 // extractRecommendation moved to review-state.js with findLatestReview (#3632).
@@ -231,9 +305,11 @@ function resolveCriterionId(f) {
 
 const ISSUE_TYPES = new Set(['bug', 'enhancement', 'story', 'epic', 'generic']);
 
-// preFinalize repairs the review itself already attempted and refused: a finding
-// of these kinds that reaches /resolve-review is user input (#3588, #4131).
-const REVIEW_REFUSED_KINDS = new Set(['test-ac', 'deployment-impact']);
+// preFinalize repair kinds Pass 1 cannot apply: a warn or fail of these kinds is
+// never auto-fixable (#3588, #4131). It is user input, except a `title` one the
+// Repairs table records as repaired, which is settled (#4615) — a line only a
+// comment posted earlier carries.
+const REVIEW_REFUSED_KINDS = new Set(['test-ac', 'deployment-impact', 'title']);
 
 /**
  * Sort findings into passed / autoFixable / needsUserInput. The bucket is
@@ -250,9 +326,17 @@ const REVIEW_REFUSED_KINDS = new Set(['test-ac', 'deployment-impact']);
  * The same holds for `deployment-impact` (#4131): such a finding survived the
  * review's 2a-vi `applyDeploymentImpactRepair()`, which refused it
  * (`already-present` or `unclassified`), and Pass 1 cannot write the line.
+ * And for `title` (#4615): the review renames an issue itself, and finalize
+ * records a repaired finding as passing, so a renamed `title-clear` takes the
+ * pass branch. The `repaired: true` branch serves a comment posted earlier,
+ * whose renamed `title-clear` kept its warn or fail line: one `ctx.repaired`
+ * names goes to `passed` carrying `repaired: true`, neither asked nor accepted
+ * again. A warn or fail it does not name had no concrete new title, or the
+ * write was refused, and the user settles the wording.
  *
  * @param {object[]} findings
- * @param {{ type?: string }} [ctx] - the issue type, when known, filters entries
+ * @param {{ type?: string, repaired?: Set<string> }} [ctx] - the issue type, when
+ *   known, filters entries; `repaired` is parseRepaired()'s set
  */
 function classifyFindings(findings, ctx = {}) {
   const passed = [];
@@ -271,6 +355,8 @@ function classifyFindings(findings, ctx = {}) {
     const entry = (f.status === 'fail' || f.status === 'warn') ? repairEntry(f.id, { type }) : null;
     if (f.status === 'pass' || f.status === 'skip') {
       passed.push(f);
+    } else if (entry && entry.kind === 'title' && ctx.repaired && ctx.repaired.has(f.id)) {
+      passed.push({ ...f, repaired: true });
     } else if (entry && entry.preFinalize && !REVIEW_REFUSED_KINDS.has(entry.kind)) {
       // A deterministic repair (priority, Depends on).
       autoFixable.push(f);
@@ -431,9 +517,9 @@ async function main() {
   }
 
   // Parse findings from review body
-  const findings = parseFindings(reviewResult.body);
+  const findings = [...parseFindings(reviewResult.body), ...parseAcVerdictFindings(reviewResult.body)];
   const recommendation = extractRecommendation(reviewResult.body);
-  const classified = classifyFindings(findings, { type: issueType });
+  const classified = classifyFindings(findings, { type: issueType, repaired: parseRepaired(reviewResult.body) });
 
   const suggestions = parseSuggestions(reviewResult.body);
 
@@ -463,6 +549,7 @@ module.exports = {
   resolveIssueType,
   findLatestReview,
   parseFindings,
+  parseAcVerdictFindings,
   parseSuggestions,
   classifyFindings,
   criterionNameIndex,

@@ -12,12 +12,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4 # nosemgrep: github-actions-mutable-action-tag -- first-party action kept on its major tag and updated by Dependabot; Docs/03-Philosophy/CI-Philosophy.md rates SHA pinning Partial (open question 47)
+        uses: actions/checkout@v7 # nosemgrep: github-actions-mutable-action-tag -- first-party action kept on its major tag, which tests/ci/dist-workflow-action-tags.test.js keeps current; Docs/03-Philosophy/CI-Philosophy.md rates SHA pinning Partial (open question 47)
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4 # nosemgrep: github-actions-mutable-action-tag -- first-party action kept on its major tag and updated by Dependabot; Docs/03-Philosophy/CI-Philosophy.md rates SHA pinning Partial (open question 47)
+        uses: actions/setup-node@v7 # nosemgrep: github-actions-mutable-action-tag -- first-party action kept on its major tag, which tests/ci/dist-workflow-action-tags.test.js keeps current; Docs/03-Philosophy/CI-Philosophy.md rates SHA pinning Partial (open question 47)
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Validate distribution integrity
         run: node validate-dist.js

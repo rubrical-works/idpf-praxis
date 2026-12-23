@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * @description Shared review format constants, emoji markers, section headers, and regex patterns for deterministic comment formatting and parsing. Exports EMOJI, SECTION_HEADERS, PATTERNS, and formatting helpers. Used by review-finalize.js and resolve-preamble.js.
  * @checksum sha256:placeholder
  *
@@ -13,6 +13,7 @@
 // ─── Emoji Markers (derived from findings-schema.json) ───
 
 const findingsSchema = require('./findings-schema.json');
+const { computeFenceMask } = require('./checkbox-scan.js');
 const { normalizeEol } = require('./normalize-eol.js');
 const EMOJI = { ...findingsSchema.statusEmoji };
 
@@ -22,6 +23,7 @@ const SECTION_HEADERS = {
   findings: '### Findings',
   autoEvaluated: '#### Auto-Evaluated',
   userEvaluated: '#### User-Evaluated',
+  acVerdicts: '### Acceptance Criteria Verdicts',
   suggestions: '### Suggestions',
   recommendation: '### Recommendation',
   strengths: '**Strengths:**',
@@ -38,7 +40,8 @@ const SECTION_HEADERS = {
 const REVIEW_HEADER_PATTERN = /^## (Issue|Proposal|PRD|Test Plan) Review #(\d+)\s*—\s*(\d{4}-\d{2}-\d{2})/m;
 
 // The `**Reviews:** N` body marker review-finalize.js writes (#2880). One
-// definition for the five readers and the two locators that insert above it.
+// definition for its readers, which take it through findReviewsMarker, and the
+// two locators that insert above it.
 //
 // Anchored to a whole line: the marker is only ever written as a line of its
 // own, and an unanchored match read — and finalize then rewrote — the first
@@ -50,6 +53,30 @@ const REVIEW_HEADER_PATTERN = /^## (Issue|Proposal|PRD|Test Plan) Review #(\d+)\
 // Matches: **Reviews:** 3
 // Does not match: the issue carries `**Reviews:** 1` in the body
 const REVIEWS_MARKER_PATTERN = /^\*\*Reviews:\*\*[ \t]*(\d+)[ \t]*\r?$/m;
+
+/**
+ * The first standalone marker line outside every fenced code block (#4612): a
+ * line quoted in a fence belongs to the quote, so it is neither read nor
+ * incremented.
+ *
+ * @param {string} [body]
+ * @returns {RegExpExecArray|null} REVIEWS_MARKER_PATTERN's match on that line,
+ *   `index` being its offset in the whole body
+ */
+function findReviewsMarker(body) {
+  const lines = String(body || '').split('\n');
+  const fenced = computeFenceMask(lines);
+  let lineStart = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const match = fenced[i] ? null : REVIEWS_MARKER_PATTERN.exec(lines[i]);
+    if (match) {
+      match.index += lineStart;
+      return match;
+    }
+    lineStart += lines[i].length + 1;
+  }
+  return null;
+}
 
 // Matches malformed headers: ## Issue Review #undefined — 2026-03-13
 const MALFORMED_REVIEW_HEADER_PATTERN = /^## (Issue|Proposal|PRD|Test Plan) Review #(undefined|NaN|null)\s*—\s*(\d{4}-\d{2}-\d{2})/m;
@@ -150,6 +177,49 @@ function parseReviewComment(commentBody) {
   return result;
 }
 
+// ─── Verdict Table (#4614) ───
+
+// review-finalize.js writes the verdict table and reads it back on a re-review;
+// resolve-preamble.js reads it too, so both split a row with this one helper.
+
+/** Table cells split as GFM splits them: a backslash escapes the next character. */
+function tableCells(row) {
+  const t = row.trim().replace(/^\|/, '');
+  const cells = [];
+  let cur = '';
+  for (let i = 0; i < t.length; i++) {
+    if (t[i] === '\\' && i + 1 < t.length) { cur += t[i + 1]; i++; continue; }
+    if (t[i] === '|') { cells.push(cur.trim()); cur = ''; continue; }
+    cur += t[i];
+  }
+  if (cur.trim() !== '') cells.push(cur.trim());
+  return cells;
+}
+
+/**
+ * The verdict table's rows in a review comment, each as its cells: index,
+ * status emoji, criterion, phase, evidence. Only rows under the table's own
+ * heading count, so the Repairs table and a quoted row are never read.
+ *
+ * @param {string} body - Review comment body
+ * @returns {string[][]}
+ */
+function acVerdictRows(body) {
+  const rows = [];
+  let inTable = false;
+  for (const line of normalizeEol(String(body || '')).split('\n')) {
+    if (/^#{2,4}\s/.test(line)) inTable = line.trim() === SECTION_HEADERS.acVerdicts;
+    else if (inTable && /^\|\s*\d+\s*\|/.test(line)) rows.push(tableCells(line));
+  }
+  return rows;
+}
+
+// An acceptance criterion has no criterion id, so its verdict finding is named
+// by its index. resolve-preamble.js writes the id and accept-classifier.js
+// holds by it, so both take the shape from here.
+const acVerdictId = (index) => `ac-verdict-${Number(index)}`;
+const AC_VERDICT_ID_PATTERN = /^ac-verdict-\d+$/;
+
 // ─── Finding Criterion Id (#3544) ───
 
 // review-finalize.js appends a finding's criterion id to its line as a hidden
@@ -186,12 +256,16 @@ module.exports = {
   SECTION_RECOMMENDATION,
   REVIEW_HEADER_PATTERN,
   REVIEWS_MARKER_PATTERN,
+  findReviewsMarker,
   MALFORMED_REVIEW_HEADER_PATTERN,
   REVIEW_TYPES,
   FINDING_LINE_PATTERN,
   RECOMMENDATION_PATTERN,
   FINDING_ID_PATTERN,
   criterionNameKey,
+  acVerdictRows,
+  acVerdictId,
+  AC_VERDICT_ID_PATTERN,
   formatFindingLine,
   parseReviewComment,
 };

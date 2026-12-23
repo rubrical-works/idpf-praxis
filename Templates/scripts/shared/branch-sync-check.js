@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * @description Check branch sync status with upstream. Detects behind, ahead,
  *   diverged, and no-upstream states, and reports the post-fetch upstream tip.
  *   On diverged, derives the analysis a person needs to pick a recovery path
@@ -426,32 +426,42 @@ function detectBranchSync() {
 //  Main Entry Point
 // ======================================
 
-if (require.main === module) {
-  const result = detectBranchSync();
+/**
+ * The /work Step 1c action for a sync result (#4493), so the rule acts on a
+ * verdict rather than branching on the status itself:
+ *   offer-ff        `behind`, no conflicting paths — offer the fast-forward
+ *   ask-stale-base  `behind`, conflicting paths — no pull offer; ask whether to
+ *                   continue on the stale base or STOP
+ *   stop            `diverged` — report ahead/behind and STOP
+ *   continue        every other status, `upstream-gone` included (#3273) — it
+ *                   is reported, never read as `no-upstream`
+ *   warn-continue   the status could not be determined (`success: false`)
+ * @param {{status: string, conflictingPaths?: string[]}|null} result
+ * @returns {'offer-ff'|'ask-stale-base'|'stop'|'continue'|'warn-continue'}
+ */
+function workAction(result) {
+  if (!result) return 'warn-continue';
+  if (result.status === 'behind') return (result.conflictingPaths || []).length > 0 ? 'ask-stale-base' : 'offer-ff';
+  if (result.status === 'diverged') return 'stop';
+  return 'continue';
+}
 
+/**
+ * The CLI envelope for a detectBranchSync() result (null when undetermined).
+ * @returns {{success: boolean, message: string, data: object}}
+ */
+function buildEnvelope(result) {
   if (!result) {
-    console.log(JSON.stringify({
-      success: false,
-      message: 'Could not determine branch sync status.',
-      data: { skipped: true }
-    }));
-    process.exit(0);
+    return { success: false, message: 'Could not determine branch sync status.', data: { skipped: true, workAction: workAction(null) } };
   }
+  const skipped = result.status === 'up-to-date' || result.status === 'no-upstream'
+    ? { skipped: result.status === 'no-upstream' }
+    : {};
+  return { success: true, message: buildMessage(result), data: { ...result, ...skipped, workAction: workAction(result) } };
+}
 
-  if (result.status === 'up-to-date' || result.status === 'no-upstream') {
-    console.log(JSON.stringify({
-      success: true,
-      message: buildMessage(result),
-      data: { ...result, skipped: result.status === 'no-upstream' }
-    }));
-    process.exit(0);
-  }
-
-  console.log(JSON.stringify({
-    success: true,
-    message: buildMessage(result),
-    data: result
-  }));
+if (require.main === module) {
+  console.log(JSON.stringify(buildEnvelope(detectBranchSync())));
 }
 
 /**
@@ -485,6 +495,8 @@ function buildMessage(result) {
 module.exports = {
   parseSyncStatus,
   buildMessage,
+  workAction,
+  buildEnvelope,
   parsePorcelainPaths,
   fetchUpstream,
   detectConflictingPaths,

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * @description Provision, record, inspect and tear down the board fixtures a qa-required issue declares under `### Fixtures`, for /qa outcome 3 (#2827). `--provision` creates exactly the declared issues (a root with children, or a root-less selection), assigns children through assign-branch.js, labels `reviewed` items directly, and writes `**Fixtures created:**` into the QA body; `--teardown` deletes exactly the recorded numbers, children first; `--status` reports each recorded number as exists, deleted or unknown. One injectable exec, so the whole cycle runs against a mocked board. The consent gates live in the command spec, not here.
  * @checksum sha256:placeholder
  *
@@ -39,6 +39,7 @@
 const fs = require('fs');
 const path = require('path');
 
+const { computeFenceMask } = require('./lib/checkbox-scan.js');
 const { execTimed } = require('./lib/exec.js');
 const { normalizeEol } = require('./lib/normalize-eol.js');
 
@@ -80,13 +81,17 @@ function parseArgs(argv) {
  *   - <type>: "<title>" [label:<name>]... [reviewed]
  * Indented two spaces, an item is a child of the preceding top-level item.
  * Line numbers in messages are relative to the section, heading = line 1.
+ * A fenced line is quoted text: never the heading, an item or the end of the
+ * section (#4625).
  *
  * @returns {{ok: true, declaration: object} | {ok: false, code: string, message: string}}
  */
 function parseFixturesSection(body) {
   // A CRLF body would leave `\r` before each item regex's `$` (#3064).
   const lines = normalizeEol(String(body || '')).split('\n');
-  const start = lines.findIndex((l) => l.trim() === FIXTURES_HEADING);
+  const fenced = computeFenceMask(lines);
+  // Four or more spaces make an indented code block, which the mask does not cover.
+  const start = lines.findIndex((l, i) => !fenced[i] && l.replace(/^ {0,3}/, '').trimEnd() === FIXTURES_HEADING);
   if (start === -1) {
     return { ok: false, code: 'NO_FIXTURES_SECTION', message: `No \`${FIXTURES_HEADING}\` section in the QA body.` };
   }
@@ -101,7 +106,7 @@ function parseFixturesSection(body) {
   for (let i = start + 1; i < lines.length; i++) {
     const raw = lines[i];
     const lineNo = i - start + 1;
-    if (raw.trim() === '') continue;
+    if (fenced[i] || raw.trim() === '') continue;
     // The section ends at the next heading or bold-colon line.
     if (/^#{1,6}\s/.test(raw) || /^\*\*[^*]+:\*\*/.test(raw)) break;
 
@@ -192,9 +197,18 @@ function formatCreatedLine({ shape, root, numbers, date }, now) {
 
 const CREATED_LINE = /^\*\*Fixtures created:\*\* (tree|selection) ([^\n(]*)\((\d{4}-\d{2}-\d{2})\)[ \t]*$/m;
 
+// The one record locator for read, rewrite and strip: a whole line outside any
+// code block. A mention in prose or a quoted example is not the record (#4617).
+function findCreatedLine(lines) {
+  const fenced = computeFenceMask(lines);
+  return lines.findIndex((l, i) => !fenced[i] && CREATED_LINE.test(l));
+}
+
 function parseCreatedLine(body) {
-  const m = String(body || '').match(CREATED_LINE);
-  if (!m) return { found: false, shape: null, root: null, numbers: [], date: null };
+  const lines = String(body || '').split('\n');
+  const at = findCreatedLine(lines);
+  if (at === -1) return { found: false, shape: null, root: null, numbers: [], date: null };
+  const m = lines[at].match(CREATED_LINE);
   const numbers = [...m[2].matchAll(/#(\d+)/g)].map((x) => parseInt(x[1], 10));
   const shape = m[1];
   return { found: true, shape, root: shape === 'tree' ? numbers[0] : null, numbers, date: m[3] };
@@ -202,19 +216,30 @@ function parseCreatedLine(body) {
 
 function replaceOrInsertCreatedLine(body, line) {
   const base = String(body || '');
-  if (CREATED_LINE.test(base)) return base.replace(CREATED_LINE, line);
+  const lines = base.split('\n');
+  const at = findCreatedLine(lines);
+  if (at !== -1) {
+    lines[at] = lines[at].replace(CREATED_LINE, line);
+    return lines.join('\n');
+  }
   // Above the Prior Art / Reviews footer where one exists, so the record reads
-  // as part of the QA body rather than after its metadata.
-  const footer = base.match(/\n\*\*(Prior Art|Reviews):\*\*/);
-  if (footer) {
-    const at = base.indexOf(footer[0]);
-    return `${base.slice(0, at).replace(/\s+$/, '')}\n\n${line}\n${base.slice(at)}`;
+  // as part of the QA body rather than after its metadata. A footer line inside
+  // a code block is quoted text (#4611).
+  const fenced = computeFenceMask(lines);
+  const footer = lines.findIndex((l, i) => i > 0 && !fenced[i] && /^\*\*(Prior Art|Reviews):\*\*/.test(l));
+  if (footer !== -1) {
+    // The newline that ends the line above the footer.
+    const end = lines.slice(0, footer).join('\n').length;
+    return `${base.slice(0, end).replace(/\s+$/, '')}\n\n${line}\n${base.slice(end)}`;
   }
   return `${base.replace(/\s+$/, '')}\n\n${line}\n`;
 }
 
 function stripCreatedLine(body) {
-  return normalizeEol(String(body || '')).replace(/\n?[^\n]*\*\*Fixtures created:\*\*[^\n]*\n?/, '\n').replace(/\n{3,}/g, '\n\n');
+  const lines = normalizeEol(String(body || '')).split('\n');
+  const at = findCreatedLine(lines);
+  if (at !== -1) lines.splice(at, 1);
+  return lines.join('\n').replace(/\n{3,}/g, '\n\n');
 }
 
 // ─── envelopes ───

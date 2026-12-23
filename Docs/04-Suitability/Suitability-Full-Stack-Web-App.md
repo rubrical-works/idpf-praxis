@@ -13,7 +13,7 @@ Full-stack web applications — a frontend (React, Vue, Svelte, Angular), a back
 
 ## Domain Specialist Coverage
 
-Full-stack work requires switching between concerns frequently. The 22 domain specialists provide focused expertise at each layer:
+Full-stack work requires switching between concerns frequently. The 25 domain specialists provide focused expertise at each layer:
 
 | Layer | Specialist(s) | Fit |
 |---|---|---|
@@ -89,13 +89,13 @@ Epic: "Data Layer"              Epic: "API Layer"           Epic: "Frontend"
     TDD cycle                       TDD cycle                   TDD cycle
 ```
 
-Each story gets its own TDD cycle with the appropriate domain specialist active. The stories are worked sequentially with STOP boundaries between them, preventing the AI from batch-implementing across layers and introducing cross-layer bugs.
+Each story gets its own TDD cycle with the appropriate domain specialist active. Worked one at a time with `/work #N`, each story ends at a STOP boundary. `/work <epic>` runs the whole epic with one STOP at the end, but a story does not start until every story it depends on has merged back. Either way, the AI cannot batch-implement across dependent layers and introduce cross-layer bugs.
 
 ### Why Sequential Matters for Full-Stack
 
-Full-stack features have **layer dependencies**. The frontend needs the API, the API needs the database. Working data→API→frontend ensures each layer is tested and committed before the next layer builds on it. If the AI implements all three layers in parallel (as it will try to do without STOP boundaries), a schema change late in development cascades into broken API tests and frontend components.
+Full-stack features have **layer dependencies**. The frontend needs the API, the API needs the database. Working data→API→frontend ensures each layer is tested and committed before the next layer builds on it. If the AI implements all three layers in parallel (as it will try to do without a gate), a schema change late in development cascades into broken API tests and frontend components.
 
-IDPF's per-story STOP boundaries enforce this natural dependency order.
+Within an epic, IDPF enforces this order from each story's `**Depends on:**` line. When the layers are separate epics, as above, you set the order by working the data epic first, then the API, then the frontend.
 
 ---
 
@@ -172,7 +172,7 @@ Each `/work` cycle produces tested, committed code for one layer before the next
 
 Full-stack web applications are IDPF's bread and butter. The domain specialists map cleanly to the frontend/backend/data split, the skills cover the full testing pyramid, and the PRD-to-backlog decomposition naturally produces layer-organized stories. The sequential work/done cycle with specialist switching prevents the cross-layer bugs that plague full-stack development when all layers are built simultaneously. Expected framework utilization: ~85-95%.
 
-**Concurrent runs (`/work --concurrent`):** a mixed benefit. Stories split along the layers — a frontend component, an API route, a migration — declare disjoint files and run at once; a feature whose stories all touch the shared API client or a generated OpenAPI schema does not, until those files are declared as derived artifacts or accumulators under `concurrency` (Phase 1). Run the profiler first to see which.
+**Concurrent runs (`/work <epic>`):** a mixed benefit. Stories split along the layers — a frontend component, an API route, a migration — declare disjoint files and run at once; a feature whose stories all touch the shared API client or a generated OpenAPI schema does not, until those files are declared as derived artifacts or accumulators under `concurrency` (Phase 1). Run the profiler first to see which.
 
 ---
 

@@ -1,41 +1,39 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
- * concurrency-plan.js — Disjointness over declared scope, and the
- * `--concurrent` grouping plan (#3126, PRD Concurrent-Work Story 1.9)
+ * @framework-script 0.132.0
+ * concurrency-plan.js — Disjointness over declared scope, and the plan the
+ * rolling schedule runs on every run of two or more members (#3126, #3274,
+ * #4528)
  *
- * `--concurrent` may run only sub-issues that PROVABLY cannot collide at
- * once, and the only proof the framework has is each member's declared
- * scope — the `Files to modify:` block `parseDeclaredScope` reads for the
- * Step 4c drift gate. So a member falls to the sequential TAIL when:
+ * Two members may run at once only when they PROVABLY cannot collide, and the
+ * only proof the framework has is each member's declared scope — the
+ * `Files to modify:` block `parseDeclaredScope` reads for the Step 4c drift
+ * gate. So a member falls to the run-last TAIL — run after every other
+ * member, one at a time, still through an agent — when:
  *   - its scope is UNDECLARED (no `Files to modify:`, or one with no
  *     backticked path) — nothing can be proved about it;
  *   - the protected-path list (`scope-drift-protected-paths.json`) is
  *     UNREADABLE (#3266) — no contest can be ruled out, so every member tails.
  * Two members whose scopes OVERLAP — the same path, or a glob on one side
- * covering a path on the other — are not tailed (#3287): groups merge back
- * one after another, so the later member is DEFERRED to a later group. A
- * PROTECTED-PATH CONTEST — both members declare a path matching the same
- * always-protected pattern, even different files — is a separation
- * constraint of the same kind (#3875): the two are placed in DIFFERENT
- * groups, never tailed, so protected files still change one member at a
- * time, each merged back before the next starts. Each contested member's
- * reason names the pattern, the member it is kept apart from and the
- * protected-paths file. An uncontested protected path is an ordinary path:
- * parent-owned edits to protected files (Step 4e's registrar, reconcile's
- * regeneration) run on the tracker after merge-back, never in a member
- * worktree. Within each dependency layer members are placed greedily in
- * Processing Order: a member joins the first group of its layer that is
- * under `maxAgents` (`--agents N`, default 3) and holds none of the members
- * it is separated from, opening a new group when none is. A plan with ZERO
- * groups is the sequential run, reported as such rather than silently
- * equivalent.
+ * covering a path on the other — are not tailed (#3287): the later one in run
+ * order is DEFERRED behind the earlier, so it starts only once that one has
+ * merged back. A PROTECTED-PATH CONTEST — both members declare a path
+ * matching the same always-protected pattern, even different files — is a
+ * separation of the same kind (#3875): never tailed, never run at once, so
+ * protected files still change one member at a time, each merged back before
+ * the next starts. Each contested member's reason names the pattern, the
+ * member it is kept apart from and the protected-paths file. An uncontested
+ * protected path is an ordinary path: parent-owned edits to protected files
+ * (Step 4e's registrar, reconcile's regeneration) run on the tracker after
+ * merge-back, never in a member worktree. Members that all overlap one
+ * another run fully serially. There are no fixed groups (#4528): the agent
+ * count (`maxAgents`, #4525) is applied by the schedule, never by the plan.
  *
- * With the `**Depends on:**` graph (#3128), groups are topological LAYERS
- * intersected with that disjointness: a member joins a group only after
- * every dependency's group has merged back, and the cap splits each layer.
- * A member whose dependency cannot be met by a group — unreadable, a skipped
- * `qa-required` member, or a tail member — goes to the tail too.
+ * With the `**Depends on:**` graph (#3128), the run order is the topological
+ * LAYERS, then Processing Order: a member starts only after every dependency
+ * has merged back. A member whose dependency cannot be met — unreadable (an
+ * issue outside a selection among them), a skipped `qa-required` member, or a
+ * tail member — goes to the tail too.
  *
  * Generated and accumulator files are invisible to this check by design —
  * that is Phase 1's job (merge driver, regeneration): every path declared in
@@ -57,7 +55,7 @@
 
 const { parseDeclaredScope, matchesAny } = require('../scope-drift-check.js');
 
-/** The cap when `--agents` is not given. */
+/** The agent count when the machine probe fails (#4525), and buildPlan's cap when none is passed. */
 const DEFAULT_MAX_AGENTS = 3;
 
 /** Named in every protected-path reason, so a reader knows where the pattern came from. */
@@ -73,13 +71,24 @@ const WORKTREE_HOOK_SCRIPT = 'worktree-create-hook.js';
 // count as registered.
 const WORKTREE_HOOK_COMMAND_PATTERN = /(^|[\\/\s"'])worktree-create-hook\.js(?=$|[\s"'])/;
 
-/** The tail cause, and the zero-group reason, when that hook is not registered (#3224). */
-const WORKTREE_HOOK_MISSING = 'worktree-hook-missing';
 const WORKTREE_HOOK_SETTINGS_UNREADABLE = 'WORKTREE_HOOK_SETTINGS_UNREADABLE';
-const WORKTREE_HOOK_MISSING_REASON = 'the WorktreeCreate hook is not registered — no Claude Code settings layer '
-  + '(.claude/settings.json, .claude/settings.local.json, ~/.claude/settings.json) has a WorktreeCreate hook whose command names '
-  + `${WORKTREE_HOOK_SCRIPT}, so a member worktree would branch from the remote default branch instead of the tracker HEAD; `
-  + 'the run proceeds as sequential. Register it under hooks.WorktreeCreate in .claude/settings.json or .claude/settings.local.json.';
+
+/**
+ * The refusal a /work run gets when no settings layer registers the
+ * WorktreeCreate hook (#3224, #4527): every run works its issues in framework
+ * worktrees, so without the hook nothing runs — no sequential fallback.
+ *
+ * @returns {{code: string, message: string}}
+ */
+function worktreeHookRefusal() {
+  return {
+    code: 'WORKTREE_HOOK_MISSING',
+    message: 'The WorktreeCreate hook is not registered — no Claude Code settings layer '
+      + '(.claude/settings.json, .claude/settings.local.json, ~/.claude/settings.json) has a WorktreeCreate hook whose command names '
+      + `${WORKTREE_HOOK_SCRIPT}, so an implementer worktree would branch from the remote default branch instead of the tracker tip. `
+      + '/work stopped before any work. Register it under hooks.WorktreeCreate in .claude/settings.json or .claude/settings.local.json, then re-run.',
+  };
+}
 
 /**
  * Does one parsed settings object register the WorktreeCreate hook? True when
@@ -116,8 +125,8 @@ function resolveWorktreeHook({ layers = [], readFile } = {}) {
     } catch (err) {
       // An absent layer is the normal case (most projects have no settings.json).
       if (err && err.code === 'ENOENT') continue;
-      // Unreadable or malformed counts as absent, so the run fails toward
-      // sequential — never toward unguarded concurrency — and says which file.
+      // Unreadable or malformed counts as absent, so the run is refused
+      // (#4527) — never run unguarded — and says which file.
       warnings.push({
         code: WORKTREE_HOOK_SETTINGS_UNREADABLE,
         message: `${layer.label} settings ${layer.path} could not be read or parsed (${err && err.message ? err.message : String(err)}); `
@@ -149,6 +158,132 @@ function parseAgentsValue(raw) {
     return { ok: false, value: null, error: `--agents requires a positive integer (got ${JSON.stringify(s)}).` };
   }
   return { ok: true, value: Number(s), error: null };
+}
+
+/** The limits every /work agent count is held within (#4525). */
+const MIN_AGENTS = 1;
+const MAX_AGENTS = 8;
+
+/** Free memory each agent is sized at, in GiB, and CPU cores per agent. */
+const GIB_PER_AGENT = 4;
+const CORES_PER_AGENT = 2;
+
+const WHOLE_NUMBER_RE = /^-?\d+$/;
+
+/**
+ * Classify a raw `--agents` value for /work (#4525). Never an error that
+ * stops the run:
+ *   - `valid`   — a whole number from 1 to 8, used as typed, no warning;
+ *   - `clamped` — a whole number outside 1–8, held to the nearer limit, with
+ *                 an AGENTS_CLAMPED warning naming the value and the limit;
+ *   - `invalid` — not a whole number, or no value (null, undefined, ''):
+ *                 value null and one AGENTS_INVALID warning; the caller sizes
+ *                 the count from the machine instead.
+ *
+ * `parseAgentsValue` keeps its strict contract for /review's `--agents`.
+ *
+ * @param {*} raw
+ * @returns {{outcome: 'valid'|'clamped'|'invalid', value: number|null,
+ *   warning: {code: string, message: string}|null}}
+ */
+function classifyAgentsValue(raw) {
+  if (raw === undefined || raw === null || raw === '') {
+    return {
+      outcome: 'invalid',
+      value: null,
+      warning: { code: 'AGENTS_INVALID', message: `--agents was given no value; it needs a whole number from ${MIN_AGENTS} to ${MAX_AGENTS}. The agent count is sized from this machine instead.` },
+    };
+  }
+  const s = String(raw);
+  if (!WHOLE_NUMBER_RE.test(s)) {
+    return {
+      outcome: 'invalid',
+      value: null,
+      warning: { code: 'AGENTS_INVALID', message: `--agents needs a whole number from ${MIN_AGENTS} to ${MAX_AGENTS} (got ${JSON.stringify(s)}). The agent count is sized from this machine instead.` },
+    };
+  }
+  const n = Number(s);
+  if (n >= MIN_AGENTS && n <= MAX_AGENTS) return { outcome: 'valid', value: n, warning: null };
+  const value = n < MIN_AGENTS ? MIN_AGENTS : MAX_AGENTS;
+  const side = n < MIN_AGENTS ? 'below the lower limit' : 'above the upper limit';
+  return {
+    outcome: 'clamped',
+    value,
+    warning: { code: 'AGENTS_CLAMPED', message: `--agents ${s} is ${side} of ${value}; using ${value}.` },
+  };
+}
+
+/**
+ * Read an input given as a value or a function returning one. A function is
+ * called once; a throw becomes `{ thrown: message }`.
+ */
+function readInput(input) {
+  if (typeof input !== 'function') return input;
+  try {
+    return input();
+  } catch (err) {
+    return { thrown: err && err.message ? err.message : String(err) };
+  }
+}
+
+/**
+ * Resolve the /work agent count, once, when the run starts (#4525). Pure over
+ * its inputs: `probe` is the machine-probe.js `probeMachine()` result and
+ * `sessions` the peers-check.js `countLiveSessions()` result, each given as
+ * the value or as a function that returns it (called only when needed, so a
+ * typed count reads neither).
+ *
+ *   - `flag` typed (any value but undefined): `classifyAgentsValue`. A whole
+ *     number is used as typed, clamped to 1–8 with a warning, even when the
+ *     probe would choose fewer — source `flag`. A non-integer or missing
+ *     value is reported once and the count is sized as if it were absent.
+ *   - Sized: `min(floor(cores / 2), floor(freeGiB / 4))` minus one per other
+ *     live session, held within 1–8 — source `probe`. A registry the session
+ *     count marks unavailable is reported, and the count is sized on CPU and
+ *     memory alone.
+ *   - A failed probe: DEFAULT_MAX_AGENTS (3), source `default`, the failure
+ *     reported — and an unavailable registry is still reported beside it.
+ *
+ * @param {{flag?: *, probe?: object|Function, sessions?: object|Function}} input
+ *   `flag` is the raw `--agents` value: undefined when not typed, null when
+ *   typed with no value.
+ * @returns {{count: number, source: 'flag'|'probe'|'default',
+ *   otherSessions: number|null, warnings: Array<{code: string, message: string}>}}
+ *   `otherSessions` (#4535) is the number of other live sessions a `probe`
+ *   count subtracted; null when sessions were not counted — a typed count,
+ *   an unreadable registry or a failed probe — so the run report never
+ *   claims a count that was not taken.
+ */
+function resolveAgentCount({ flag, probe, sessions } = {}) {
+  const warnings = [];
+  if (flag !== undefined) {
+    const typed = classifyAgentsValue(flag);
+    if (typed.warning) warnings.push(typed.warning);
+    if (typed.value !== null) return { count: typed.value, source: 'flag', otherSessions: null, warnings };
+  }
+  const machine = readInput(probe);
+  const live = readInput(sessions);
+  const probeOk = !!(machine && machine.ok === true
+    && Number.isFinite(machine.cpuCores) && Number.isFinite(machine.freeMemBytes));
+  if (!probeOk) {
+    const reason = (machine && (machine.reason || machine.thrown)) || 'no probe result';
+    warnings.push({ code: 'AGENT_COUNT_PROBE_FAILED', message: `CPU cores and free memory could not be read (${reason}); the agent count is the default of ${DEFAULT_MAX_AGENTS}.` });
+  }
+  const liveOk = !!(live && live.available === true && Number.isFinite(live.count));
+  if (!liveOk) {
+    const reason = (live && (live.reason || live.thrown)) || 'no session count';
+    warnings.push({ code: 'AGENT_COUNT_REGISTRY_UNAVAILABLE', message: `The session registry could not be read (${reason}); other live sessions are not counted, so the agent count is sized on CPU and memory alone.` });
+  }
+  if (!probeOk) return { count: DEFAULT_MAX_AGENTS, source: 'default', otherSessions: null, warnings };
+  const freeGiB = machine.freeMemBytes / (1024 ** 3);
+  // Under CLAUDE_PID_UNSET countLiveSessions could not exclude the calling
+  // session and counted it: take it back out, so only other sessions count.
+  const selfCounted = liveOk && Array.isArray(live.warnings) && live.warnings.includes('CLAUDE_PID_UNSET');
+  const others = liveOk ? Math.max(0, live.count - (selfCounted ? 1 : 0)) : 0;
+  const sized = Math.min(Math.floor(machine.cpuCores / CORES_PER_AGENT), Math.floor(freeGiB / GIB_PER_AGENT))
+    - others;
+  const count = Math.min(MAX_AGENTS, Math.max(MIN_AGENTS, sized));
+  return { count, source: 'probe', otherSessions: liveOk ? others : null, warnings };
 }
 
 function normalizePath(p) {
@@ -322,7 +457,7 @@ function declaredConcurrencyMatcher(concurrency) {
 }
 
 /**
- * Classify members as eligible for a concurrent group or bound for the tail.
+ * Classify members as eligible for the rolling schedule or bound for the run-last tail.
  *
  * @param {{members: Array<{number: number, title?: string, body?: string}>,
  *   protectedPatterns?: string[], concurrency?: {accumulators?: object[],
@@ -339,7 +474,7 @@ function declaredConcurrencyMatcher(concurrency) {
  *   protected nor the overlap check sees (#3287). `overlaps` lists every
  *   member sharing a path, whatever either one's disposition; an overlap
  *   alone never tails a member (#3287) — buildPlan defers one side to a
- *   later group instead. `contests` lists, on both sides, every member
+ *   later start instead. `contests` lists, on both sides, every member
  *   declaring a path that matches the same always-protected pattern (#3875):
  *   `paths` are this member's matching paths, `otherPaths` the other's. A
  *   contest never tails a member either — buildPlan keeps the two apart.
@@ -384,7 +519,7 @@ function classifyMembers({ members = [], protectedPatterns, exists, concurrency 
   // #3287: a protected path matters only when CONTESTED — another member
   // declares a path matching the same protected pattern. Uncontested, it is an
   // ordinary path for the overlap check. #3875: a contest SEPARATES the two
-  // members into different groups, as an overlap does; it no longer tails them.
+  // members so they never run at once, as an overlap does; it no longer tails them.
   const protectedHits = new Map();
   if (patterns !== null) {
     for (const info of infos) {
@@ -408,12 +543,12 @@ function classifyMembers({ members = [], protectedPatterns, exists, concurrency 
         info.contests.push({ number: o.number, pattern, paths: hits, otherPaths: protectedHits.get(o.number).get(pattern) });
       }
     }
-    // The plan says why the two never share a group; protected files still
+    // The plan says why the two never run at once; protected files still
     // change one member at a time, each merged back before the next starts.
     if (info.contests.length > 0) {
       const apart = [...new Set(info.contests.map((k) => `#${k.number}`))];
       const named = info.contests.map((k) => `${k.paths.join(', ')} matching ${k.pattern}, which #${k.number} (${k.otherPaths.join(', ')}) also declares`);
-      info.reason = `kept apart from ${apart.join(', ')} in a different group — protected-path contest: declares always-protected path(s) ${named.join('; ')} (${PROTECTED_PATHS_FILE})`;
+      info.reason = `kept apart from ${apart.join(', ')}, never run at once — protected-path contest: declares always-protected path(s) ${named.join('; ')} (${PROTECTED_PATHS_FILE})`;
     }
   }
 
@@ -431,21 +566,21 @@ function classifyMembers({ members = [], protectedPatterns, exists, concurrency 
 /**
  * Intersect the dependency graph (#3128) with the disjointness verdicts.
  *
- * A member enters a group only once everything it depends on has merged
+ * A member starts only once everything it depends on has merged
  * back, so each eligible member gets a LAYER one past its deepest
- * dependency, and groups never mix layers. Processing Order is user-editable
+ * dependency, and the run order follows the layers. Processing Order is user-editable
  * and so is NOT assumed topological (#3238): members are decided in a
  * topological pass over the in-plan edges (Kahn's algorithm, ties broken by
  * Processing Order), so every dependency is decided before its dependent.
  * Three more tail causes:
  *   - `unresolved-dependency`: a Depends on entry nobody can read — never
- *     treated as satisfied, so the member cannot be scheduled into a group —
+ *     treated as satisfied, so the member cannot be scheduled —
  *     or a dependency cycle (#3238), whose members all get this cause and a
  *     reason naming the cycle; members merely behind a cycle get `dependency`;
  *   - `qa-dependency`: it depends on a skipped `qa-required` member this run
  *     never works;
  *   - `dependency`: it depends on a tail member, and the tail runs after
- *     every group.
+ *     every other member.
  * Mutates the classified infos' disposition, cause and reason.
  *
  * @returns {Map<number, number>} member → layer (eligible members only).
@@ -500,7 +635,7 @@ function applyDependencies(ordered, dependencies) {
   for (const n of onCycle) {
     const cycle = onCycle.filter((m) => reach.get(n).has(m) && reach.get(m).has(n));
     toTail(byNumber.get(n), 'unresolved-dependency', `dependency cycle among ${cycle.map((m) => `#${m}`).join(', ')}`
-      + ' — no member of it can merge back first, so none is scheduled into a group');
+      + ' — no member of it can merge back first, so none can be scheduled');
   }
   for (const n of onCycle) {
     decided.add(n);
@@ -519,7 +654,7 @@ function applyDependencies(ordered, dependencies) {
     const deps = depsOf(c.number);
     const tailDeps = deps.filter((n) => byNumber.get(n).disposition === 'tail');
     if (tailDeps.length > 0) {
-      toTail(c, 'dependency', `depends on ${tailDeps.map((n) => `#${n}`).join(', ')}, which run${tailDeps.length === 1 ? 's' : ''} in the sequential tail`);
+      toTail(c, 'dependency', `depends on ${tailDeps.map((n) => `#${n}`).join(', ')}, which run${tailDeps.length === 1 ? 's' : ''} in the run-last tail`);
     }
     if (c.disposition === 'eligible') {
       layerOf.set(c.number, deps.reduce((max, n) => Math.max(max, (layerOf.get(n) ?? -1) + 1), 0));
@@ -529,7 +664,7 @@ function applyDependencies(ordered, dependencies) {
 }
 
 /**
- * The members `c` must never share a group with, each with the paths that
+ * The members `c` must never run at once with, each with the paths that
  * keep them apart: every overlap (#3287) and every protected-path contest
  * (#3875), merged per member. A contest contributes both sides' protected
  * paths and names its pattern under `patterns`.
@@ -556,36 +691,11 @@ function separationsOf(c) {
 }
 
 /**
- * Place one dependency layer's members into groups (#3287). Greedy in the
- * given order: a member joins the first group under `cap` holding none of
- * the members it is separated from — an overlap (#3287) or a protected-path
- * contest (#3875) — else opens a new one. Disjoint members therefore chunk
- * exactly as before; a separated member lands in a later group.
- *
- * @param {object[]} layerMembers - classified infos, in Processing Order
- * @param {number} cap
- * @returns {number[][]}
- */
-function placeLayer(layerMembers, cap) {
-  const groups = [];
-  for (const c of layerMembers) {
-    const clashes = new Set(separationsOf(c).map((o) => o.number));
-    let g = groups.find((grp) => grp.length < cap && !grp.some((n) => clashes.has(n)));
-    if (!g) {
-      g = [];
-      groups.push(g);
-    }
-    g.push(c.number);
-  }
-  return groups;
-}
-
-/**
  * Rolling-schedule layers (#3274) from in-plan dependencies that include the
  * overlap deferrals (#3287): each member sits one past its deepest
  * dependency, so a deferred member follows the member it waits behind.
- * Processing Order within a layer. `dependsOn` only points at earlier groups,
- * so it is acyclic.
+ * Processing Order within a layer. `dependsOn` only points at members that
+ * come earlier in the run order, so it is acyclic.
  */
 function scheduleLayers(eligibleInOrder, dependsOn) {
   const depth = new Map();
@@ -631,33 +741,38 @@ function tailInDependencyOrder(tailInfos, edges) {
 }
 
 /**
- * Build the concurrency plan for a set of active members.
+ * Build the concurrency plan for a set of active members — the rolling
+ * schedule's inputs on every run of two or more members (#4528): no fixed
+ * groups, only an order.
  *
  * @param {{members?: object[], processingOrder?: number[], maxAgents?: number,
- *   source?: string, protectedPatterns?: string[],
+ *   source?: string, otherSessions?: number|null, protectedPatterns?: string[],
  *   dependencies?: {edges?: object, blockedBy?: object, invalid?: object}}} input
  *   `dependencies` is the preamble's `dependencyGraph` (#3128); omitted, every
- *   eligible member is in one layer and the plan is the #3126 plan.
+ *   eligible member is in one layer.
  *   `resume.merged` (#3264, from classifyResume) names members a resumed run
  *   found already merged on the tracker: they leave the plan for `finishOnly`.
- * @returns {{maxAgents: number, source: 'default'|'flag', groups: number[][],
- *   layers: number[][], dependsOn: Object<number, number[]>,
+ * @returns {{maxAgents: number, source: 'default'|'flag'|'probe',
+ *   otherSessions: number|null, layers: number[][], dependsOn: Object<number, number[]>,
+ *   deferred: Array<{number: number, behind: object[]}>,
  *   tail: Array<{number: number, cause: string, reason: string}>,
- *   members: object[], finishOnly: number[], noGroupReason: string|null}}
+ *   members: object[], finishOnly: number[]}}
  *   `layers` are the uncapped schedule layers and `dependsOn` each eligible
- *   member's in-plan dependencies — the --nonstop rolling schedule (#3274).
- *   `dependsOn` also names every overlapping member placed in an earlier
- *   group (#3287), so the rolling schedule never runs an overlapping pair at
- *   once; `deferred` lists those members with the paths they wait on.
- *   Groups are dependency layers, in layer order, each packed greedily by the
- *   cap and by disjointness in Processing Order — which is also the
- *   merge-back order within a group.
- *   The tail follows Processing Order, except that a member never precedes
- *   a tail member it depends on (#4278); members absent from Processing
- *   Order are appended in input order. `noGroupReason` is set only when there is no group, and
- *   says why.
+ *   member's in-plan dependencies — the rolling schedule (#3274). Members are
+ *   ranked by declared dependency layer, then Processing Order; `dependsOn`
+ *   also names every member ranked earlier that a member overlaps (#3287) or
+ *   contests a protected path with (#3875), so no separated pair ever runs at
+ *   once — members that all overlap one another run fully serially. `deferred`
+ *   lists those members with the paths they wait on. `maxAgents` is the slot
+ *   count the schedule applies; it never shapes the plan. `otherSessions`
+ *   (#4535) is resolveAgentCount's other-session count, passed through for
+ *   the run report (null when not counted).
+ *   The tail — the run-last members the plan cannot prove safe — follows
+ *   Processing Order, except that a member never precedes a tail member it
+ *   depends on (#4278); members absent from Processing Order are appended in
+ *   input order.
  */
-function buildPlan({ members: allMembers = [], processingOrder = [], maxAgents, source, protectedPatterns, dependencies, worktreeHookRegistered, exists, resume } = {}) {
+function buildPlan({ members: allMembers = [], processingOrder = [], maxAgents, source, otherSessions = null, protectedPatterns, dependencies, exists, resume } = {}) {
   const cap = maxAgents === undefined ? DEFAULT_MAX_AGENTS : maxAgents;
   const capSource = maxAgents === undefined ? 'default' : (source || 'flag');
   // #3264: a member already merged on the tracker (a resumed run) is never
@@ -689,26 +804,20 @@ function buildPlan({ members: allMembers = [], processingOrder = [], maxAgents, 
   const ordered = order.map((n) => classified.find((c) => c.number === n));
 
   const layerOf = applyDependencies(ordered, dependencies);
-  const groups = [];
-  // Groups for default mode: each dependency layer packed by the cap and by
-  // disjointness (#3287), layers in order, so a dependent always follows the
-  // group of everything it depends on — deferred or not.
+  // #4528: the run order — declared dependency layer, then Processing Order.
+  // A separated member waits behind every separated member ranked before it.
   const eligibleInfos = ordered.filter((c) => c.disposition === 'eligible');
-  const layerIds = [...new Set(eligibleInfos.map((c) => layerOf.get(c.number)))].sort((a, b) => a - b);
-  for (const layer of layerIds) {
-    groups.push(...placeLayer(eligibleInfos.filter((c) => layerOf.get(c.number) === layer), cap));
-  }
-  const groupOf = new Map();
-  groups.forEach((g, i) => g.forEach((n) => groupOf.set(n, i)));
+  const ranked = [...eligibleInfos].sort((a, b) => layerOf.get(a.number) - layerOf.get(b.number));
+  const rankOf = new Map(ranked.map((c, i) => [c.number, i]));
   const eligible = new Set(eligibleInfos.map((c) => c.number));
   const edges = (dependencies && dependencies.edges) || {};
-  // The rolling schedule (#3274) has no groups, only these edges: a deferral
-  // — an overlap (#3287) or a protected-path contest (#3875) — becomes a
-  // dependency on each separated member placed earlier.
+  // The rolling schedule (#3274) has only these edges: a deferral — an
+  // overlap (#3287) or a protected-path contest (#3875) — becomes a
+  // dependency on each separated member ranked earlier.
   const dependsOn = {};
   const deferred = [];
   for (const c of eligibleInfos) {
-    const behind = separationsOf(c).filter((o) => eligible.has(o.number) && groupOf.get(o.number) < groupOf.get(c.number));
+    const behind = separationsOf(c).filter((o) => eligible.has(o.number) && rankOf.get(o.number) < rankOf.get(c.number));
     const declared = (edges[c.number] || []).filter((d) => eligible.has(d));
     dependsOn[c.number] = [...new Set([...declared, ...behind.map((o) => o.number)])];
     if (behind.length > 0) deferred.push({ number: c.number, behind });
@@ -717,25 +826,7 @@ function buildPlan({ members: allMembers = [], processingOrder = [], maxAgents, 
   const tail = tailInDependencyOrder(ordered.filter((c) => c.disposition === 'tail'), edges)
     .map((c) => ({ number: c.number, cause: c.cause, reason: c.reason }));
 
-  // #3224: without the WorktreeCreate hook a member's worktree would start
-  // from the remote default branch, so nothing may run concurrently. Only an
-  // explicit false triggers this; omitted means the caller did not resolve it.
-  if (worktreeHookRegistered === false && members.length > 0) {
-    const fallback = tailInDependencyOrder(ordered, edges).map((c) => (c.disposition === 'tail'
-      ? { number: c.number, cause: c.cause, reason: c.reason }
-      : { number: c.number, cause: WORKTREE_HOOK_MISSING, reason: WORKTREE_HOOK_MISSING_REASON }));
-    return { maxAgents: cap, source: capSource, groups: [], layers: [], dependsOn: {}, deferred: [], tail: fallback, members: ordered, finishOnly, held, heldBehind, noGroupReason: WORKTREE_HOOK_MISSING_REASON };
-  }
-
-  let noGroupReason = null;
-  if (members.length === 0) {
-    noGroupReason = finishOnly.length ? 'every active member is already merged on the tracker — each is finished, not re-run' : 'no active members — nothing to run concurrently';
-  } else if (groups.length === 0) {
-    noGroupReason = 'every member fell to the sequential tail, so the run proceeds as sequential --nonstop: '
-      + tail.map((t) => `#${t.number} (${t.cause}: ${t.reason})`).join('; ');
-  }
-
-  return { maxAgents: cap, source: capSource, groups, layers, dependsOn, deferred, tail, members: ordered, finishOnly, held, heldBehind, noGroupReason };
+  return { maxAgents: cap, source: capSource, otherSessions: Number.isInteger(otherSessions) ? otherSessions : null, layers, dependsOn, deferred, tail, members: ordered, finishOnly, held, heldBehind };
 }
 
 /**
@@ -744,7 +835,7 @@ function buildPlan({ members: allMembers = [], processingOrder = [], maxAgents, 
  * reachable from it (`all`) and those on its first-parent line. A member
  * worktree's commits reach the tracker only through a merge, so one that is
  * reachable but not first-parent was merged back; a member worked in the
- * root (the sequential tail) commits on the first-parent line and is not
+ * root (a --no-agent session) commits on the first-parent line and is not
  * merged by this test. Pure.
  *
  * @param {{members: number[], logs: Object<number, {all: string[], firstParent: string[]}>}} input
@@ -876,6 +967,10 @@ module.exports = {
   DEFAULT_MAX_AGENTS,
   PROTECTED_PATHS_FILE,
   parseAgentsValue,
+  classifyAgentsValue,
+  resolveAgentCount,
+  MIN_AGENTS,
+  MAX_AGENTS,
   declaredScopeOf,
   classifyMembers,
   buildPlan,
@@ -889,4 +984,5 @@ module.exports = {
   WORKTREE_HOOK_SCRIPT,
   settingsRegisterWorktreeHook,
   resolveWorktreeHook,
+  worktreeHookRefusal,
 };

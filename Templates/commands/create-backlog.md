@@ -1,5 +1,5 @@
 ---
-version: "v0.131.0"
+version: "v0.132.0"
 description: Create GitHub epics and stories from a PRD, using the IDPF framework.
 argument-hint: "<issue-number> (e.g., 151) [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -221,7 +221,7 @@ For each PRD AC about to be materialized into a story body in Phase 6, apply the
 Report both dispositions (`Annotated → GATE: review — "{acText}"` / `Dropped (owned by /prepare-release) — "{acText}"`) so the user sees what changed on the way in.
 **"Document updated" AC (#3646).** When each story or epic's scope changes the project's architecture, constraints, test strategy or a key decision, **ASK USER** whether to add an AC naming the living document it updates — `Project/Architecture.md`, `Project/Constraints.md`, `Project/Test-Strategy.md` or a `Construction/Design-Decisions/` entry (e.g. `- [ ] Project/Architecture.md updated to describe <the change>`). An AC may name `CHARTER.md` only when the work introduces a new kind of entity or adopts a new technology: a new Key Entities or Tech Stack row, with no count and no version. Never an AC updating a count or a version in `CHARTER.md` — counts are derived, versions live in manifests; `/review-issue` flags one (`charter-ac-stored-value`). Declined → nothing added.
 ## Phase 5.6: Infer Missing `**Depends on:**` Statements (#3785)
-**Runs before Phase 6 writes any line.** A PRD authored before `/create-prd` Phase 4.7 has stories with no `**Depends on:**` statement; writing `none (not stated in the PRD)` for each left `/work --concurrent` starting stories before their prerequisites existed. Same inference as `/create-prd` — **the rule lives only in `.claude/scripts/shared/lib/story-dependency-inference.js` (`RULE`)**:
+**Runs before Phase 6 writes any line.** A PRD authored before `/create-prd` Phase 4.7 has stories with no `**Depends on:**` statement; writing `none (not stated in the PRD)` for each left `/work` starting stories before their prerequisites existed. Same inference as `/create-prd` — **the rule lives only in `.claude/scripts/shared/lib/story-dependency-inference.js` (`RULE`)**:
 ```bash
 node .claude/scripts/shared/lib/story-dependency-inference.js --prd PRD/{name}/PRD-{name}.md
 ```
@@ -349,7 +349,7 @@ Replace `/add-story` base DoD:
 ```
 **`none (not stated in the PRD)` is the honest empty value**, not a fabricated `none`: it parses as empty (parenthetical ignored) while saying nobody asserted it; written only where Phase 5.6 offered nothing or the user declined. List those stories in the Phase 8 summary.
 
-**Why issue numbers:** `/work --nonstop`/`--concurrent` read the line to order members once the per-member STOP is gone, resolving `#N` against the epic's sub-issues; a story id names nothing it can look up.
+**Why issue numbers:** `/work` reads the line to order members, which run with no STOP between them, resolving `#N` against the epic's sub-issues; a story id names nothing it can look up.
 
 ## Phase 7: Update PRD Status
 

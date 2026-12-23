@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * review-body-hash.js — The body hash a review records, so `review-state.js`
  * can tell a reviewed issue from one rewritten since its review (#3543).
  *
@@ -24,12 +24,29 @@
  *   | `**Doc judgment:**` lines                  | /work Step 3b                   |
  *   | the `**Review gate bypassed:**` note       | tree-review-gate.js (#3552)     |
  *   | the `**Processing Order:**` section        | /work Step 2c (#3655)           |
+ *   | a dated `**Notes (YYYY-MM-DD…):**` line    | /work, /done (#4549)            |
+ *   | ` — evidence: …` on a template checklist box | /work Step 4, /done (#4549, #4580) |
+ *   | a Documentation box rewritten as `No design decisions…` / `No tech debt…` | /work Step 3b (#4582) |
+ *   | ` — resolves when …` before a gate suffix  | /work Step 4 out of phase (#4549) |
+ *   | the PRD banner and `## Backlog Summary`    | /create-backlog Phase 7 (#4549) |
  *   | CRLF line endings, blank-line runs         | the GitHub web editor (#3064)   |
+ *
+ * The #4549 rows came from a branch measurement: 12 of 21 stale reviews on
+ * idpf/0.132.0 were one of those lines and nothing else. A review recorded
+ * over a body that already carried one hashed it, so that issue reads
+ * stale-reviewed once and the next review records the new hash (the same
+ * one-time cost #3552, #3635 and #3655 accepted).
+ *
+ * #4582 decided that a Documentation box the work rewrites when ticking it
+ * (#4535: `No design decisions warranted — …`) is a work record, not a changed
+ * criterion: the workflow writes that text, so it is excluded like appended
+ * evidence. Limit accepted: only the two stems of the closed Documentation set
+ * are mapped back, and a box the author rewrites into those stems reads clean.
  *
  * Lines inside a fenced code block are author content (#3580): none of the
  * workflow-write exclusions above (the marker, `**Reviews:**`, checkbox state,
  * gate suffixes, `### Files Changed`, `## Approval Decisions`,
- * `**Doc judgment:**`, the bypass note, Processing Order)
+ * `**Doc judgment:**`, the bypass note, Processing Order, the #4549 rows)
  * applies to them. Whitespace normalization still does: CRLF endings,
  * trailing whitespace and blank-line runs are normalized inside a fence too.
  *
@@ -39,7 +56,7 @@
 const crypto = require('crypto');
 const { normalizeEol } = require('./normalize-eol.js');
 // The one checkbox definition (checkbox-scan.js) — never a second regex here.
-const { matchCheckboxLine, computeFenceMask } = require('./checkbox-scan.js');
+const { matchCheckboxLine, computeFenceMask, isBoldMarker, ACCEPTANCE_CRITERIA_HEADINGS } = require('./checkbox-scan.js');
 
 const MARKER_PATTERN = /<!-- review-hash: ([0-9a-f]+) -->/;
 const MARKER_LINE = /^[ \t]*<!-- review-hash: [0-9a-f]+ -->[ \t]*$/;
@@ -78,12 +95,72 @@ function stripGateSuffix(text) {
     current = next;
   }
 }
+// The work-record lines of #4549. A dated note is the workflow's (an undated
+// `**Notes:**` is the author's); its paragraph runs on over plain prose lines.
+const NOTES_LINE = /^\*\*Notes \(\d{4}-\d{2}-\d{2}[^)]*\):\*\*/;
+const NOT_PROSE = /^[ \t]*(?:#{1,6}[ \t]|[-*+][ \t]|\d+[.)][ \t]|\*\*|>|\||`{3,}|~{3,})/;
+// /create-backlog Phase 7 Step 2 prepends this banner line to a PRD tracker.
+const PRD_BANNER_LINE = /^> \*\*📋 PRD In Progress\*\*/;
+// The story template's own checklists, either heading form: Definition of
+// Done, Documentation and Edge Cases. A box under one gains ` — evidence: <text>`
+// when the work ticks it (#4580: /work Step 4 and /done write that one marked
+// form), so only that is stripped there; the box itself still counts, and any
+// other text after a ` — ` is the author's and is hashed. Evidence written
+// before #4580 in the unmarked form (#4535, #4537) now reads as author text. A trailing ` (<evidence>)` is not: the
+// template's own boxes end in parentheses, so stripping it would change the
+// hash of nearly every story reviewed before #4549.
+const CHECKLIST_HEADING = /^(?:(#{1,6})[ \t]+|\*\*)(?:Definition of Done|Documentation(?: \(if applicable\))?|Edge Cases):?(?:\*\*)?$/i;
+const CHECKLIST_EVIDENCE = /[ \t]+—[ \t]+evidence:[ \t].*$/;
+// A Documentation box the work rewrote instead of annotating (#4582): the
+// workflow's own `notWarrantedCheckbox` (doc-templates.json) and its tech-debt
+// counterpart. Each reads as the template box it replaced. The set is closed
+// (#2508), so only these two stems are matched; any other text under
+// Documentation is still author content.
+const DOCUMENTATION_HEADING = /Documentation/i;
+const DOCUMENTATION_REWRITES = [
+  { rewritten: /^No design decisions?\b/i, template: 'Design decisions documented (update existing or create `Construction/Design-Decisions/YYYY-MM-DD-{topic}.md`)' },
+  { rewritten: /^No tech debt\b/i, template: 'Tech debt logged (update existing or create `Construction/Tech-Debt/YYYY-MM-DD-{topic}.md`)' },
+];
+
+/** A Documentation box's text with a rewritten box mapped back to its template text. */
+function templateDocumentationText(text) {
+  const rewrite = DOCUMENTATION_REWRITES.find((r) => r.rewritten.test(text));
+  return rewrite ? rewrite.template : text;
+}
+// The resolving event an out-of-phase criterion names before its gate token
+// (rule 08 Step 4, #2726): `… — resolves when <event> → GATE: <phase>`.
+const RESOLVES_WHEN = /[ \t]+—[ \t]+resolves when\b.*$/;
+
+/** True for a line that continues an open dated-note paragraph. */
+function continuesNote(line) {
+  return line.trim() !== '' && !NOT_PROSE.test(line);
+}
+
+/**
+ * A criterion's text without its workflow annotations: the gate suffixes and,
+ * only where a gate token was there, the ` — resolves when …` before it.
+ */
+function stripCriterionAnnotations(text) {
+  const bare = stripGateSuffix(text);
+  return bare === text ? bare : bare.replace(RESOLVES_WHEN, '');
+}
+
+/** True when `line` ends an open template checklist of heading `level` (null: the bold form). */
+function endsChecklist(line, level) {
+  const h = line.match(HEADING);
+  if (h) return level === null || h[1].length <= level;
+  return level === null && isBoldMarker(line);
+}
+
 // Workflow-written sections, each skipped from its heading to the next
 // unfenced heading at `closesAt` level or above. Approval Decisions carries a
 // `###` heading per gate, so it closes on level 2, never on its own children.
+// A section with `through` also ends at its first unfenced line matching it,
+// which is skipped too: the Backlog Summary's closing `---` rule (#4549).
 const SKIPPED_SECTIONS = [
   { heading: /^###[ \t]+Files Changed[ \t]*$/, closesAt: 3 },
   { heading: /^##[ \t]+Approval Decisions[ \t]*$/, closesAt: 2 },
+  { heading: /^##[ \t]+Backlog Summary[ \t]*$/, closesAt: 2, through: /^-{3,}$/, workRecord: true },
 ];
 const HEADING = /^(#{1,6})[ \t]/;
 const HASH_LENGTH = 16;
@@ -92,15 +169,24 @@ const HASH_LENGTH = 16;
  * The body as the hash sees it: workflow writes removed, line endings and
  * blank-line runs normalized.
  * @param {string} body
+ * @param {{workRecords?: boolean}} [options] - `workRecords: false` keeps the
+ *   #4549 work-record lines, as every hash recorded before #4549 did; only
+ *   staleCause's search for the reviewed version needs it
  * @returns {string}
  */
-function normalizeForHash(body) {
+function normalizeForHash(body, { workRecords = true } = {}) {
   if (typeof body !== 'string') return '';
+  const sections = workRecords ? SKIPPED_SECTIONS : SKIPPED_SECTIONS.filter((s) => !s.workRecord);
   const out = [];
   // The open skipped section, or null.
   let skipping = null;
   // An open Processing Order section (#3655); a fenced line always ends it.
   let inOrder = false;
+  // An open dated-note paragraph, and an open template checklist's heading
+  // level (null for the bold form; undefined when none is open) (#4549).
+  let inNote = false;
+  let checklistLevel;
+  let inDocumentation = false;
   const lines = normalizeEol(body).split('\n').map((raw) => raw.replace(/[ \t]+$/, ''));
   // Fenced lines are quoted author content (#3580): no workflow rule applies
   // to them, and a fenced heading neither opens nor closes a skipped section.
@@ -108,6 +194,7 @@ function normalizeForHash(body) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (skipping) {
+      if (!fenced[i] && skipping.through && skipping.through.test(line)) { skipping = null; continue; }
       const h = fenced[i] ? null : line.match(HEADING);
       if (!h || h[1].length > skipping.closesAt) continue;
       skipping = null;
@@ -116,8 +203,13 @@ function normalizeForHash(body) {
       if (!fenced[i] && continuesProcessingOrder(line)) continue;
       inOrder = false;
     }
+    if (inNote) {
+      if (!fenced[i] && continuesNote(line)) continue;
+      inNote = false;
+    }
     if (fenced[i]) { out.push(line); continue; }
-    const opened = SKIPPED_SECTIONS.find((s) => s.heading.test(line));
+    if (checklistLevel !== undefined && endsChecklist(line, checklistLevel)) checklistLevel = undefined;
+    const opened = sections.find((s) => s.heading.test(line));
     if (opened) { skipping = opened; continue; }
     const order = PO_BOLD.exec(line);
     if (order || PO_HEADING.test(line)) {
@@ -125,11 +217,24 @@ function normalizeForHash(body) {
       inOrder = !(order && order[1].trim());
       continue;
     }
+    if (workRecords && NOTES_LINE.test(line)) { inNote = true; continue; }
     if (MARKER_LINE.test(line) || REVIEWS_LINE.test(line) || DOC_JUDGMENT_LINE.test(line) || BYPASS_NOTE_LINE.test(line)) continue;
+    if (workRecords && PRD_BANNER_LINE.test(line)) continue;
+    const checklist = workRecords ? CHECKLIST_HEADING.exec(line) : null;
+    if (checklist) {
+      checklistLevel = checklist[1] ? checklist[1].length : null;
+      inDocumentation = DOCUMENTATION_HEADING.test(line);
+    }
     const box = matchCheckboxLine(line);
     if (box) {
       // Rebuilt unchecked, indentation kept: checkbox state is a workflow write.
-      out.push(`${line.match(/^\s*/)[0]}- [ ] ${stripGateSuffix(box.text)}`);
+      const text = workRecords ? stripCriterionAnnotations(box.text) : stripGateSuffix(box.text);
+      let kept = text;
+      if (checklistLevel !== undefined) {
+        kept = text.replace(CHECKLIST_EVIDENCE, '');
+        if (inDocumentation) kept = templateDocumentationText(kept);
+      }
+      out.push(`${line.match(/^\s*/)[0]}- [ ] ${kept}`);
       continue;
     }
     out.push(line);
@@ -137,9 +242,77 @@ function normalizeForHash(body) {
   return out.join('\n').replace(/\n{2,}/g, '\n\n').trim();
 }
 
-/** sha256 of the normalized body, first 16 hex characters. */
-function computeReviewHash(body) {
-  return crypto.createHash('sha256').update(normalizeForHash(body), 'utf8').digest('hex').slice(0, HASH_LENGTH);
+// ─── What changed since the review (#4549) ───
+
+/** The reviewed parts a stale verdict names, in the order it names them. */
+const REVIEWED_PARTS = Object.freeze(['acceptance-criteria', 'files-to-modify', 'other']);
+// scope-drift-check.js extractFilesToModifySection's header and its one-block
+// rule, matched here rather than required: a lib must not load a top-level script.
+const FILES_HEADER = /^\*\*Files(?: to modify)?:\*\*$/i;
+const ITEM_OR_ROW = /^[ \t]*(?:[-*+][ \t]|\|)/;
+
+/** True when `line` (index `i` of `lines`) ends the open part `open`. */
+function endsPart(open, line, i, lines) {
+  if (open.id === 'acceptance-criteria') {
+    // checkbox-scan.js extractAcceptanceCriteria's terminator.
+    const h = line.match(HEADING);
+    if (h) return open.level === null || h[1].length <= open.level;
+    return isBoldMarker(line);
+  }
+  if (/^\*\*/.test(line) || /^#/.test(line)) return true;
+  if (line.trim() !== '') return false;
+  // A blank line ends the one block once it has content; before that it
+  // continues only into a list or a table.
+  return open.collected || !ITEM_OR_ROW.test(lines[i + 1] || '');
+}
+
+/**
+ * A body's reviewed parts as the hash sees them: its acceptance-criteria
+ * section, its `Files to modify:` declaration and everything else, each the
+ * normalized lines it holds.
+ * @param {string} body
+ * @returns {Object<string, string>} part id → normalized text
+ */
+function reviewedParts(body) {
+  const lines = normalizeForHash(body).split('\n');
+  const fenced = computeFenceMask(lines);
+  const parts = Object.fromEntries(REVIEWED_PARTS.map((id) => [id, []]));
+  let open = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (open && !fenced[i] && endsPart(open, line, i, lines)) open = null;
+    if (!open && !fenced[i]) {
+      const form = ACCEPTANCE_CRITERIA_HEADINGS.find((f) => f.pattern.test(line.toLowerCase()));
+      if (form) open = { id: 'acceptance-criteria', level: form.level };
+      else if (FILES_HEADER.test(line.trim())) open = { id: 'files-to-modify', collected: false, header: true };
+    }
+    parts[open ? open.id : 'other'].push(line);
+    if (open && open.id === 'files-to-modify') {
+      if (!open.header && line.trim() !== '') open.collected = true;
+      open.header = false;
+    }
+  }
+  return Object.fromEntries(REVIEWED_PARTS.map((id) => [id, parts[id].join('\n')]));
+}
+
+/**
+ * The reviewed parts that differ between two bodies, in REVIEWED_PARTS order.
+ * Bodies whose normalized text differs only in where a line sits name `other`.
+ * @param {string} before - the body the review hashed
+ * @param {string} after - the body now
+ * @returns {string[]} empty when the hash sees no change
+ */
+function changedParts(before, after) {
+  if (normalizeForHash(before) === normalizeForHash(after)) return [];
+  const a = reviewedParts(before);
+  const b = reviewedParts(after);
+  const changed = REVIEWED_PARTS.filter((id) => a[id] !== b[id]);
+  return changed.length ? changed : ['other'];
+}
+
+/** sha256 of the normalized body, first 16 hex characters; `options` as normalizeForHash. */
+function computeReviewHash(body, options) {
+  return crypto.createHash('sha256').update(normalizeForHash(body, options), 'utf8').digest('hex').slice(0, HASH_LENGTH);
 }
 
 /**
@@ -190,4 +363,7 @@ function writeReviewHash(body, hash) {
   return `${text.trimEnd()}${eol}${marker}${eol}`;
 }
 
-module.exports = { computeReviewHash, readReviewHash, writeReviewHash, normalizeForHash, stripGateSuffix, MARKER_PATTERN };
+module.exports = {
+  computeReviewHash, readReviewHash, writeReviewHash, normalizeForHash, stripGateSuffix, MARKER_PATTERN,
+  REVIEWED_PARTS, reviewedParts, changedParts,
+};

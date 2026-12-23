@@ -3,13 +3,15 @@
 /**
  * Section-scoped loading of /work's conditional bodies (#3325).
  *
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  *
  * Rule 08 Step 1d used to read all of `Reference/work-execution-conditional.md`
- * for any epic, branch tracker, `--nonstop`, `--concurrent` or multi-issue run.
- * Most of that file is `--nonstop`/`--concurrent` cadence and lifecycle, which a
- * default-mode epic never executes. This emits only the `### Step` sections a
- * run shape needs, so Step 1d holds the helper's output instead of the file.
+ * for any epic, branch tracker or multi-issue run. This emits only the
+ * `### Step` sections a run shape needs, so Step 1d holds the helper's output
+ * instead of the file. A run shape is the issue type and a selection's size
+ * alone: the run-level steps — 1b (epic), 2b-ii, 2c and 6a — since #4529, and
+ * the concurrent plan's test scope (3) and lifecycle (6) since #4533, when the
+ * removed run-shape flags (#4526) stopped selecting any section.
  *
  * A section is a `### Step <id>:` or `#### Step <id>:` heading through the line
  * before the next such heading; a heading inside fenced code does not count
@@ -23,11 +25,13 @@
  *
  * CLI:
  *   node .claude/scripts/shared/lib/work-conditional-sections.js \
- *     --type epic|branch|standard [--nonstop] [--concurrent] [--selection N] [--json] [--file <path>]
+ *     --type epic|branch|standard [--selection N] [--json] [--file <path>]
  *     [--section <id>]
  *   Prints the sections' text (or, with --json, { shape, sections, chars, text }).
  *   --section <id> prints that one section regardless of the run shape (e.g.
  *   `--section 4g` for a single standard issue); an unknown id exits 2.
+ *   An unknown argument, a flag with no value or a --selection that is not a
+ *   positive integer exits 2 with the usage (#4599).
  *   The file defaults to {frameworkPath}/Reference/work-execution-conditional.md,
  *   frameworkPath read from the working directory's framework-config.json.
  */
@@ -39,43 +43,48 @@ const { computeFenceMask } = require('./checkbox-scan.js');
 const CONDITIONAL_REL = path.join('Reference', 'work-execution-conditional.md');
 
 const tree = (s) => s.type === 'epic' || s.type === 'branch';
-// #3681: --concurrent on a selection of two or more issues is planned and
-// run as a tree's members are, so it loads the concurrent bodies too.
-const concurrentRun = (s) => !!s.concurrent && (tree(s) || (s.selection || 0) >= 2);
+// #3681, #4527: a selection of two or more issues is planned and run as a
+// tree's members are, so it loads the concurrent plan's bodies too.
+const multiIssue = (s) => tree(s) || (s.selection || 0) >= 2;
 
 /** Every section of the conditional file, in file order, with when it loads. */
 const SECTIONS = [
-  { id: '1b', applies: (s) => s.type === 'epic' && !!s.nonstop },
+  // #4529: every epic assesses its complexity, flag or not.
+  { id: '1b', applies: (s) => s.type === 'epic' },
   { id: '2b', applies: (s) => tree(s) },
-  { id: '2b-ii', applies: (s) => s.type === 'epic' || (s.type === 'branch' && !!s.nonstop) || (!tree(s) && (s.selection || 0) >= 2) },
-  { id: '2c', applies: (s) => tree(s) && !!s.nonstop },
-  { id: '3', applies: (s) => concurrentRun(s) },
+  // #4529: every epic, branch tracker and selection of two or more is gated
+  // up front, flag or not.
+  { id: '2b-ii', applies: multiIssue },
+  // #4529: every epic and branch tracker run reports its work order.
+  { id: '2c', applies: (s) => tree(s) },
+  // #4533: every run of two or more issues has a concurrent plan, so its test
+  // scope and Merge-Back Review Gate body load with no flag.
+  { id: '3', applies: multiIssue },
   // #3918: keyed to verificationMode, not a run shape — rule 08 Step 2a reads
   // it with --section 3-host when the mode resolves to host-process.
   { id: '3-host', applies: () => false, onDemand: true },
-  { id: '4f', applies: (s) => tree(s) && !!s.nonstop },
+  // #4536: every run of two or more issues sweeps once at its end, flag or
+  // not, so its body loads with the same shapes as Step 4g's.
+  { id: '4f', applies: multiIssue },
   // Step 4g runs for every issue (#3457); a shape Step 1d loads carries it, and
   // a single standard issue reads it with --section 4g.
-  { id: '4g', applies: (s) => tree(s) || (s.selection || 0) >= 2 },
-  { id: '6', applies: (s) => (tree(s) && !!s.nonstop) || concurrentRun(s) },
-  { id: '6a', applies: (s) => tree(s) && !!s.nonstop },
+  { id: '4g', applies: multiIssue },
+  // #4533: the multi-issue run's lifecycle, on every such run.
+  { id: '6', applies: multiIssue },
+  // #4529: every epic and branch tracker run ends with the post-run audit.
+  { id: '6a', applies: (s) => tree(s) },
 ];
 
 /** Named run shapes the size report measures. */
 const SHAPES = [
-  { name: 'default-epic', shape: { type: 'epic' } },
+  { name: 'epic', shape: { type: 'epic' } },
   { name: 'branch', shape: { type: 'branch' } },
-  { name: 'nonstop-epic', shape: { type: 'epic', nonstop: true } },
-  { name: 'nonstop-branch', shape: { type: 'branch', nonstop: true } },
-  { name: 'concurrent-epic', shape: { type: 'epic', concurrent: true } },
-  { name: 'concurrent-branch', shape: { type: 'branch', concurrent: true } },
-  { name: 'nonstop-concurrent-epic', shape: { type: 'epic', nonstop: true, concurrent: true } },
   { name: 'selection', shape: { type: 'standard', selection: 2 } },
 ];
 
 /**
  * The section ids a run shape loads, in file order.
- * @param {{type: string, nonstop?: boolean, concurrent?: boolean, selection?: number}} shape
+ * @param {{type: string, selection?: number}} shape
  * @returns {string[]}
  */
 function sectionsForShape(shape) {
@@ -131,24 +140,44 @@ function loadSections(shape, opts = {}) {
   return { shape, file, sections, chars: body.length, text: body };
 }
 
+const USAGE = 'Usage: work-conditional-sections.js --type epic|branch|standard [--selection N] [--json] [--file <path>] [--section <id>]';
+
+/** The flags that take the next argument as their value. */
+const VALUE_FLAGS = ['--type', '--selection', '--file', '--section'];
+
 function parseArgs(argv) {
   const shape = { type: 'standard' };
   const opts = { json: false, file: null, section: null };
+  const errors = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--type') shape.type = argv[++i];
-    else if (a === '--nonstop') shape.nonstop = true;
-    else if (a === '--concurrent') shape.concurrent = true;
-    else if (a === '--selection') shape.selection = Number(argv[++i]);
-    else if (a === '--json') opts.json = true;
-    else if (a === '--file') opts.file = argv[++i];
-    else if (a === '--section') opts.section = argv[++i];
+    if (a === '--json') opts.json = true;
+    else if (VALUE_FLAGS.includes(a)) {
+      const value = argv[i + 1];
+      if (!value || value.startsWith('--')) {
+        errors.push(`${a} requires a value.`);
+        continue;
+      }
+      i++;
+      if (a === '--type') shape.type = value;
+      else if (a === '--selection') {
+        // `--selection abc` was NaN, read as 0: no section, exit 0.
+        if (/^[1-9]\d*$/.test(value)) shape.selection = Number(value);
+        else errors.push(`--selection must be a positive integer (got "${value}").`);
+      } else if (a === '--file') opts.file = value;
+      else opts.section = value;
+    } else errors.push(`Unknown argument: ${a}`);
   }
-  return { shape, opts };
+  return { shape, opts, errors };
 }
 
 function main(argv) {
-  const { shape, opts } = parseArgs(argv);
+  const { shape, opts, errors } = parseArgs(argv);
+  // #4599: `--section` with its id omitted used to print the shape output and exit 0.
+  if (errors.length > 0) {
+    process.stderr.write(`${errors.join('\n')}\n${USAGE}\n`);
+    return 2;
+  }
   if (!['epic', 'branch', 'standard'].includes(shape.type)) {
     process.stderr.write(`--type must be epic, branch or standard (got ${shape.type})\n`);
     return 2;

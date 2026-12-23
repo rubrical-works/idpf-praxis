@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * @description Consolidate all review cleanup into a single script call. Updates issue body metadata (review count, reviewed-by), formats and posts the review comment with findings, and assigns labels (reviewed/pending) to the reviewed issue only — never to its sub-issues (#2869).
  * @checksum sha256:placeholder
  *
@@ -27,7 +27,17 @@ const EXEC_OPTS = { encoding: 'utf-8' };
 
 // ─── Shared Constants ───
 
-const { EMOJI, SECTION_HEADERS, REVIEW_TYPES, REVIEWS_MARKER_PATTERN, criterionNameKey } = require('./lib/review-format');
+const crypto = require('crypto');
+const {
+  EMOJI, SECTION_HEADERS, REVIEW_TYPES, findReviewsMarker, REVIEW_HEADER_PATTERN,
+  FINDING_LINE_PATTERN, FINDING_ID_PATTERN, criterionNameKey, acVerdictRows,
+} = require('./lib/review-format');
+const { normalizeEol } = require('./lib/normalize-eol.js');
+// The hidden statuses line a delta re-review carries (#4519), one definition
+// shared with the readers in review-state.js and resolve-preamble.js.
+const { formatReviewStatusesMarker, readReviewStatusesMarker } = require('./review-state.js');
+// The name → criterion id index /resolve-review reads findings with (#4613).
+const { criterionNameIndex } = require('./resolve-preamble.js');
 // The /work Step 4c parser, reused so "declared" means here exactly what the
 // gate that consumes the declaration will read (#2891). No second parser.
 const { parseDeclaredScope, escapeTableCell } = require('./scope-drift-check.js');
@@ -36,9 +46,11 @@ const { extractAcceptanceCriteria } = require('./lib/checkbox-scan.js');
 // (#3600, #4217), so both halves of one review cycle read $ISSUE identically (#4263).
 const { parseIssueArgument, companionIssueError } = require('./lib/issue-ref-match.js');
 const { computeReviewHash, writeReviewHash } = require('./lib/review-body-hash.js');
+const { classifyMarker } = require('./lib/prior-art-marker.js');
 // The reviewer labels the closing roster prints (#3807) — one table, so the
 // comment and the roster name a reviewer identically.
-const { REVIEWER_LABELS, formatReviewerLabel } = require('./lib/review-roster.js');
+const { REVIEWER_LABELS, formatReviewerLabel, reviewerLabel } = require('./lib/review-roster.js');
+const { SPAWN_LABEL } = require('./lib/agent-override.js');
 
 // Header verb per review type, inverted from REVIEW_TYPES rather than copied
 // (#2594). REVIEW_TYPES is the same table REVIEW_HEADER_PATTERN's alternation
@@ -78,6 +90,11 @@ function parseArgs(args) {
   // (`dispatched`/`inline`) or the full label; anything else is refused rather
   // than recorded as an unknown reviewer.
   let reviewer = null;
+  // Optional (#4566): the `(model, effort)` the reviewer's spawn description
+  // named (`spawnLabels` on the planned request). The comment's Reviewer line
+  // names a dispatched reviewer with it; without it the line says no model was recorded.
+  let spawnLabel = null;
+  let spawnLabelGiven = false;
 
   let i = 0;
   while (i < args.length) {
@@ -91,6 +108,14 @@ function parseArgs(args) {
       if (!reviewer) {
         return { error: { code: 'INVALID_REVIEWER', message: `--reviewer must be one of: ${Object.keys(REVIEWER_LABELS).join(', ')} (or its label: ${Object.values(REVIEWER_LABELS).join(', ')}); got ${value === undefined ? 'nothing' : `"${value}"`}.` } };
       }
+      i += 2;
+    } else if (arg === '--spawn-label') {
+      const value = args[i + 1];
+      if (typeof value !== 'string' || !SPAWN_LABEL.test(value)) {
+        return { error: { code: 'INVALID_SPAWN_LABEL', message: `--spawn-label must be a "(model, effort)" pair such as "(sonnet, medium)"; got ${value === undefined ? 'nothing' : `"${value}"`}.` } };
+      }
+      spawnLabel = value;
+      spawnLabelGiven = true;
       i += 2;
     } else {
       // An issue number, or owner/repo#N or an issue URL naming this
@@ -113,6 +138,13 @@ function parseArgs(args) {
   }
   if (!findingsFile) {
     return { error: { code: 'MISSING_FINDINGS_FILE', message: 'No findings file specified. Use -F <path>.' } };
+  }
+
+  if (spawnLabelGiven) {
+    if (reviewer !== REVIEWER_LABELS.dispatched) {
+      return { error: { code: 'INVALID_SPAWN_LABEL', message: '--spawn-label names a dispatched reviewer\'s model and effort: it needs --reviewer dispatched.' } };
+    }
+    reviewer = reviewerLabel('dispatched', spawnLabel);
   }
 
   return { issue, findingsFile, reviewer };
@@ -277,10 +309,11 @@ function validateFindings(findings) {
 function updateBodyReviewCount(body) {
   if (!body) return '**Reviews:** 1\n';
 
-  // Only a standalone marker line counts (#2880). A marker quoted in prose is
-  // left exactly as written; with no standalone line, one is appended below.
-  // Only the digits change, so the line keeps its own spacing and line ending.
-  const match = REVIEWS_MARKER_PATTERN.exec(body);
+  // Only a standalone marker line counts (#2880), outside every code fence
+  // (#4612). A marker quoted in prose or a fence is left exactly as written;
+  // with no such line, one is appended below. Only the digits change, so the
+  // line keeps its own spacing and line ending.
+  const match = findReviewsMarker(body);
   if (match) {
     const line = match[0].replace(match[1], String(parseInt(match[1], 10) + 1));
     return body.slice(0, match.index) + line + body.slice(match.index + match[0].length);
@@ -418,26 +451,132 @@ function advisoryMarker(f) {
   return f && f.advisory === true ? ' (advisory)' : '';
 }
 
-const AC_VERDICTS_HEADER = '### Acceptance Criteria Verdicts';
+const AC_VERDICTS_HEADER = SECTION_HEADERS.acVerdicts;
 
 /** A table cell: one line, backslashes then pipes escaped (#4362). */
 const cell = escapeTableCell;
 
+// ─── Delta Re-review (#4519) ───
+//
+// A re-review compares itself with the previous review of the same kind on the
+// issue: a criterion or acceptance-criterion verdict passing in both is counted
+// on one line instead of restated. The statuses compared come from the previous
+// comment's hidden `review-statuses` line, or — for a full-format comment, which
+// has none — from its finding lines and verdict table.
+
+const STATUS_BY_EMOJI = Object.fromEntries(Object.entries(EMOJI).map(([status, emoji]) => [emoji, status]));
+
+/** A finding's comparison key: its criterion id, else its display name's key. */
+function findingKey(f) {
+  if (f && typeof f.id === 'string' && /^[a-z0-9][a-z0-9-]*$/.test(f.id)) return f.id;
+  return `name:${criterionNameKey(f && f.criterion)}`;
+}
+
+/** A status safe to record: a known status, else `unknown`. */
+function recordedStatus(status) {
+  return typeof status === 'string' && Object.prototype.hasOwnProperty.call(EMOJI, status) ? status : 'unknown';
+}
+
+/** A verdict's recorded value: its status and a short hash of its criterion text. */
+function acStatusKey(status, text) {
+  const hash = crypto.createHash('sha256').update(normalizeAcText(text)).digest('hex').slice(0, 8);
+  return `${recordedStatus(status)}:${hash}`;
+}
+
+/** The statuses a review records for the next one to compare against. */
+function reviewStatuses(findings) {
+  const f = (findings && findings.findings) || {};
+  const criteria = {};
+  for (const x of [...(f.autoEvaluated || []), ...(f.userEvaluated || [])]) {
+    if (x) criteria[findingKey(x)] = recordedStatus(x.status);
+  }
+  const ac = {};
+  for (const v of Array.isArray(findings && findings.acVerdicts) ? findings.acVerdicts : []) {
+    const index = Number(v && v.index);
+    if (Number.isInteger(index) && index >= 1) ac[String(index)] = acStatusKey(v.status, v.text);
+  }
+  return { criteria, ac };
+}
+
+/** The statuses a full-format comment shows: its finding lines and verdict rows. */
+function parseCommentStatuses(body) {
+  const criteria = {};
+  const ac = {};
+  for (const line of normalizeEol(String(body || '')).split('\n')) {
+    const m = line.match(FINDING_LINE_PATTERN);
+    if (m) {
+      const idMatch = m[3].match(FINDING_ID_PATTERN);
+      criteria[findingKey({ id: idMatch ? idMatch[1] : undefined, criterion: m[2] })] = recordedStatus(STATUS_BY_EMOJI[m[1]]);
+    }
+  }
+  for (const [index, emoji, text] of acVerdictRows(body)) {
+    ac[String(Number(index))] = acStatusKey(STATUS_BY_EMOJI[emoji], text);
+  }
+  return { criteria, ac };
+}
+
+/**
+ * The previous review of this kind among the issue's comments (the highest
+ * numbered `## <Verb> Review #N` for this review's verb) with the statuses it
+ * recorded; null when there is none, so the review is a first review.
+ *
+ * @param {Array<{body: string}>} comments
+ * @param {string} type - the findings `type`, which decides the header verb
+ * @returns {{reviewNumber: number, statuses: {criteria: object, ac: object}}|null}
+ */
+/**
+ * The review header a comment opens with, or null. Only the first line counts:
+ * finalize writes the header there, and a comment quoting a review further
+ * down is not a review — never compared against, never minimized.
+ */
+function openingReviewHeader(c) {
+  const body = c && typeof c.body === 'string' ? c.body : '';
+  return normalizeEol(body).split('\n', 1)[0].match(REVIEW_HEADER_PATTERN);
+}
+
+function priorReviewFrom(comments, type) {
+  const verb = reviewVerb(type);
+  let latest = null;
+  for (const c of Array.isArray(comments) ? comments : []) {
+    const body = c && typeof c.body === 'string' ? c.body : '';
+    const m = openingReviewHeader(c);
+    if (!m || m[1] !== verb) continue;
+    const reviewNumber = parseInt(m[2], 10);
+    if (!latest || reviewNumber >= latest.reviewNumber) latest = { reviewNumber, body };
+  }
+  if (!latest) return null;
+  return { reviewNumber: latest.reviewNumber, statuses: readReviewStatusesMarker(latest.body) || parseCommentStatuses(latest.body) };
+}
+
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
 /**
  * The per-AC verdict table (#3541) as comment lines; `[]` when there are no
  * verdicts. Non-pass rows (fail, warn, gate) first, each group in index order.
+ * With `prior` (#4519), a verdict passing in both reviews over the same
+ * criterion text is counted on one line, not listed.
  */
-function formatAcVerdictTable(acVerdicts) {
+function formatAcVerdictTable(acVerdicts, prior = null) {
   if (!Array.isArray(acVerdicts) || acVerdicts.length === 0) return [];
   const byIndex = (a, b) => (Number(a.index) || 0) - (Number(b.index) || 0);
+  const carried = (v) => Boolean(prior) && v.status === 'pass'
+    && prior.statuses.ac[String(Number(v.index))] === acStatusKey('pass', v.text);
   const nonPass = acVerdicts.filter((v) => v && v.status !== 'pass').sort(byIndex);
-  const pass = acVerdicts.filter((v) => v && v.status === 'pass').sort(byIndex);
-  const lines = [AC_VERDICTS_HEADER, '', '| # | Status | Criterion | Phase | Evidence |', '|---|---|---|---|---|'];
-  for (const v of [...nonPass, ...pass]) {
-    const emoji = EMOJI[v.status] || EMOJI.skip;
-    lines.push(`| ${cell(v.index)} | ${emoji} | ${cell(v.text)} | ${cell(v.phase)} | ${cell(v.evidence)} |`);
+  const pass = acVerdicts.filter((v) => v && v.status === 'pass' && !carried(v)).sort(byIndex);
+  const carriedCount = acVerdicts.filter((v) => v && carried(v)).length;
+  const lines = [AC_VERDICTS_HEADER, ''];
+  if (nonPass.length + pass.length > 0) {
+    lines.push('| # | Status | Criterion | Phase | Evidence |', '|---|---|---|---|---|');
+    for (const v of [...nonPass, ...pass]) {
+      const emoji = EMOJI[v.status] || EMOJI.skip;
+      lines.push(`| ${cell(v.index)} | ${emoji} | ${cell(v.text)} | ${cell(v.phase)} | ${cell(v.evidence)} |`);
+    }
+    lines.push('');
   }
-  lines.push('');
+  if (prior) {
+    lines.push(`${EMOJI.pass} ${plural(carriedCount, 'acceptance-criteria verdict passes', 'acceptance-criteria verdicts pass')} as in review #${prior.reviewNumber} and ${carriedCount === 1 ? 'is' : 'are'} not repeated.`);
+    lines.push('');
+  }
   return lines;
 }
 
@@ -463,6 +602,10 @@ function formatReviewComment(findings, options = {}) {
     ? findings.extensions.join(', ')
     : 'None';
 
+  // The previous review of this kind (priorReviewFrom), or null for a first
+  // review, which keeps the full format (#4519).
+  const prior = options.prior && options.prior.statuses ? options.prior : null;
+
   const lines = [];
   lines.push(`## ${reviewVerb(findings.type)} Review #${findings.reviewNumber} — ${date}`);
   lines.push('');
@@ -471,6 +614,8 @@ function formatReviewComment(findings, options = {}) {
   lines.push(`**Total Reviews:** ${findings.reviewNumber}`);
   lines.push(`**Extensions Applied:** ${extensions}`);
   if (options.reviewer) lines.push(`**Reviewer:** ${options.reviewer}`);
+  if (findings.priorArtVerdict) lines.push(`**Prior-Art Verdict:** ${findings.priorArtVerdict}`);
+  if (prior) lines.push(`**Compared with:** review #${prior.reviewNumber} — what passes in both is counted, not repeated`);
   lines.push('');
   if (options.filesToModifyMissing === true) {
     lines.push(FILES_TO_MODIFY_MISSING_LINE);
@@ -479,40 +624,42 @@ function formatReviewComment(findings, options = {}) {
   lines.push(SECTION_HEADERS.findings);
   lines.push('');
 
-  // Auto-Evaluated
-  lines.push(SECTION_HEADERS.autoEvaluated);
+  // Delta re-review (#4519): a criterion passing here and in the previous
+  // review is counted on one line, not restated. The count line never takes
+  // the `- <emoji> criterion — evidence` finding shape, so no parser reads it
+  // as a finding.
   const autoFindings = (findings.findings && findings.findings.autoEvaluated) || [];
-  if (autoFindings.length === 0) {
-    lines.push('- (none)');
-  } else {
-    for (const f of autoFindings) {
-      const emoji = EMOJI[f.status] || EMOJI.skip;
-      lines.push(`- ${emoji} ${f.criterion} — ${f.evidence}${advisoryMarker(f)}${findingIdMarker(f)}`);
-    }
-  }
-  lines.push('');
-
-  // User-Evaluated
-  lines.push(SECTION_HEADERS.userEvaluated);
   const userFindings = (findings.findings && findings.findings.userEvaluated) || [];
-  if (userFindings.length === 0) {
-    lines.push('- (none)');
-  } else {
-    for (const f of userFindings) {
-      const emoji = EMOJI[f.status] || EMOJI.skip;
-      lines.push(`- ${emoji} ${f.criterion} — ${f.evidence}${advisoryMarker(f)}${findingIdMarker(f)}`);
-    }
+  const carried = (f) => Boolean(prior) && Boolean(f) && f.status === 'pass' && prior.statuses.criteria[findingKey(f)] === 'pass';
+  if (prior) {
+    const n = [...autoFindings, ...userFindings].filter(carried).length;
+    lines.push(`${EMOJI.pass} ${plural(n, 'criterion passes', 'criteria pass')} as in review #${prior.reviewNumber} and ${n === 1 ? 'is' : 'are'} not repeated.`);
+    lines.push('');
   }
-  lines.push('');
+
+  for (const [header, list] of [[SECTION_HEADERS.autoEvaluated, autoFindings], [SECTION_HEADERS.userEvaluated, userFindings]]) {
+    lines.push(header);
+    const shown = list.filter((f) => !carried(f));
+    if (shown.length === 0) {
+      lines.push(list.length === 0 ? '- (none)' : '- (no changes)');
+    } else {
+      for (const f of shown) {
+        const emoji = EMOJI[f.status] || EMOJI.skip;
+        lines.push(`- ${emoji} ${f.criterion} — ${f.evidence}${advisoryMarker(f)}${findingIdMarker(f)}`);
+      }
+    }
+    lines.push('');
+  }
 
   // Per-AC verdicts (#3541): one row per acceptance criterion, non-pass rows
-  // first so the criteria that need attention lead. Table rows never match
-  // resolve-preamble.js's `- <emoji> criterion — evidence` finding shape, so
-  // they are a record of coverage, not a second findings list.
-  lines.push(...formatAcVerdictTable(findings.acVerdicts));
+  // first so the criteria that need attention lead. Table rows never match the
+  // `- <emoji> criterion — evidence` finding shape; resolve-preamble.js reads
+  // the warn and fail rows from the table itself (#4614).
+  lines.push(...formatAcVerdictTable(findings.acVerdicts, prior));
 
-  // Pre-finalize repairs (#3544): what the review wrote into the body itself,
-  // before and after, so each can be reverted. Table rows, not finding lines.
+  // Pre-finalize repairs (#3544): what the review wrote itself, into the body or
+  // as a new title, which writes no body (#4615) — before and after, so each can
+  // be reverted. Table rows, not finding lines.
   lines.push(...formatRepairsTable(findings.repairs));
 
   // Suggestions (#2717)
@@ -538,6 +685,13 @@ function formatReviewComment(findings, options = {}) {
   // Recommendation
   lines.push(SECTION_HEADERS.recommendation);
   lines.push(`**${findings.recommendation}** — ${findings.recommendationReason || ''}`);
+
+  // What this review recorded, for the next re-review to compare against —
+  // the counted passes are not listed, so they are read from here (#4519).
+  if (prior) {
+    lines.push('');
+    lines.push(formatReviewStatusesMarker(reviewStatuses(findings)));
+  }
 
   return lines.join('\n');
 }
@@ -729,6 +883,52 @@ function decideReviewLabel(findings, options) {
   return decideReviewOutcome(findings, options).label;
 }
 
+const REPAIRED_EVIDENCE = 'repaired by this review; the Repairs table shows the text before and after';
+const SWEPT_EVIDENCE = 'the body holds a complete Prior Art section';
+// `priorArtVerdict` values that let a complete section settle the criterion: no
+// sweep reported, or a verdict other than already-shipped. A misspelled or
+// unknown value settles nothing.
+const SETTLING_VERDICTS = [undefined, null, 'found-but-warranted', 'none-found'];
+
+/**
+ * A finding's criterion id: its own, else the one its name stands for, found as
+ * resolve-preamble.js resolveCriterionId finds it (the criteria metadata name,
+ * else the name as a slug).
+ */
+function findingCriterionId(f) {
+  if (f.id) return f.id;
+  const key = criterionNameKey(f.criterion);
+  return criterionNameIndex().get(key) || key.replace(/ /g, '-');
+}
+
+/**
+ * The findings with the statuses the review settled before finalize (#4613),
+ * whatever the reviewer supplied: a criterion the `repairs` array lists passes,
+ * and `prior-art-checked` passes when the body holds a complete Prior Art
+ * section (a PARTIAL one is not complete), unless `priorArtVerdict` is
+ * `already-shipped` or a value outside SETTLING_VERDICTS. The label, the comment and /resolve-review all read this
+ * copy; the input is not mutated.
+ *
+ * @param {object} findings
+ * @param {{ body?: string|null }} [ctx] - the issue body as read at finalize
+ */
+function applySettledStatuses(findings, { body } = {}) {
+  const repairs = Array.isArray(findings.repairs) ? findings.repairs : [];
+  const repaired = new Set(repairs.map((r) => r && r.criterion).filter(Boolean));
+  const swept = SETTLING_VERDICTS.includes(findings.priorArtVerdict) && classifyMarker(body) === 'complete';
+  const settle = (x) => {
+    if (!x) return x;
+    const id = findingCriterionId(x);
+    if (repaired.has(id)) return { ...x, status: 'pass', evidence: REPAIRED_EVIDENCE };
+    // A reviewer's pass keeps its own evidence.
+    if (swept && id === 'prior-art-checked' && x.status !== 'pass') return { ...x, status: 'pass', evidence: SWEPT_EVIDENCE };
+    return x;
+  };
+  const settleAll = (arr) => (Array.isArray(arr) ? arr.map(settle) : arr);
+  const f = findings.findings || {};
+  return { ...findings, findings: { ...f, autoEvaluated: settleAll(f.autoEvaluated), userEvaluated: settleAll(f.userEvaluated) } };
+}
+
 /**
  * The findings as recorded (#3587): a copy with advisory findings flagged for
  * the comment, each listed among the suggestions, and the recommendation the
@@ -836,6 +1036,10 @@ function buildSuccessResult(data) {
     // Present-and-null, never absent (#3587): { from, to } only when advisory-only
     // warnings changed the recommendation finalize recorded.
     recommendationAdjusted: data.recommendationAdjusted || null,
+    // Present-and-empty, never absent (#4519): the earlier review comments
+    // minimized as outdated, and one message per minimize that failed.
+    commentsMinimized: Array.isArray(data.commentsMinimized) ? data.commentsMinimized : [],
+    minimizeErrors: Array.isArray(data.minimizeErrors) ? data.minimizeErrors : [],
   };
 }
 
@@ -903,6 +1107,74 @@ async function postAndCount({ issue, bodyExport, comment, exec }) {
   out.commentRemoved = removal.ok;
   if (removal.ok) out.commentPosted = false;
   else out.commentRemoveError = removal.message || 'unknown error';
+  return out;
+}
+
+/**
+ * The issue's comments, for the previous review (#4519). Never throws: a
+ * failed or unparsable read comes back `ok: false` with the reason.
+ *
+ * @param {{issue: number, exec: (cmd: string) => Promise<{ok: boolean, output?: string, message?: string}>}} args
+ * @returns {Promise<{ok: boolean, comments: object[], message?: string}>}
+ */
+async function fetchIssueComments({ issue, exec }) {
+  // nosemgrep: child-process-exec-interpolated -- issue is an integer from parseIssueArgument
+  const result = await exec(`gh issue view ${issue} --json=comments`);
+  if (!result || !result.ok) return { ok: false, comments: [], message: (result && result.message) || 'unknown error' };
+  try {
+    const parsed = JSON.parse(result.output);
+    if (!parsed || !Array.isArray(parsed.comments)) return { ok: false, comments: [], message: 'gh returned no comments array' };
+    return { ok: true, comments: parsed.comments };
+  } catch (e) {
+    return { ok: false, comments: [], message: `unparsable gh output: ${e.message}` };
+  }
+}
+
+// A GraphQL node id as gh returns it (`IC_kwDO…`): letters, digits, `_`, `-`.
+// Checked before it is written into the mutation, which runs through a shell.
+const NODE_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+/**
+ * The earlier review comments of this review's kind (same header verb) not
+ * yet minimized, each carrying a node id the mutation can name (#4519).
+ *
+ * @param {Array<{id?: string, body?: string, isMinimized?: boolean}>} comments
+ * @param {string} type - the findings `type`
+ * @returns {object[]}
+ */
+function earlierReviewComments(comments, type) {
+  const verb = reviewVerb(type);
+  return (Array.isArray(comments) ? comments : []).filter((c) => {
+    const m = openingReviewHeader(c);
+    return Boolean(m) && m[1] === verb && c.isMinimized !== true
+      && typeof c.id === 'string' && NODE_ID_PATTERN.test(c.id);
+  });
+}
+
+/**
+ * Minimize each earlier review comment as outdated (GitHub's minimizeComment,
+ * classifier OUTDATED), so the thread shows the latest review expanded and the
+ * history one click away (#4519). `comments` is the list read before the new
+ * review posted, so it never holds that review. Never throws: each failure
+ * comes back in `errors`, and nothing else in the review depends on it.
+ *
+ * @param {{comments: object[], type: string, exec: (cmd: string) => Promise<{ok: boolean, message?: string}>}} args
+ * @returns {Promise<{minimized: string[], errors: string[]}>}
+ */
+async function minimizeEarlierReviews({ comments, type, exec }) {
+  const out = { minimized: [], errors: [] };
+  for (const c of earlierReviewComments(comments, type)) {
+    const query = `mutation { minimizeComment(input: {subjectId: \\"${c.id}\\", classifier: OUTDATED}) { minimizedComment { isMinimized } } }`;
+    let result;
+    try {
+      // nosemgrep: child-process-exec-interpolated -- c.id matched NODE_ID_PATTERN; the rest is a literal
+      result = await exec(`gh api graphql -f query="${query}"`);
+    } catch (e) {
+      result = { ok: false, message: e.message };
+    }
+    if (result && result.ok) out.minimized.push(c.id);
+    else out.errors.push(`Could not minimize review comment ${c.id}: ${(result && result.message) || 'unknown error'}`);
+  }
   return out;
 }
 
@@ -997,11 +1269,21 @@ async function main() {
   }
 
   // The outcome is decided before the comment so the comment records it (#3587).
-  const outcome = decideReviewOutcome(findings);
-  const recordedFindings = applyReviewOutcome(findings, outcome);
+  const settled = applySettledStatuses(findings, { body: bodyExport.ok ? bodyExport.output : null });
+  const outcome = decideReviewOutcome(settled);
+  const recordedFindings = applyReviewOutcome(settled, outcome);
+
+  // The issue's comments, read before this review posts (#4519): the previous
+  // review makes this one a delta re-review. A failed read is reported and the
+  // comment keeps the full format — longer, never wrong.
+  const commentsRead = await fetchIssueComments({ issue, exec: execSafe });
+  if (!commentsRead.ok) {
+    process.stderr.write(`Warning: could not read the comments on #${issue} (${commentsRead.message}); posting the full-format review.\n`);
+  }
+  const prior = commentsRead.ok ? priorReviewFrom(commentsRead.comments, findings.type) : null;
 
   // Post the comment and write the Reviews marker it stands for (#3374, #3401).
-  const comment = formatReviewComment(recordedFindings, { filesToModifyMissing, reviewer });
+  const comment = formatReviewComment(recordedFindings, { filesToModifyMissing, reviewer, prior });
   const recorded = await postAndCount({ issue, bodyExport, comment, exec: execSafe });
   const { commentResult, commentPosted, commentUrl } = recorded;
   bodyEditResult = recorded.bodyEditResult;
@@ -1037,6 +1319,15 @@ async function main() {
     // would hand the downstream gate a fail-open it cannot see (#2694).
     process.stderr.write(`Warning: ${labelError}\n`);
   }
+
+  // Collapse the reviews this one supersedes (#4519) — after the label, so a
+  // failed minimize is reported and never touches the review's outcome.
+  // A failed comments read leaves nothing to minimize, so it is reported here
+  // too: an empty minimizeErrors must mean the earlier reviews were collapsed.
+  const collapsed = commentsRead.ok
+    ? await minimizeEarlierReviews({ comments: commentsRead.comments, type: findings.type, exec: execSafe })
+    : { minimized: [], errors: [`Could not read the comments on #${issue}, so earlier review comments were not minimized: ${commentsRead.message}`] };
+  for (const err of collapsed.errors) process.stderr.write(`Warning: ${err}\n`);
 
   // No label propagation to sub-issues (#2869). An epic review used to end
   // here by listing the epic's children and stamping the EPIC's verdict onto
@@ -1076,6 +1367,8 @@ async function main() {
     filesToModifyMissing,
     closingNotification,
     recommendationAdjusted: outcome.recommendationAdjusted,
+    commentsMinimized: collapsed.minimized,
+    minimizeErrors: collapsed.errors,
   });
   process.stdout.write(JSON.stringify(result, null, 2) + '\n');
 }
@@ -1101,6 +1394,10 @@ module.exports = {
   validateFindings,
   updateBodyReviewCount,
   formatReviewComment,
+  priorReviewFrom,
+  fetchIssueComments,
+  earlierReviewComments,
+  minimizeEarlierReviews,
   reviewVerb,
   determineLabel,
   decideReviewLabel,

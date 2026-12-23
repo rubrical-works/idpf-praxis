@@ -1,5 +1,5 @@
 ---
-version: "v0.131.0"
+version: "v0.132.0"
 description: Create text-based or diagrammatic screen mockups, using the IDPF framework.
 argument-hint: "[#NN] [--from-image <path>] [--no-design-system] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -152,7 +152,7 @@ From the screen's elements (spec, source discovery, manual description, or issue
    ```json
    { "set": "{Name}", "screen": "{Screen-Name}", "kind": "html", "mode": "create", "elements": ["..."], "issue": 42, "noDesignSystem": false }
    ```
-   `kind` `html`/`ascii`/`both` (Q3); an update carries `changes`. `node .claude/scripts/shared/lib/mockup-brief.js brief --input <file> --snapshot .tmp-mockup-snap-<suffix>.json` (one per screen, reused by its every brief; records the targets before each spawn, keeping the first) loads the Step 1e palette, derives targets, returns `request` and `targets`; `ok: false` → report `error`, screen not generated. Spawn the Agent tool with the request's `description`, `subagent_type` and `prompt`; on `Agent type 'idpf-mockup-generator' not found` follow its `onNotFound`. Print `specialistNotice`, when not null, once per run.
+   `kind` `html`/`ascii`/`both` (Q3); an update carries `changes`. `node .claude/scripts/shared/lib/mockup-brief.js brief --input <file> --snapshot .tmp-mockup-snap-<suffix>.json` (one per screen, reused by its every brief; records the targets before each spawn, keeping the first) loads the Step 1e palette, derives targets, returns `request` and `targets`; `ok: false` → report `error`, screen not generated. Spawn the Agent tool with the request's `description`, `subagent_type` and `prompt`, plus its `model` and `effort` when present (the project's `framework-config.json` `agents` override); on `Agent type 'idpf-mockup-generator' not found` follow its `onNotFound`. Print `specialistNotice`, when not null, once per run.
 4. **Check the reply:** write it to `.tmp-mockup-reply-<suffix>.json`, run `node .claude/scripts/shared/lib/mockup-brief.js check-result --input <in> --file <reply> --snapshot <snap>`. `ok: true` → written: Q5 shows the reply's `preview`, Step 4 records check-result's `tokenDependencies` (token-tree paths, e.g. `color.primary`, `fontFamily.sans`). `ok: false` → report its `problems` (or `error`, when the reply is not JSON); not recorded, never reported as written; undo it: `mockup-brief.js undo --input <in> --snapshot <snap>` returns each target to its state before the first spawn (uncommitted edits kept; a create can be retried); report its `left`. Remove both scratch files; the snapshot once the screen is recorded, skipped or left failed (none left at run end).
 5. **Q5:** "Make adjustments" re-spawns with `"mode": "update"` and the adjustments as `changes`, without `basedOn` (a saved copy is its own screen). "Skip this screen" records nothing and runs `mockup-brief.js undo` with the screen's snapshot.
 The generator writes these formats; inline, the main session does.

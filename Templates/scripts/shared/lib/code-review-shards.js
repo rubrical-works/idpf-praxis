@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * @description The /code-review reviewer split (#3167). Exports partitionQueue(), shardReport(), mergeShardResults() and validateShardResult(): shard the Step 4 queue for at most N reviewer Agents, each shard held to SHARD_LINE_CAP lines where a split can do it and every shard still over it reported before spawning (#4323), then validate and merge their results with the parent assigning every --diff tag. Under --refactor (#3797) the briefs carry the refactor criteria and wideScanCandidates() lists the merged findings the parent scans all files for.
  * @checksum sha256:placeholder
  *
@@ -389,11 +389,12 @@ function buildShardRequest({ shard, files = [], criteria = '', domainQuestions =
     }
   }
   lines.push('', '### Result', `Reply with ONE JSON document valid against ${SCHEMA_REL}: filesReviewed[] and findings[] — and nothing else.`);
-  return require('./subagent-fallback.js').withFallback({
-    description: `Code review shard ${shard}`,
+  // The project's framework-config.json agents override, when set (#4553).
+  return require('./agent-override.js').withAgentOverride(require('./subagent-fallback.js').withFallback({
+    description: `Code review shard ${shard} ${require('./agent-override.js').spawnLabel('idpf-code-reviewer', root)}`,
     subagent_type: 'idpf-code-reviewer',
     prompt: lines.join('\n'),
-  });
+  }), root);
 }
 
 /**

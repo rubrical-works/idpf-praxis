@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * @description Analyze interdependence between multiple issues.
  * Detects overlap, ordering dependencies, conflicts, and shared criteria
  * using config-driven evaluation dimensions.
@@ -1031,7 +1031,9 @@ async function fetchFinalInputs(numbers, fetchIssue = fetchIssueFromGh) {
  * analysis is not called and `skipped` names why.
  *
  * @param {object} args
- * @param {Array<object>} args.results - Member results in typed order
+ * @param {Array<object>} [args.results] - Member results in typed order
+ * @param {number[]} [args.numbers] - The members by number instead of results
+ *   (#4497): the sequential path's reviewed issues, typed on the CLI
  * @param {() => any} [args.resolvePhase] - Runs the deferred resolve phase
  * @param {boolean} [args.stepWise] - `--step-wise`: no resolve phase
  * @param {(n: number) => object|Promise<object>} [args.fetchIssue]
@@ -1043,6 +1045,7 @@ async function fetchFinalInputs(numbers, fetchIssue = fetchIssueFromGh) {
  */
 async function runInterdependenceStep({
   results,
+  numbers,
   resolvePhase,
   stepWise = false,
   fetchIssue = fetchIssueFromGh,
@@ -1051,7 +1054,9 @@ async function runInterdependenceStep({
 } = {}) {
   if (!stepWise && typeof resolvePhase === 'function') await resolvePhase();
 
-  const selection = selectInterdependenceInput(results);
+  const selection = Array.isArray(numbers)
+    ? { included: [...new Set(numbers)], excluded: [] }
+    : selectInterdependenceInput(results);
   const fetched = await fetchFinalInputs(selection.included, fetchIssue);
   const excluded = [...selection.excluded, ...fetched.excluded];
 
@@ -1104,6 +1109,36 @@ function formatInterdependenceRosterLine(step) {
   return line;
 }
 
+/**
+ * CLI (#4497): `node review-interdependence.js --issues <N,…>` runs Step 3a over
+ * the reviewed issues on the sequential path — re-fetch, type filter, one
+ * analysis, outside-dependency states — and prints the step result with its
+ * roster line. Rule 09 runs this instead of building the input by hand.
+ *
+ * @param {string[]} [argv]
+ * @param {{fetchIssue?: Function, analyze?: Function, out?: {write: Function}, cwd?: string}} [deps]
+ * @returns {Promise<number>} 0 printed, 2 bad arguments
+ */
+async function main(argv = process.argv.slice(2), { fetchIssue = fetchIssueFromGh, analyze = analyzeInterdependence, out = process.stdout, cwd = process.cwd() } = {}) {
+  const i = argv.indexOf('--issues');
+  const raw = i >= 0 ? String(argv[i + 1] || '') : '';
+  const numbers = raw.split(',').map((t) => t.trim().replace(/^#/, '')).filter(Boolean).map(Number);
+  if (numbers.length === 0 || numbers.some((n) => !Number.isInteger(n) || n <= 0)) {
+    out.write(`${JSON.stringify({ ok: false, error: { code: 'INVALID_ARGS', message: 'usage: review-interdependence.js --issues <N>[,<N>...]' } }, null, 2)}\n`);
+    return 2;
+  }
+  const step = await runInterdependenceStep({ numbers, stepWise: true, fetchIssue, analyze, cwd });
+  out.write(`${JSON.stringify({ ok: true, ...step, rosterLine: formatInterdependenceRosterLine(step) }, null, 2)}\n`);
+  return 0;
+}
+
+if (require.main === module) {
+  main().then((code) => { process.exitCode = code; }, (err) => {
+    process.stdout.write(`${JSON.stringify({ ok: false, error: { code: 'UNEXPECTED', message: err && err.message ? err.message : String(err) } }, null, 2)}\n`);
+    process.exitCode = 1;
+  });
+}
+
 // extractTokens is exported for #2600 AC9: the criterion is that quoted
 // criteria stop entering overlap comparison, and only the token extractor can
 // show that directly. Asserting it through analyzeInterdependence would prove
@@ -1117,5 +1152,6 @@ module.exports = {
   GH_FETCH_TIMEOUT_MS,
   fetchFinalInputs,
   runInterdependenceStep,
-  formatInterdependenceRosterLine
+  formatInterdependenceRosterLine,
+  main
 };

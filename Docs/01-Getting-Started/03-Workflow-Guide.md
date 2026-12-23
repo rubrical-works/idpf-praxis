@@ -213,7 +213,7 @@ Where `#42` is the proposal's tracking issue number.
 ```
 /resolve-review #42
 ```
-This reads the latest review findings and systematically resolves each one in the proposal document, then triggers a re-review. Each finding it cannot fix alone is asked as a question: the question sentence first, then a two-line summary of the proposed change, then the text being replaced (BEFORE) and the text that replaces it (AFTER).
+This reads the latest review findings and systematically resolves each one in the proposal document, then triggers a re-review. Each finding it cannot fix alone is asked as a question: the question sentence first, then a two-line summary of the proposed change, then only the lines that change — the text being replaced (BEFORE) and the text that replaces it (AFTER). Choose **Show more** to page through the full section before you decide.
 
 **Next step:** Once the review says "Ready for implementation", optionally run `/paths` for scenario discovery, then promote to PRD with `/create-prd #42`.
 
@@ -501,9 +501,9 @@ Naming the same issue twice assigns it once, including when you list an issue ex
 4. Moves the issue to `in_progress`
 5. Extracts acceptance criteria into a todo list
 6. Loads the process framework (IDPF-Agile dispatches to TDD: RED-GREEN-REFACTOR)
-7. The AI implements the work, checking off acceptance criteria as they're met. By default the implementation is done by a spawned implementer agent while the main session keeps the gates, status moves and STOP; pass `--inline` to implement in the main session instead
+7. The AI implements the work, checking off acceptance criteria as they're met. The implementation is done by a spawned implementer agent in its own worktree while the main session keeps the gates, status moves and STOP; a session with no Agent tool implements in the main session instead, one issue at a time, and says so
 8. Runs every test suite your project declares (see below) — all must pass
-9. When all criteria pass, moves the issue to `in_review`
+9. When all criteria pass, checks the review state once more — an issue whose reviewed content changed during the work is reviewed again first — then moves the issue to `in_review`
 10. **STOPS** — waits for you to say "done"
 
 **Declaring your test suites:** `/work` never guesses how to test your project. It runs the suites declared under `testing.suites[]` in `framework-config.json` — normally written for you by harness selection at `/charter` (Stage 1) — in order, and reports each result separately, so one passing suite cannot hide another that failed:
@@ -532,20 +532,25 @@ Each acceptance criterion goes through this cycle. You'll see progress as it wor
 
 **Your role during `/work`:** Wait. The AI is implementing. Your turn comes when it stops and presents the result for review. If you're technically inclined, you can watch the output and intervene ("that's the wrong approach — try X instead"), but this is optional.
 
-**For epics:** Before the first story is touched, the assistant checks the review state of the epic and every story it will work, reviews any that were never reviewed (telling you how many first), and asks one question if any carry unresolved findings. It then works through the stories one at a time, with a STOP boundary after each story reaches `in_review`. You review and approve each story before the next one begins.
+**For epics:** Before the first story is touched, the assistant checks the review state of the epic and every story it will work, reviews any that were never reviewed (telling you how many first), and asks one question if any carry unresolved findings. It then works every story in one run, with no STOP between stories. A branch tracker, or several issues you name (`/work #60 #61`, `/work --status ready`), runs the same way.
 
-**Three ways to run an epic.** The default above is one story at a time with a STOP after each. `--nonstop` removes the STOPs and runs every story to `in_review` before stopping once. `--concurrent` keeps the one-at-a-time safety where it matters and adds parallelism where it is provably safe: stories whose declared files do not overlap and whose `**Depends on:**` lines are satisfied run at once, each in its own worktree with its own agent, and are merged back through a review gate. It runs every group in one go — no STOP per group — and **STOPs once, at the end**, with a report naming every group and each story's status; stories the plan cannot prove safe run one at a time after the last group. Anything that needs you (a merge conflict, a failed gate, unresolved review findings, a failing test sweep) halts the run with every worktree kept. Add `--nonstop` for the rolling schedule: a story starts as soon as a slot frees rather than when its whole group has finished.
+**One run shape.** Every story is worked by its own agent in its own worktree and merged back onto your branch through a review gate. Stories whose declared files do not overlap and whose `**Depends on:**` lines are satisfied run at once; stories whose files overlap simply wait for each other. It runs on a rolling schedule — no fixed groups and no STOP between stories: a story starts as soon as an agent slot frees and the stories it depends on have merged back. It **STOPs once, at the end**, after one full test sweep and a run summary; stories the plan cannot prove safe run last, one at a time, each still through its own agent and worktree, with the reason they were held back. Anything that needs you (a merge conflict, a failed gate, unresolved review findings, a failing test sweep) halts the run with every worktree kept (see [When Things Go Wrong](05-When-Things-Go-Wrong.md)).
 
-**Under `--nonstop`, recoverable failures are fixed before the run halts.** A test that fails after the GREEN step, or a failing end-of-run test sweep (attributed to the one story that owns it), gets a bounded number of automatic fix attempts — 2 per failure unless you change it with `/nonstop-config --attempts N` (1 to 5). A review that fails gets a bounded number of fix cycles too — 2 unless you change it with `/nonstop-config --review-cycles N` (1 to 5), the same with or without `--nonstop`. A failed `gh pmu` call is retried once. The run still halts when a fix limit is reached, when a sweep failure cannot be traced to a single story, when a review still fails after its last fix cycle, on unresolved review findings, or on a merge conflict; the halt report lists every fix attempt made.
+**Recoverable failures are fixed before the run halts.** A test that fails after the GREEN step, or a failing end-of-run test sweep (attributed to the one story that owns it), gets a bounded number of automatic fix attempts — 2 per failure unless you change it with `/nonstop-config --attempts N` (1 to 5). A review that fails gets a bounded number of fix cycles too — 2 unless you change it with `/nonstop-config --review-cycles N` (1 to 5). A failed `gh pmu` call is retried once. The run still halts when a fix limit is reached, when a sweep failure cannot be traced to a single story, when a review still fails after its last fix cycle, on unresolved review findings, or on a merge conflict; the halt report lists every fix attempt made.
 
 | Choose | When |
 |---|---|
-| default | You want to read each story before the next one starts |
-| `--nonstop` | The stories are reviewed and small, and you will read them together at the end |
-| `--concurrent` | The epic has several reviewed stories with disjoint `**Files to modify:**` blocks — a backlog from `/create-backlog` usually does — and you want wall-clock time back, with each group fully swept before the next starts |
-| `--nonstop --concurrent` | Same, on the rolling schedule with one sweep at the end — faster when stories finish at different speeds; a halt leaves every worktree in place for you (see [When Things Go Wrong](05-When-Things-Go-Wrong.md)) |
+| `/work <epic>` | The stories are reviewed, and you will read them together at the end |
+| `/work <epic> --agents N` | The same run with at most N agents at once. Without it the count is sized from your machine — its CPU cores and free memory, less one per other live Claude Code session, held within 1–8; `--agents 1` works one story at a time, still each through its own agent |
+| `/work <story>`, one story at a time | You want to read each story before the next one starts: each single-issue run STOPs when its story reaches `in_review` |
 
-Prefer `--concurrent` over `--nonstop` whenever the stories declare their files: the gate reads every merge before it lands, which `--nonstop` alone never does. If the plan finds no safe group it says so and runs sequentially, so trying it costs nothing.
+Stories with disjoint `**Files to modify:**` blocks — a backlog from `/create-backlog` usually has them — are what let a run use more than one agent. If the plan finds nothing safe to run side by side, every story still runs one at a time through its own agent and says why, so an epic run costs nothing over working the stories by hand.
+
+**Adding issues to a run:** while a run of several issues is going, type `add #12 #13 to work` (with `--assign` or `--reopen` if needed) to hand it more. Each one starts as the schedule allows; one that cannot join, such as an issue without a clean review, is refused with the step that fixes it. See [`/work`](../Commands/work.md#adding-issues-to-a-run-in-progress).
+
+**Which model the agents use:** the framework's agents run on their own default model and effort, not your session's. To change one, set `agents.<name>` in `framework-config.json`, for example `"agents": { "idpf-implementer": { "model": "opus" } }`.
+
+**Removed flags:** `--concurrent`, `--nonstop` and `--inline` no longer choose anything — `/work` always runs this way. An old command line that passes one still works: `/work` prints one line per flag saying it is no longer needed and runs as if it were absent.
 
 **Next step:** Review the work, then complete it with `/done`.
 
@@ -579,7 +584,7 @@ All three levels of review are valid. The depth of your review is a quality mult
 
 **What happens:**
 1. Validates the issue is in `in_review` status
-2. Runs your declared test suites over the files changed in the unpushed commits (whenever a push will follow). A failing test stops `/done` with nothing closed or pushed; files no suite tested are named and never counted as a pass. When a `/work --nonstop` end-of-run sweep already passed over the same tree for every issue being completed, a suite it ran in full with the same command is not run again; `/done` names each such suite as skipped — trusted, not verified — never as passed
+2. Runs your declared test suites over the files changed in the unpushed commits (whenever a push will follow). A failing test stops `/done` with nothing closed or pushed; files no suite tested are named and never counted as a pass. When the end-of-run sweep of a `/work` run of two or more issues already passed over the same tree for every issue being completed, a suite it ran in full with the same command is not run again; `/done` names each such suite as skipped — trusted, not verified — never as passed
 3. Moves to `done`; the board's **Auto-close issue** workflow then closes the issue (see [Kanban Template Setup, step 5](06-Kanban-Template-Setup.md#5-confirm-the-auto-close-issue-workflow)). That close happens asynchronously and not always, so `/done` reads each moved issue's GitHub state afterward: an issue that is Done on the board but still open is reported as **NOT closed**, by number, never as a plain `→ Done`
 4. Offers to document design decisions in `Construction/Design-Decisions/`
 5. Commits and pushes changes. If someone else pushed to the branch in the meantime, your commits are rebased onto theirs before the push, and the tests run again on the rebased commits — `/done` only pushes a head it tested. A conflict stops the push with the tree unchanged; `/sync-branch` then shows what diverged and resolves it.
@@ -712,7 +717,9 @@ You can review any issue type for quality:
 
 When an interactive review ends with findings, `/review-issue` resolves them once on the spot — the same prompts as `/resolve-review` — and then re-reviews the issue one time. If findings still remain, it names `/resolve-review #N` as the next step.
 
-Each prompt opens its preview with a two-line summary (`Changes:` and `Effect:`), then the exact text that would be written, then the text it replaces. When a change is too long for the preview, the preview is clipped and the complete change is saved to a file whose path the option's description names, so you never accept a change you cannot see.
+Each question carries the change in its own text: a two-line summary (`Changes:` and `Effect:`), then only the lines that change, BEFORE and AFTER, with one unchanged line on either side. You answer Accept suggestion, Provide alternative, Skip or Show more. **Show more** pages through the full section and applies nothing.
+
+A single bug, enhancement, story or generic issue is reviewed by one spawned reviewer agent, while the main session asks you any questions and runs the resolve pass; a session with no Agent tool reviews it in the main session and says so. A review may also reword an unclear issue title, keeping its type prefix. Reviewing an issue again posts a comment that lists only what did not pass, is new or changed, and collapses the earlier review comments as outdated. A closed issue is not reviewed: the command stops and names the steps to reopen it.
 
 To answer fewer prompts, add `--accept` (to `/review-issue` or `/resolve-review`): suggestions are applied without asking, and you are asked only about the ones held back — criteria that always need you, suggestions claiming runtime behavior that could not be run, and findings the assistant holds for a specific stated reason, such as two plausible fixes with different intent — each shown with its reason. The closing report lists what was applied and what was held.
 
@@ -827,7 +834,7 @@ This prevents issues from closing before they're truly complete.
 | Close PRD | `/complete-prd #N` | Verify all stories done, close PRD |
 | Release | `/prepare-release` | Full release workflow |
 | Merge | `/merge-branch` | Merge branch without release tagging |
-| Configure | `/nonstop-config` | Show or set the fix-attempt and review fix-cycle limits `/work --nonstop` works within |
+| Configure | `/nonstop-config` | Show or set the fix-attempt and review fix-cycle limits `/work` works within |
 | Coordinate | `/x-session-config` | Control what concurrent sessions announce to each other |
 | Observe | `/overwatch` | Dedicate a session to watching cross-session activity |
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * @description Which active testing domains can `/test-scaffold` generate
  *   configs, specs and CI jobs for? (#4419). Reads `framework-config.json`
  *   `activeDomains` and `projectSkills`, counts `test-scaffold` installed only

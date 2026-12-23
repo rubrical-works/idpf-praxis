@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * @description Plan a concurrent multi-issue /review-issue run. Exports planDispatch(), nextDispatches(), decideTestPlanHold(), planResolvePhase(). Pure: takes each member's review-preamble.js envelope and returns the parent-handled members (PRD before its test plan), the deduplicated dispatch queue with epic children ahead of their epic, the cap-bounded groups and the run mode; planResolvePhase() returns the deferred resolve phase once every member has settled (#3808).
  * @checksum sha256:placeholder
  *
@@ -26,7 +26,7 @@ const { DEFAULT_REVIEW_EXPANSION_CAP: DEFAULT_EXPANSION_CAP } = require('./frame
  * Classify one member's preamble envelope.
  *
  * Returns `{ handled }` for a member the parent resolves itself — a redirect,
- * an early exit, a declined closed issue or a preamble error — or
+ * an early exit, a closed issue or a preamble error — or
  * `{ dispatch }` for one a reviewer takes.
  */
 function classifyMember(member) {
@@ -35,13 +35,19 @@ function classifyMember(member) {
   if (env.ok === false) {
     const err = (env.errors && env.errors[0]) || {};
     if (err.code === 'CLOSED') {
-      // The parent asks before reviewing a closed issue; only an explicit
-      // `proceed` dispatches it. An unanswered question is not consent.
-      if (member.closedDecision === 'proceed') {
-        return { dispatch: { issue, type: null, closed: true } };
-      }
+      // review-preamble.js returns no context and no criteria for a closed
+      // issue, so no reviewer can review it: the parent reports it with the
+      // reopen steps and the rest of the run goes on. Mirrors
+      // issue-reviewer-brief.js `settledByParent`, whose wording this restates
+      // rather than requires, so neither module depends on the other's gate.
+      const message = err.message || `Issue #${issue} is closed.`;
       return {
-        handled: { issue, reason: 'closed-declined', status: 'skipped', message: err.message || `Issue #${issue} is closed.` },
+        handled: {
+          issue,
+          reason: 'closed',
+          status: 'skipped',
+          message: `${message} Reopen it to review it: gh issue reopen ${issue}, then gh pmu move ${issue} --status ready, then run /review-issue #${issue} again.`,
+        },
       };
     }
     return { handled: { issue, reason: 'error', status: 'error', code: err.code || null, message: err.message || 'preamble failed' } };
@@ -67,7 +73,7 @@ function classifyMember(member) {
  * Plan the run.
  *
  * @param {object} input
- * @param {Array<{issue: number, envelope: object, closedDecision?: 'proceed'|'decline',
+ * @param {Array<{issue: number, envelope: object,
  *   prdTracker?: number, children?: number[], childEnvelopes?: Object<number, object>}>} input.members
  *   - typed order. `prdTracker` on a test plan; `children` (and optionally their
  *   preamble envelopes) on an epic.

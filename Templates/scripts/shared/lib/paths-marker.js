@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * paths-marker.js
  *
  * Mechanical half of recording `/paths` application on the proposal issue
@@ -19,8 +19,9 @@
  * already worked. A third insert-or-replace shape would have been a third set
  * of edge cases to get wrong.
  *
- * Node built-ins and one sibling framework module (`./review-format.js`, for the
- * `**Reviews:** N` footer pattern, #2880) only, per the runtime dependency
+ * Node built-ins and two sibling framework modules (`./review-format.js`, for
+ * the `**Reviews:** N` footer pattern, #2880; `./checkbox-scan.js`, for the
+ * fence mask, #4610) only, per the runtime dependency
  * contract for deployed helpers (04-deployment-awareness.md) — this file is
  * symlinked into every user project through the `shared/lib` tree.
  *
@@ -36,6 +37,7 @@
 // and locator (#2880) — a sibling framework module, within the runtime
 // dependency contract.
 const { REVIEWS_MARKER_PATTERN } = require('./review-format.js');
+const { computeFenceMask } = require('./checkbox-scan.js');
 
 const MARKER_HEADING = '**Path Analysis:**';
 
@@ -50,9 +52,9 @@ const MARKER_HEADING = '**Path Analysis:**';
  * Derived from MARKER_HEADING rather than written out, so the literal lives in
  * one place and a second hand-written copy cannot drift out from under it.
  *
- * Leading whitespace is allowed: an indented marker is still a marker line. A
- * marker inside a fenced code block still matches; anchoring does not address
- * that and this module does not claim it.
+ * Leading whitespace is allowed: an indented marker is still a marker line.
+ * Anchoring does not tell a quoted marker from a real one; `findUnfencedLine`
+ * skips the fenced ones (#4610).
  *
  * Non-global on purpose — `exec` on a global regex carries `lastIndex` between
  * calls, which would make these functions stateful across invocations.
@@ -61,6 +63,29 @@ const MARKER_LINE = new RegExp(
   `^[ \\t]*${MARKER_HEADING.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`,
   'm'
 );
+
+/**
+ * The first line outside every fenced code block that matches `pattern`
+ * (#4610). A marker or footer quoted inside a fence belongs to the quote.
+ *
+ * @param {string} body
+ * @param {RegExp} pattern - Non-global, anchored to a line start
+ * @returns {{index: number, rest: string}|null} `index` is the offset of the
+ *   match in the body; `rest` is what follows the match on its line.
+ */
+function findUnfencedLine(body, pattern) {
+  const lines = body.split('\n');
+  const fenced = computeFenceMask(lines);
+  let lineStart = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const match = fenced[i] ? null : pattern.exec(lines[i]);
+    if (match) {
+      return { index: lineStart + match.index, rest: lines[i].slice(match.index + match[0].length) };
+    }
+    lineStart += lines[i].length + 1;
+  }
+  return null;
+}
 
 /**
  * Qualifier wording, keyed by run kind.
@@ -173,6 +198,9 @@ function composePathMarker({ pathCount, destination, date, run, automatic } = {}
  * the partial-to-complete direction specifically — a resumed run must not leave
  * its own superseded partial qualifier standing.
  *
+ * Fenced lines are quoted text (#4610): none is taken for the marker or the
+ * Reviews footer.
+ *
  * When no marker is present the line goes above a trailing `**Reviews:** N`
  * footer, matching `insertPriorArtSection`. The marker is part of the body, not
  * something appended after its footer, and keeping the Reviews line last leaves
@@ -184,7 +212,7 @@ function composePathMarker({ pathCount, destination, date, run, automatic } = {}
  */
 function applyPathMarker(body, marker) {
   const base = typeof body === 'string' ? body : '';
-  const match = MARKER_LINE.exec(base);
+  const match = findUnfencedLine(base, MARKER_LINE);
 
   if (match) {
     // Replace the existing marker line in place, including any leading
@@ -199,7 +227,7 @@ function applyPathMarker(body, marker) {
   // The standalone footer line only (#2880): a prose line that merely opens
   // with a quoted marker is not the footer. Inserting at the newline that ends
   // the line above keeps the output exactly as the old `\n**Reviews` match gave.
-  const reviews = REVIEWS_MARKER_PATTERN.exec(base);
+  const reviews = findUnfencedLine(base, REVIEWS_MARKER_PATTERN);
   if (reviews && reviews.index > 0) {
     const at = reviews.index - 1;
     return `${base.slice(0, at)}\n\n${marker}${base.slice(at)}`;
@@ -212,11 +240,11 @@ function applyPathMarker(body, marker) {
  * Read back the run shape a `composePathMarker` line records (#4002).
  *
  * The reader sits beside the writer so the two share one format: the marker
- * line is found with the same anchored `MARKER_LINE` predicate the replace path
- * uses, and the qualifier is matched against the same `RUN_QUALIFIERS` words
- * `composePathMarker` emits. `/paths` Step 3's resume branch depends on this —
- * a detector reading a form the command never writes leaves every interrupted
- * run unresumable.
+ * line is found with the same `MARKER_LINE` lookup outside fences that the
+ * replace path uses, and the qualifier is matched against the same
+ * `RUN_QUALIFIERS` words `composePathMarker` emits. `/paths` Step 3's resume
+ * branch depends on this — a detector reading a form the command never writes
+ * leaves every interrupted run unresumable.
  *
  * @param {string} body - Issue body; a missing body is treated as empty.
  * @returns {{kind: 'full'|'quick'|'partial', categoriesDone: number|null,
@@ -224,12 +252,10 @@ function applyPathMarker(body, marker) {
  */
 function parsePathMarker(body) {
   const base = typeof body === 'string' ? body : '';
-  const match = MARKER_LINE.exec(base);
+  const match = findUnfencedLine(base, MARKER_LINE);
   if (!match) return null;
 
-  const rest = base.slice(match.index + match[0].length);
-  const lineBreak = rest.indexOf('\n');
-  const line = (lineBreak === -1 ? rest : rest.slice(0, lineBreak)).trimEnd();
+  const line = match.rest.trimEnd();
 
   for (const [kind, qualifier] of Object.entries(RUN_QUALIFIERS)) {
     if (!qualifier) continue;

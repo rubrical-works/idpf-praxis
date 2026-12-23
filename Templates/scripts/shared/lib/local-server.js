@@ -1,5 +1,5 @@
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  *
  * Shared 127.0.0.1 server infrastructure (#2377, #2429). Its server consumer is
  * mockups-server.js, which Praxis Hub Manager spawns to display Mockups/ (#4253);

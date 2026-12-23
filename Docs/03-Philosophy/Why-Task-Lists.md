@@ -1,7 +1,7 @@
 # Why Task Lists in Every Command
 
 **Date:** 2026-08-02
-**Counts verified:** 2026-09-10
+**Counts verified:** 2026-12-22
 **Topic:** The role of mandatory task creation in IDPF command execution
 
 > Supersedes *Why Todo Lists in Every Command* (2026-02-08). IDPF migrated from `TodoWrite` to the `TaskCreate` / `TaskUpdate` / `TaskList` tools across issues #2224–#2241, and renamed the auto-todo signal to auto-task in #2325. The philosophy survived that migration intact. Two of the mechanics inverted — see [What Changed](#what-changed-from-todo-lists).
@@ -10,7 +10,7 @@
 
 ## The Pattern
 
-Most IDPF commands — `/work`, `/prepare-release`, `/review-issue`, `/done` — open with a task-creation contract. Today 34 of 56 command specifications reference `TaskCreate`, alongside `.claude/rules/07-task-creation-timing.md`, `.claude/rules/08-work-execution.md` and `.claude/rules/09-review-execution.md`.
+Most IDPF commands — `/work`, `/prepare-release`, `/review-issue`, `/done` — open with a task-creation contract. Today 34 of 60 command specifications reference `TaskCreate`, alongside `.claude/rules/07-task-creation-timing.md`, `.claude/rules/08-work-execution.md` and `.claude/rules/09-review-execution.md`.
 
 For a routed command such as `/review-issue`, the instruction reads:
 
@@ -97,7 +97,7 @@ AI assistants in long sessions experience compaction — older messages are summ
 
 The distinction matters. A regenerated list has no memory of what was finished; it recovers the *shape* of the workflow but not the *position* within it. A persisted list carries completion state, so resumption is a lookup rather than a reconstruction. Routing is not repeated, because the surviving list already encodes the confirmed path.
 
-For epics and branch trackers this is the primary recovery signal — the `in_progress` sub-issue parent identifies exactly where work stopped, with `gh pmu sub list` as fallback.
+For epics and branch trackers this is the primary recovery signal — the `in_progress` sub-issue parent identifies exactly where work stopped, with the preamble's dependency-ordered resume list (`context.resumeOrder`) as fallback.
 
 ### 4. Prevents Step Skipping
 
@@ -130,7 +130,7 @@ Each parent is marked `in_progress` when its turn begins and `completed` after i
 
 The subtasks are created when Step 3 begins and cleared before the next sub-issue's begin. The hierarchy is what makes compaction recovery self-describing: `TaskList` alone shows which sub-issue is active and which criteria remain, without re-querying GitHub.
 
-**Under `--concurrent` the same list lives in the parent, one entry per member with its group number** (`Sub-issue #101: … (group 1)`, `Sub-issue #104: … (tail)`). It cannot live anywhere else: subagents have no Task tools, so a member agent working in its worktree has no step machine of its own and no way to record where it is. The parent's entries are the only record that survives compaction of which members are in flight, which group they belong to and which have come back through the merge-back gate.
+**In a run of several issues the same list lives in the parent, one entry per member** (`Sub-issue #101: …`, `Sub-issue #104: …`). It cannot live anywhere else: subagents have no Task tools, so a member agent working in its worktree has no step machine of its own and no way to record where it is. The parent's entries are the only record that survives compaction of which members are in flight and which have come back through the merge-back gate.
 
 ### 6. Integrates Extension Points
 
@@ -144,7 +144,7 @@ Run linting before creating the issue
 
 Each non-empty extension block becomes a task. An extension that exists but never appears in the list would be invisible — task creation makes user customizations first-class workflow steps.
 
-**This applies to the 18 EXTENSIBLE commands, not to all of them.** `/work` and `/review-issue` are both **MANAGED** and carry no extension points: `/work`'s four were retired in 0.88.0 when it consolidated from the `/workit` hybrid shell (#2368), and `/review-issue`'s three followed in 0.101.0 (#2746) — never filled in practice, and targeted by none of the 28 extension recipes. A MANAGED command is hub-owned with no per-project customization surface, so there is no extension block for a task to represent. The names survive in `extension-points.json` under `deprecatedExtensionPoints` so a project that once used one gets a clear answer rather than silence.
+**This applies to the 18 EXTENSIBLE commands, not to all of them.** `/work` and `/review-issue` are both **MANAGED** and carry no extension points: `/work`'s four were retired in 0.88.0 when it consolidated from the `/workit` hybrid shell (#2368), and `/review-issue`'s three followed in 0.101.0 (#2746) — never filled in practice, and targeted by none of the 26 extension recipes. A MANAGED command is hub-owned with no per-project customization surface, so there is no extension block for a task to represent. The names survive in `extension-points.json` under `deprecatedExtensionPoints` so a project that once used one gets a clear answer rather than silence.
 
 ### 7. Constrains Scope Creep
 
@@ -201,7 +201,7 @@ IDPF applies this to AI assistants: the context window is volatile working memor
 
 5. **Invisible scope.** The user cannot tell whether the assistant is 20% or 80% through a complex command.
 
-6. **Epic workflow collapse.** Without per-sub-issue parents, the assistant is likely to batch-process sub-issues, skip per-issue STOP boundaries, or lose track of which remain.
+6. **Epic workflow collapse.** Without per-sub-issue parents, the assistant is likely to batch-process sub-issues, skip per-issue gates, or lose track of which remain.
 
 ---
 

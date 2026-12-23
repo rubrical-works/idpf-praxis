@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
- * @description Post-nonstop audit for /work epic/branch processing. Performs four audits:
+ * @framework-script 0.132.0
+ * @description Post-run audit for /work: rule 08 Step 6a, run at the end of every epic and
+ *   branch tracker run, flag or not (#4529). Performs these audits:
  *   (1) Commit density — warning if commit count < (AC count / 3) across sub-issues
  *   (2) AC checkbox — blocking if any sub-issue has unchecked - [ ] boxes in its body
  *   (4) Announcement pairing — warning if a sub-issue has a work-completed with no
@@ -15,6 +16,7 @@
  * the next number rather than renumbering it.
  *
  * Usage: node nonstop-audit.js --issue <N> [--processed <N,...>] [--finish-only <N,...>] [--carried <N,...>]
+ *   (USAGE below; --help prints it). The file keeps its name, which every caller invokes.
  *
  * Output (JSON envelope on stdout):
  *   { ok, issueNumber, audits: { commitDensity:       { status, commitCount, acCount, threshold, message },
@@ -25,6 +27,7 @@
  *                                gateDecisions:       { status, missing: [N],
  *                                                       acceptedEarlier: [{ issue, invocation, source, sessionPid }],
  *                                                       message } },
+ *     (acceptedEarlier `source`: earlier-invocation | current-window-other-session | own-run)
  *     warnings: [string], blocks: [string] }
  *
  * Only (2) can populate `blocks`. (1), (4) and (5) are advisory — (4) audits a channel that
@@ -35,27 +38,63 @@
 
 const { execSync } = require('child_process');
 const { issueRefGrepPattern } = require('./lib/issue-ref-match.js');
-const { scanCheckboxes } = require('./lib/checkbox-scan.js');
+const { computeFenceMask, scanCheckboxes } = require('./lib/checkbox-scan.js');
 const { readLedger, reconcile: reconcileLedger, invocationWindow, normalizeSessionPid } = require('./lib/announce-ledger.js');
+const { isIssueNumber } = require('./lib/input-validation.js');
 
+/** The CLI usage (#4529): the post-run audit every epic and branch tracker run ends with. */
+const USAGE = [
+  'nonstop-audit.js — the post-run audit (rule 08 Step 6a) at the end of every epic and branch tracker run.',
+  '',
+  'Usage: node nonstop-audit.js --issue <N> [--processed <N,...>] [--finish-only <N,...>] [--carried <N,...>]',
+  '  --issue        the epic or branch tracker the run was given',
+  '  --processed    the sub-issues this run processed (omitted: every child)',
+  '  --finish-only  a resumed run\'s finish-only members',
+  '  --carried      members a rebuilt run state carried from before the rebuild',
+  '',
+  'Prints a JSON envelope { ok, issueNumber, audits, warnings, blocks }.',
+  'Exit codes: 0 ok or warnings only; 1 a blocking audit failed; 2 bad args; 3 query failed.',
+  'Bad args: an unknown argument, a flag with no value, or a list entry that is not an issue number.',
+].join('\n');
+
+/**
+ * The issue numbers of a comma-separated list, `#` optional, or null when any
+ * entry is not one (#4599). Never a shorter list: audit() reads the list as the
+ * whole scope, so a dropped entry is a sub-issue no audit looks at.
+ */
 function parseIssueList(raw) {
-  return String(raw).split(',').map((s) => parseInt(s.trim().replace(/^#/, ''), 10)).filter(Number.isInteger);
+  const entries = String(raw).split(',').map((s) => s.trim().replace(/^#/, ''));
+  return entries.every(isIssueNumber) ? entries.map(Number) : null;
 }
+
+/**
+ * The list flags and the key each fills:
+ *   --processed   the sub-issues this run processed; omitted → every child (#3271)
+ *   --finish-only a resumed run's finish-only members, concurrencyPlan.finishOnly (#4104)
+ *   --carried     the members a rebuilt rolling state carried from before the rebuild (#4272)
+ */
+const LIST_FLAGS = { '--processed': 'processed', '--finish-only': 'finishOnly', '--carried': 'carried' };
 
 function parseArgs(argv) {
   const out = { issue: null };
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--issue' && argv[i + 1]) out.issue = parseInt(argv[++i], 10);
-    // #3271: the sub-issues this run processed; omitted → every child, as before.
-    else if (argv[i] === '--processed' && argv[i + 1]) {
-      out.processed = parseIssueList(argv[++i]);
+    const arg = argv[i];
+    const isList = Object.prototype.hasOwnProperty.call(LIST_FLAGS, arg);
+    // #4599: a skipped argument narrows or empties the audited set, and an
+    // empty set passes every audit — so nothing is skipped over.
+    if (arg !== '--issue' && !isList) return { error: `Unknown argument: ${arg}` };
+    const value = argv[++i];
+    if (!value || value.startsWith('--')) return { error: `${arg} requires a value.` };
+    if (!isList) {
+      // Not parseInt: it reads `12abc` as 12 and lets -5 past the guard below.
+      out.issue = isIssueNumber(value) ? Number(value) : null;
+      continue;
     }
-    // #4104: a resumed --concurrent run's finish-only members (concurrencyPlan.finishOnly).
-    else if (argv[i] === '--finish-only' && argv[i + 1]) out.finishOnly = parseIssueList(argv[++i]);
-    // #4272: the members a rebuilt rolling state carried from before the rebuild (its `carried`).
-    else if (argv[i] === '--carried' && argv[i + 1]) out.carried = parseIssueList(argv[++i]);
+    const list = parseIssueList(value);
+    if (list === null) return { error: `${arg} takes a comma-separated list of issue numbers; got "${value}".` };
+    out[LIST_FLAGS[arg]] = list;
   }
-  if (!out.issue || Number.isNaN(out.issue)) {
+  if (!out.issue) {
     return { error: 'Missing or invalid --issue <number> argument.' };
   }
   return out;
@@ -284,6 +323,14 @@ function findEarlierDecision(entries, root, issue, sessionPid) {
  * state's `carried`) was processed before the rebuild, by an invocation the
  * rebuild's own `work-invocation` closed, so it is searched the same way and
  * named apart from the finish-only members.
+ *
+ * A sub-issue worked alone with `/work N` (#4558) recorded its decision under
+ * its own number as root, which no search under `root` finds. Any sub-issue
+ * still undecided falls back to the latest decision under its own root,
+ * credited to the invocation before it the same way, listed in `acceptedEarlier`
+ * with source `own-run` and named apart in the message. The ledger is never
+ * cleared, so this accepts that run's decision whenever it was recorded: the
+ * pass is named, never silent, so a stale one can be seen.
  */
 function auditGateDecisions(subIssueNumbers, entries, { root, sessionPid = null, finishOnly = [], carried = [] } = {}) {
   const decided = new Set();
@@ -300,21 +347,32 @@ function auditGateDecisions(subIssueNumbers, entries, { root, sessionPid = null,
   for (const n of subIssueNumbers) {
     if (decided.has(n)) continue;
     const earlier = finishing.has(n) || carriedSet.has(n) ? findEarlierDecision(entries, root, n, sessionPid) : null;
-    if (earlier) {
-      acceptedEarlier.push({ issue: n, invocation: earlier.invocation.ts || null, source: earlier.source, sessionPid: earlier.sessionPid });
-      if (!finishing.has(n)) fromRebuild.add(n);
+    // #4558: a story worked alone with `/work N` recorded its decision under its own root.
+    const ownRun = !earlier && n !== root ? findEarlierDecision(entries, n, n, sessionPid) : null;
+    const found = earlier || (ownRun && { ...ownRun, source: 'own-run' });
+    if (found) {
+      acceptedEarlier.push({ issue: n, invocation: found.invocation.ts || null, source: found.source, sessionPid: found.sessionPid });
+      if (earlier && !finishing.has(n)) fromRebuild.add(n);
     } else missing.push(n);
   }
   const verdict = missing.length
     ? `No Review-State Gate decision recorded for ${missing.map((n) => `#${n}`).join(', ')} — the per-sub-issue gate may not have run. Warning only — does not block.`
     : 'Every processed sub-issue has a recorded Review-State Gate decision.';
-  // #4104: a finish-only pass is named for where its decision came from, never silent.
-  const describe = (a) => (a.source === 'current-window-other-session'
-    ? `#${a.issue} on a decision recorded in this run's window by another session (pid ${a.sessionPid == null ? 'unrecorded' : a.sessionPid})`
-    : `#${a.issue} on the decision recorded by the invocation of ${a.invocation || 'an unrecorded time'}`);
+  // #4104, #4558: a pass outside the window is named for where its decision came from, never silent.
+  const at = (a) => a.invocation || 'an unrecorded time';
+  const describe = (a) => {
+    if (a.source === 'current-window-other-session') {
+      return `#${a.issue} on a decision recorded in this run's window by another session (pid ${a.sessionPid == null ? 'unrecorded' : a.sessionPid})`;
+    }
+    if (a.source === 'own-run') return `#${a.issue} on the decision recorded by its own /work ${a.issue} invocation of ${at(a)}`;
+    return `#${a.issue} on the decision recorded by the invocation of ${at(a)}`;
+  };
   const named = (label, list) => (list.length ? ` ${label}, accepted on a decision outside this session's window: ${list.map(describe).join('; ')}.` : '');
-  const accepted = named('Finish-only', acceptedEarlier.filter((a) => !fromRebuild.has(a.issue)))
-    + named('Carried across a rebuild of the run state', acceptedEarlier.filter((a) => fromRebuild.has(a.issue)));
+  const ownRuns = acceptedEarlier.filter((a) => a.source === 'own-run');
+  const fromRoot = acceptedEarlier.filter((a) => a.source !== 'own-run');
+  const accepted = named('Finish-only', fromRoot.filter((a) => !fromRebuild.has(a.issue)))
+    + named('Carried across a rebuild of the run state', fromRoot.filter((a) => fromRebuild.has(a.issue)))
+    + named('Decided in its own /work run', ownRuns);
   return {
     status: missing.length ? 'warn' : 'pass',
     missing,
@@ -368,12 +426,9 @@ function auditAnnouncementPairing(subIssueNumbers, ledgerFn, reconcileFn, workEn
 const DOC_JUDGMENT_LINE = /^\s*\*\*Doc judgment:\*\*\s*\S/;
 
 function hasDocJudgment(body) {
-  let fenced = false;
-  for (const line of String(body || '').split('\n')) {
-    if (/^\s*(```|~~~)/.test(line)) { fenced = !fenced; continue; }
-    if (!fenced && DOC_JUDGMENT_LINE.test(line)) return true;
-  }
-  return false;
+  const lines = String(body || '').split('\n');
+  const fenced = computeFenceMask(lines);
+  return lines.some((line, i) => !fenced[i] && DOC_JUDGMENT_LINE.test(line));
 }
 
 /**
@@ -491,7 +546,12 @@ function audit({ issueNumber, listFn, fetchFn, countFn, ledgerFn, reconcileFn, p
 }
 
 function main() {
-  const args = parseArgs(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  if (argv.includes('--help') || argv.includes('-h')) {
+    process.stdout.write(USAGE + '\n');
+    process.exit(0);
+  }
+  const args = parseArgs(argv);
   if (args.error) {
     process.stderr.write(args.error + '\n');
     process.exit(2);
@@ -529,6 +589,7 @@ if (require.main === module) main();
 
 module.exports = {
   GATE_PHASES,
+  USAGE,
   parseArgs,
   countUncheckedAcs,
   countTotalAcs,

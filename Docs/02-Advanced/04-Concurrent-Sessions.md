@@ -134,7 +134,7 @@ Once Sessions B and C have cleared the review queue and all issues are resolved,
 /work #122 #123 #135
 ```
 
-Claude processes them sequentially — #122 through its full TDD cycle, then #123, then #135. Each issue gets worked, tested, committed, and moved to `in_review`. You go get a cup of coffee. Or cocoa.
+Claude works all three in one run, each through its own agent and worktree — side by side when their declared files do not overlap, otherwise one after another. Each issue gets worked, tested, committed, merged back onto the branch, and moved to `in_review`, and the run stops once at the end. You go get a cup of coffee. Or cocoa.
 
 When you come back, the git session has three issues ready for final review, and the project board has moved forward without you watching it.
 
@@ -203,7 +203,7 @@ The API-concurrent model is simpler: one working tree, one git owner, multiple r
 
 ## Limits of This Approach
 
-This is not true parallelism for implementation work. You still have one session writing code at a time. If your bottleneck is implementation rather than review, this approach won't help — you need worktrees, and the framework now provides them inside one run: `/work <epic> --concurrent` works the disjoint sub-issues of one tracker at once in framework-owned worktrees and merges each back through a review gate, while workstreams (`/plan-workstreams`) parallelize across epics on separate branches. See [Concurrent Work Within One Epic](Concurrent-Work.md).
+This is not true parallelism for implementation work. You still have one session writing code at a time. If your bottleneck is implementation rather than review, this approach won't help — you need worktrees, and the framework now provides them inside one run: `/work <epic>` works the disjoint sub-issues of one tracker at once in framework-owned worktrees and merges each back through a review gate, while workstreams (`/plan-workstreams`) parallelize across epics on separate branches. See [Concurrent Work Within One Epic](Concurrent-Work.md).
 
 But in IDPF workflows, review is often the bottleneck. A release with twenty stories needs twenty reviews and potentially twenty resolve-review cycles. Processing those sequentially in a single session, interleaved with implementation, is slow. Offloading reviews to concurrent sessions lets the git session focus on what only it can do: write and commit code.
 
@@ -228,7 +228,7 @@ One session commits. The rest review. No worktrees required.
 ## What to Read Next
 
 - [Concurrent Workstreams](Concurrent-Workstreams.md) — The strategic counterpart to concurrent sessions. Instead of parallelizing reviews within a single branch, workstreams parallelize entire epics across separate branches with conflict-aware grouping and merge ordering.
-- [Concurrent Work Within One Epic](Concurrent-Work.md) — The third layer: `--concurrent` parallelizes implementation within one tracker, in framework-owned worktrees, with every gate kept per member. Sessions across a branch, workstreams across epics, `--concurrent` within one tracker.
+- [Concurrent Work Within One Epic](Concurrent-Work.md) — The third layer: a `/work` run parallelizes implementation within one tracker, in framework-owned worktrees, with every gate kept per member. Sessions across a branch, workstreams across epics, `/work` within one tracker.
 
 ---
 

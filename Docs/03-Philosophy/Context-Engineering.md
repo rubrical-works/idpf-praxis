@@ -1,7 +1,7 @@
 # Context Engineering: The Thin Orchestrator Pattern
 
 **Date:** 2026-02-23
-**Counts verified:** 2026-09-10
+**Counts verified:** 2026-12-22
 **Topic:** How IDPF manages context budget through architectural separation, and why this matters more than compression ratios
 
 ---
@@ -66,14 +66,12 @@ Consider what happens when the user says `done #42`:
 - Link the issue as a sub-issue of the tracker
 
 **What IDPF's `/done` command spec actually contains:**
-- Step 1: Parse arguments (the model does this — it's judgment)
-- Step 2: Validate issue (one `gh` command)
-- Step 3: Detect status (one `gh pmu` command)
-- Step 3b: Diff verification → `node .claude/scripts/shared/done-verify.js --issue $ISSUE`
-- Step 4a: Branch tracker linking → `node .claude/scripts/shared/lib/active-label.js`
-- Step 5b: CI monitoring → `node .claude/scripts/shared/ci-watch.js`
+- Step 0: Check what else the push would publish, and every gate for every issue in it → `push-ride-alongs.js`, `done-preamble.js --check`, `pre-push-tests.js`
+- Step 0's decision: *Proceed* or *Stop* (the user makes this one)
+- Step 1: Validation, diff verification, status move and tracker linking → `node .claude/scripts/shared/done-preamble.js --issue $ISSUE`
+- Step 3: CI monitoring → `node .claude/scripts/shared/ci-watch.js`
 
-The verification logic — "are the commits substantive? are there uncommitted changes? is the diff reasonable?" — lives in `done-verify.js`. That's 200+ lines of JavaScript that execute in milliseconds, return a JSON result, and consume zero context tokens. The model reads the result ("Clean: 3 commits, 5 files changed, all substantive") and makes the judgment call to proceed.
+The verification logic — "are the commits substantive? are there uncommitted changes? is the diff reasonable?" — lives in `done-verify.js`, which the preamble runs. That's 400+ lines of JavaScript that execute in milliseconds, return a JSON result, and consume zero context tokens. The model reads the result ("Clean: 3 commits, 5 files changed, all substantive") and makes the judgment call to proceed.
 
 ### The JSON Externalization Pattern
 
@@ -100,7 +98,7 @@ The interesting part is the separation of concerns:
 | Deterministic validation logic | Scripts (.js) | Zero |
 | Configuration and criteria data | Metadata (.json) | On-demand only |
 | Framework quality rules | Rules (.claude/rules/) | Auto-loaded, minimized |
-| Process framework (TDD, story lifecycle) | .min-mirror/ | Loaded once at startup |
+| Process framework (TDD, story lifecycle) | .min-mirror/ | Loaded when `/work` runs |
 | Full reference documentation | Overview/, Reference/ | Loaded only when relevant |
 
 Compare this to loading a 500-line monolithic command spec every time the user says "done."
@@ -115,7 +113,6 @@ Beyond the three-layer separation, IDPF manages *when* context gets loaded:
 - `.claude/rules/` — 9 rule files. Anti-hallucination, GitHub workflow, session startup, deployment awareness, Windows shell safety, runtime triggers, task-creation timing, and the two execution rules for `/work` and the review pair. These are the guardrails that must survive context compaction. **This layer has grown substantially — see [When the Principle Bends](#when-the-principle-bends) below.**
 
 **Loaded at session startup:**
-- Process framework core (e.g., `Agile-Core.md` from `.min-mirror/`). Loaded once, stays in context.
 - The active domain specialist, delivered by the startup hook. Claude Code shows hook output inline only up to a size limit and saves anything larger to a file, leaving the model a preview. To stay under that limit, the hook works within a fixed budget. A specialist file that fits is injected in full. One that does not becomes a directive naming the file to Read and why it was not injected. Explanations for the startup block's rows get the budget first, because they carry this session's remedies. An explanation that does not fit is withheld whole, never truncated, and named in one line that points to where it can be read.
 - The project's own `.claude/Organizational-Expectations.md`, when it exists, also delivered by the startup hook — the small, team-local rules no model can infer. It is injected whole, never truncated: a file over its 1–2 KB budget is still injected and named in a startup row, and one too large for the hook's output becomes a directive to Read it. An unreadable file is named rather than silently dropped.
 
@@ -123,15 +120,16 @@ Beyond the three-layer separation, IDPF manages *when* context gets loaded:
 - `Overview/Framework-Overview.md` — only when working on IDPF-Agile or the complete framework reference
 - `Overview/Framework-System-Instructions.md` — only when working on system instructions or domain specialists
 - `Assistant/Anti-Hallucination-Rules-for-PRD-Work.md` — only during PRD work
-- `Reference/work-execution-conditional.md` — only for epics, branch trackers, `--nonstop`, `--concurrent`, or multi-issue selections
+- `Reference/work-execution-conditional.md` — only for epics, branch trackers, or multi-issue selections
 - `Reference/review-execution-conditional.md` — only for epic expansion, a prior-art sweep, test-plan and PRD reviews, or multi-issue reviews
 - `Reference/work-execution-rationale.md` and `Reference/review-execution-rationale.md` — the reasoning behind each execution directive, read only when a directive is being questioned
 
 **Loaded per-command:**
 - The specific command spec for the slash command being executed. A lean orchestrator, not a reference manual.
+- The process framework core (e.g., `Agile-Core.md` from `.min-mirror/`), which `/work` loads at its Step 2.
 
 **Never loaded (executed instead):**
-- All 165 scripts under `.claude/scripts/` and the 9 hooks. These run as `node` processes and return results. They are roughly 50,000 lines, and the model never sees one of them.
+- All 245 scripts under `.claude/scripts/` and the 17 hook files under `.claude/hooks/`. These run as `node` processes and return results. The scripts alone are roughly 114,000 lines, and the model never sees one of them.
 
 This is explicit context budget management. The `Finite-Context-Windows.md` philosophy doc describes the principle; the codebase implements it.
 
@@ -147,18 +145,18 @@ The rules are auto-loaded. That means workflow text which used to be loaded *per
 
 | Rule | Size (characters) |
 |---|---|
-| `08-work-execution.md`, deployed variant | ~37,000 |
+| `08-work-execution.md`, deployed variant | ~28,000 |
 | `09-review-execution.md` | ~30,000 |
-| All 9 rules, this repo | ~110,000 |
-| The 9 rules deployed to user projects (8 outside Windows) | ~100,000 |
+| All 9 rules, this repo | ~102,000 |
+| The 9 rules deployed to user projects (8 outside Windows) | ~92,000 |
 
-Roughly a hundred thousand characters, spent before the user's first message, and the two execution rules are two thirds of it.
+Roughly ninety thousand characters, spent before the user's first message, and the two execution rules are nearly two thirds of it.
 
 **Why it was done anyway.** `/resolve-review` invokes `/review-issue` as a nested skill, so a single resolution cycle previously injected the same command spec twice. And a workflow that lives in a rule survives compaction without being re-read, which the STOP boundaries and status gates depend on. The trade was per-invocation cost and compaction fragility against permanent residence.
 
-**What it costs.** The tiered-loading table above is still the design, but the top tier is no longer small. A reader should understand this section as the exception that the principle now has to accommodate, not as evidence the principle was abandoned — the 165 scripts and 71 registries still carry zero context cost, and that remains the larger effect.
+**What it costs.** The tiered-loading table above is still the design, but the top tier is no longer small. A reader should understand this section as the exception that the principle now has to accommodate, not as evidence the principle was abandoned — the 245 scripts and 103 metadata files still carry zero context cost, and that remains the larger effect.
 
-**How the cost is being held down.** The answer so far has been to shrink the resident text rather than move it out. Each execution rule keeps every directive resident, while the bodies that fire only for some run shapes live in an on-demand conditional companion and the reasoning behind each directive lives in an on-demand rationale file. The deployed set measured 158,841 characters on 2026-10-24 and is now about 100,000. A single cap holds the line: the deployed set must stay under 150,000 characters, Claude Code's instruction limit at session startup (`.claude/scripts/framework/rule-budgets.json`), and the test suite fails when it reaches that cap. Individual rules may grow or shrink within it. An earlier no-growth ratchet froze every rule at its 2026-10-24 size, which blocked any rule addition while about 50,000 characters of the real limit sat unused; it was retired for the cap.
+**How the cost is being held down.** The answer so far has been to shrink the resident text rather than move it out. Each execution rule keeps every directive resident, while the bodies that fire only for some run shapes live in an on-demand conditional companion and the reasoning behind each directive lives in an on-demand rationale file. The deployed set measured 158,841 characters on 2026-10-24 and is now about 92,000. A single cap holds the line: the deployed set must stay under 150,000 characters, Claude Code's instruction limit at session startup (`.claude/scripts/framework/rule-budgets.json`), and the test suite fails when it reaches that cap. Individual rules may grow or shrink within it. An earlier no-growth ratchet froze every rule at its 2026-10-24 size, which blocked any rule addition while about 50,000 characters of the real limit sat unused; it was retired for the cap.
 
 **The open question** is whether execution rules belong in the always-loaded tier at all, or whether a fourth tier — loaded once per command family rather than once per session — would recover most of the budget without giving back compaction survival. That question is unresolved.
 
@@ -170,7 +168,7 @@ The frameworks that claim aggressive token reduction are solving the right probl
 
 IDPF's approach is architectural. Move the 350 lines that don't require model reasoning into scripts and metadata files. Now the command spec is 150 lines *because that's all the model needs to see*, not because the rest was compressed away.
 
-The difference matters at scale. IDPF has 56 commands, 77 active extension points across 18 extensible commands, 71 metadata registries, and 165 scripts. If all of that lived in command spec markdown, running `/prepare-release` (which internally invokes validation, minimization, skill packaging, and CI monitoring) would consume an enormous context budget. Instead, each phase delegates to scripts that execute deterministically, and the model focuses on the judgment calls: "Is this version number appropriate? Should we proceed past this gate? Does this CHANGELOG look complete?"
+The difference matters at scale. IDPF has 60 commands, 77 active extension points across 18 extensible commands, 103 JSON metadata files, and 245 scripts. If all of that lived in command spec markdown, running `/prepare-release` (which internally invokes validation, minimization, skill packaging, and CI monitoring) would consume an enormous context budget. Instead, each phase delegates to scripts that execute deterministically, and the model focuses on the judgment calls: "Is this version number appropriate? Should we proceed past this gate? Does this CHANGELOG look complete?"
 
 ---
 

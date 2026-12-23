@@ -19,12 +19,12 @@
     },
     "shapes": {
       "type": "object",
-      "required": ["single", "batch", "nonstop"],
+      "required": ["single", "batch", "midRun"],
       "additionalProperties": false,
       "properties": {
         "single": { "type": "string", "minLength": 1 },
         "batch": { "type": "string", "minLength": 1 },
-        "nonstop": { "type": "string", "minLength": 1 }
+        "midRun": { "type": "string", "minLength": 1 }
       }
     },
     "actions": {
@@ -75,12 +75,12 @@
   "$defs": {
     "shapeActions": {
       "type": "object",
-      "required": ["single", "batch", "nonstop"],
+      "required": ["single", "batch", "midRun"],
       "additionalProperties": false,
       "properties": {
         "single": { "$ref": "#/$defs/action" },
         "batch": { "$ref": "#/$defs/action" },
-        "nonstop": { "$ref": "#/$defs/action" }
+        "midRun": { "$ref": "#/$defs/action" }
       }
     },
     "action": {

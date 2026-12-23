@@ -19,12 +19,12 @@ Claude Code expects a `.claude/` directory at the project root. IDPF uses every 
 
 ```
 .claude/
-├── commands/          48 markdown files → slash commands (/work, /done, /bug, etc.)
-├── rules/              5 markdown files → auto-loaded at session start
-├── hooks/              5 JavaScript files → event-driven automation
-├── scripts/shared/    50 JavaScript files → utility scripts called by commands
+├── commands/          Markdown files → slash commands (/work, /done, /bug, etc.)
+├── rules/             Markdown files → auto-loaded at session start
+├── hooks/             JavaScript files → event-driven automation
+├── scripts/shared/    JavaScript files → utility scripts called by commands
 ├── scripts/shared/lib/ shared libraries
-├── metadata/          17 JSON registries → skill, extension, review config
+├── metadata/          JSON registries → skill, extension, review config
 ├── skills/             Extracted skill packages (on-demand)
 ├── extensions/         Project-specific extension code
 └── settings.local.json Hook registration and permissions
@@ -36,7 +36,7 @@ If Claude Code stops recognizing `.claude/` as a special directory, or renames a
 
 ## Feature-by-Feature Dependencies
 
-### 1. Slash Commands (48 commands, 38 deployed to users)
+### 1. Slash Commands (60 commands, 48 deployed to users)
 
 **How it works:** Claude Code discovers `.md` files in `.claude/commands/` and exposes them as `/command-name`. IDPF's entire user interface is built on this.
 
@@ -48,7 +48,7 @@ If Claude Code stops recognizing `.claude/` as a special directory, or renames a
 
 **Examples:** `/work`, `/done`, `/bug`, `/enhancement`, `/proposal`, `/review-issue`, `/prepare-release`, `/create-branch`, `/assign-branch`, `/merge-branch`
 
-**What would break:** If Claude Code changed its command discovery path, stopped parsing markdown command files, or altered how command instructions are interpreted, all 48 commands become inaccessible.
+**What would break:** If Claude Code changed its command discovery path, stopped parsing markdown command files, or altered how command instructions are interpreted, every command becomes inaccessible.
 
 ### 2. Auto-Loading Rules (9 rules)
 
@@ -70,8 +70,9 @@ If Claude Code stops recognizing `.claude/` as a special directory, or renames a
 | `06-runtime-triggers.md` | Runtime artifact triggers (design decisions, tech debt, runbook) |
 | `07-task-creation-timing.md` | Two-phase task creation for routed commands |
 | `08-work-execution.md` | The `/work` execution rule — gates, TDD dispatch, STOP boundary |
+| `09-review-execution.md` | The `/review-issue` and `/resolve-review` execution rule — criteria, finalize, resolve pass |
 
-Slots `01` and `04` are variant pairs: the same filename carries different content for dev and deployed audiences, so ten registry entries in `framework-manifest.json` produce eight files in any one project.
+Slots `01` and `04` are variant pairs: the same filename carries different content for dev and deployed audiences, so eleven registry entries in `framework-manifest.json` produce at most nine files in any one project.
 
 #### Compaction Survival — Measured 2026-09-02 (#2736)
 
@@ -113,7 +114,7 @@ The exclusion is exactly one command string, taken from `measure-wiring.js` `TAP
 | `PreToolUse` | `Bash\|PowerShell` | `block-cd.js` | Denies working-directory changes (`cd`, `pushd`, `chdir`, and in PowerShell `Set-Location`, `sl`, `Push-Location`), whose persisted cwd silently breaks later relative paths (#3017). It checks every command segment — after `;`, `&&`, `\|\|`, `\|`, `&`, a subshell or a newline, past leading `NAME=value` assignments, reserved words and the `command` / `builtin` prefixes — and the command line a Bash `eval` re-reads, skipping quoted text, word-start comments and heredoc bodies (`<<EOF`, `<<-EOF`, `<<'EOF'`, `<<"EOF"`). Its scope is an accidental `cd`: since #4343 it works at segment level only, and a command crafted to evade it (nested substitutions, rare heredoc spellings, comments or quotes placed to hide a separator) is out of scope — a guard rail, not a sandbox. One exception: a leading plain `cd` to the session's current directory is stripped from the command (through `updatedInput`) instead of denied |
 | `PreToolUse` | `Bash` | `shell-safety-hook.js` | Emits the Git Bash correction for a matching command shape; blocks `date /t` and `taskkill /F` (#2997), and `git worktree remove` on a `.tmp-wt-*` target, naming `worktree-teardown.js` instead (#3186) |
 | `PreToolUse` | `Bash` | `implementer-gh-guard.js` | Inside an `idpf-implementer` run (`agent_type` on the hook input, absent on the main thread) denies a mutating `gh` / `gh pmu` command and marks the worktree so `.claude/scripts/shared/lib/gh.js` refuses one a script spawns; each refusal is logged for the Merge-Back Review Gate (#4090) |
-| `PreToolUse` | `AskUserQuestion` | `ask-question-shape-hook.js` | Acts only on the tool's own limits (#3233, #3463). A header over 12 characters is trimmed and the call goes through, returned as `permissionDecision: "ask"` with `updatedInput` (#3638). More than 4 options blocks, returning the remedy. Question length and block content are convention (`Reference/AskUserQuestion-Shape.md`) and are not checked |
+| `PreToolUse` | `AskUserQuestion` | `ask-question-shape-hook.js` | Acts on the tool's own limits (#3233, #3463) and on two option shapes (#4498). A header over 12 characters is trimmed and the call goes through, returned as `permissionDecision: "ask"` with `updatedInput` (#3638). More than 4 options blocks, returning the remedy, and so does an option carrying `preview` or a multi-line option `description`. Question length and block content are convention (`Reference/AskUserQuestion-Shape.md`) and are not checked |
 | `PreToolUse` | `Bash` | `task-phase-hook.js` | When a routed preamble script runs, names the Phase 1 task subject rule 07 requires; silent for every other command (#3610) |
 | `PostToolUse` | `Edit\|Write` | `test-on-change.js` | Runs tests automatically when files are edited/written |
 | `PostToolUse` | `Bash` | `task-phase-hook.js` | Names the Phase 2 task list for the path the preamble chose, and nothing on a failure, redirect or early exit; reminds, never blocks (#3610) |
@@ -129,14 +130,14 @@ The exclusion is exactly one command string, taken from `measure-wiring.js` `TAP
 
 #### WorktreeCreate in deployed projects (#3125)
 
-The framework ships the hook and declares it in `framework-manifest.json` `deploymentFiles.hooksConfig`, but a deployed project cannot receive the registration from the framework: only Praxis Hub Manager writes a deployed project's `settings.json`. Two companion items gate it:
+The framework ships the hook and declares it in `framework-manifest.json` `deploymentFiles.hooksConfig`, but a deployed project cannot receive the registration from the framework: only Praxis Hub Manager writes a deployed project's `settings.json`. Two companion items, both now closed, cover it:
 
 - **px-manager#1414** — hook commands written in the `${CLAUDE_PROJECT_DIR}` form. A hook invoked inside a worktree runs with the **worktree** as cwd while `CLAUDE_PROJECT_DIR` stays the project root (verified on Claude Code 2.1.302), so a relative command path breaks there.
 - **px-manager#1415** — installing the `WorktreeCreate` entry itself at project setup and upgrade.
 
-**WorktreeRemove must ship with it (#3187).** Once a project has a `WorktreeCreate` hook, Claude Code hands removal to the project: with no `WorktreeRemove` hook it removes a hook-made worktree at exit or `ExitWorktree` as `git worktree remove --force` would, which in a Praxis Hub Manager project deletes through the hub links. Praxis Hub Manager must install the two entries together. Subagent and workflow-agent worktrees are a separate case: Claude Code keeps them and runs no `WorktreeRemove` hook, so the startup block's `Worktrees:` row names any `.tmp-wt-*` left under the root, with the `worktree-teardown.js` command to remove it.
+**WorktreeRemove must ship with it (#3187).** Once a project has a `WorktreeCreate` hook, Claude Code hands removal to the project: with no `WorktreeRemove` hook it removes a hook-made worktree at exit or `ExitWorktree` as `git worktree remove --force` would, which in a Praxis Hub Manager project deletes through the hub links. Praxis Hub Manager must install the two entries together (px-manager#1427, also closed). Subagent and workflow-agent worktrees are a separate case: Claude Code keeps them and runs no `WorktreeRemove` hook, so the startup block's `Worktrees:` row names any `.tmp-wt-*` left under the root, with the `worktree-teardown.js` command to remove it.
 
-Until both ship, Phase 2 of the Concurrent-Work PRD (hook, link recreation, teardown) works in the dev repo only; this repository registers the entry in its own tracked `.claude/settings.local.json`, in the same `${CLAUDE_PROJECT_DIR}` form, and `tests/hooks/worktree-create-settings.test.js` guards it.
+Before those items closed, the hook, link recreation and teardown worked in the dev repo only. A deployed project whose settings still lack the entry has its `/work` runs refused with `WORKTREE_HOOK_MISSING`. This repository registers the entry in its own tracked `.claude/settings.local.json`, in the same `${CLAUDE_PROJECT_DIR}` form, and `tests/hooks/worktree-create-settings.test.js` guards it.
 
 **`resume` and `compact` are different matchers and different hooks.** This section previously credited compaction to `resume-hook.js`, which fires on `--resume`/`--continue` and never on compaction — leaving a reader to conclude no compaction hook existed. `SessionStart` firing with matcher `compact` is the fact #2736 AC8 turned on, and §3 is where a reader would come to check it.
 
@@ -184,16 +185,16 @@ Until both ship, Phase 2 of the Concurrent-Work PRD (hook, link recreation, tear
 
 ### 6. Skills System
 
-**How it works:** IDPF packages reusable capabilities as skills — zip files containing a `SKILL.md` and optional resources. The `/install-skill` command extracts these to `.claude/skills/`.
+**How it works:** IDPF packages reusable capabilities as skills — zip files containing a `SKILL.md` and optional resources. Praxis Hub Manager extracts the ones a project selects to `.claude/skills/`.
 
 **What we depend on:**
 - `.claude/skills/` directory is recognized by Claude Code
 - Skill metadata (`SKILL.md` frontmatter) is parseable
 - The assistant can load skill instructions on demand
 
-**Scale:** 38 skills covering TDD phases, framework setup, testing patterns, architecture, analysis, and tooling.
+**Scope:** skills covering TDD phases, framework setup, testing patterns, architecture, analysis, and tooling.
 
-**What would break:** If Claude Code changed how skills are discovered or loaded, the `/install-skill` command and all 38 packaged skills become unusable.
+**What would break:** If Claude Code changed how skills are discovered or loaded, every packaged skill becomes unusable.
 
 ### 7. Settings and Permissions
 
@@ -216,15 +217,15 @@ IDPF's central hub architecture depends on filesystem symlinks — a capability 
 ```
 Hub (central)                        Project
 ────────────                         ───────
-.claude/rules/      ←── symlink ───  .claude/rules/
+.claude/rules/      ──── COPIED ───  .claude/rules/     (not symlinked)
 .claude/hooks/      ←── symlink ───  .claude/hooks/
 .claude/scripts/    ←── symlink ───  .claude/scripts/
 .claude/metadata/   ←── symlink ───  .claude/metadata/
-.claude/skills/     ←── symlink ───  .claude/skills/
+.claude/skills/     ──── COPIED ───  .claude/skills/    (not symlinked)
 .claude/commands/   ──── COPIED ───  .claude/commands/  (not symlinked)
 ```
 
-Claude Code must follow symlinks when reading rules, hooks, and scripts. If it resolved only files physically present in the project directory, the hub model would break for every connected project.
+Claude Code must follow symlinks when reading hooks, scripts, and metadata. If it resolved only files physically present in the project directory, the hub model would break for every connected project.
 
 **Known issue:** Claude Code's Glob tool does not follow symlinks (anthropics/claude-code#27254). IDPF works around this by using `Read` for known paths and `Bash ls` for discovery in symlinked directories.
 

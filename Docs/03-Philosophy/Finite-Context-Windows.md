@@ -82,14 +82,14 @@ This is where the counter-refutation is sharpest. IDPF's response:
 
 IDPF explicitly designs for context scarcity, deciding what deserves permanent context residence versus on-demand retrieval. The tiered loading architecture is specified in [Context Engineering](Context-Engineering.md#the-tiered-loading-architecture) rather than restated here — one description, one place to correct.
 
-Two points from it matter to *this* argument. The largest category by far is **never loaded at all**: 165 scripts and 71 metadata registries execute or are queried without a token ever entering the window. And the always-loaded tier has **grown** — the execution rules for `/work` and the review commands now live there, so roughly 100,000 characters of rules are resident before the user's first message. That growth is a real concession to the counter-refutation, not a footnote: the framework spends a standing share of the window on guardrails precisely because it does not trust the model to retain them otherwise. It has since been trimmed from a peak of 158,841 characters, with conditional bodies and rationale moved to on-demand files and a per-rule budget that fails the tests on growth, but the concession stands.
+Two points from it matter to *this* argument. The largest category by far is **never loaded at all**: 245 scripts and 103 JSON metadata files execute or are queried without a token ever entering the window. And the always-loaded tier has **grown** — the execution rules for `/work` and the review commands now live there, so roughly 92,000 characters of rules are resident before the user's first message. That growth is a real concession to the counter-refutation, not a footnote: the framework spends a standing share of the window on guardrails precisely because it does not trust the model to retain them otherwise. It has since been trimmed from a peak of 158,841 characters, with conditional bodies and rationale moved to on-demand files and a 150,000-character cap that fails the tests when reached, but the concession stands.
 
 ### 5. "False confidence" -- STOP Boundaries and Verification Gates
 
 Perhaps IDPF's most direct answer to the strongest critique:
 
 - **Analysis vs. Work hard stops** -- "evaluate" commands STOP after analysis, never auto-implement.
-- **Per-sub-issue STOP boundaries** in epic workflows.
+- **Per-sub-issue gates** in epic workflows -- each story is verified against its acceptance criteria and independently reviewed before it merges back, and the run STOPs once at the end.
 - **"Done" requires explicit user trigger** -- No auto-closing, no assuming completion.
 - **Anti-hallucination "Never Do" lists** -- Explicitly forbid the most common false-confidence failures.
 

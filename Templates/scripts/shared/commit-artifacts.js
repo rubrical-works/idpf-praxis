@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * @description commit-artifacts.js — commit the `Proposal/` and `PRD/` documents a command
  * wrote, before the command's closing report (#4311).
  *

@@ -8,6 +8,96 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.132.0] - 2026-12-22
+
+`/work` now has a single run shape: each issue is implemented by an agent in its own worktree, issues that
+do not overlap run side by side, and `add #N to work` hands more issues to a run in progress. The number of
+agents is sized from your machine, and each framework agent has its own default model and effort that a
+project can override. `/review-issue` reviews a single issue through a dedicated agent, and
+`/resolve-review` asks about several findings at once, showing only the lines that change.
+
+**Upgrade notes:**
+
+- **`--concurrent`, `--nonstop` and `--inline` are no longer needed (#4526).** Each is still accepted, prints
+  a notice and is otherwise ignored.
+- **`/work` needs a registered `WorktreeCreate` hook (#4527).** Without one it stops with
+  `WORKTREE_HOOK_MISSING`.
+- **Framework agents no longer use your session's model (#4553).** To change one, set `agents.<name>`
+  (`model`, `effort`) in `framework-config.json`.
+- **Evidence on hand-ticked boxes (#4580, #4582).** In Definition of Done, Documentation and Edge Cases
+  sections, write it as ` — evidence: <text>`; other text changed after a ` — ` now makes the review stale.
+- **Framework scripts refuse unknown or valueless command-line arguments (#4599).**
+
+### Added
+
+- `add #N to work` admits more issues into a `/work` run in progress, through the same gates as any member
+  (#4531, #4532, #4537, #4544)
+- `/work` sizes its agent count from CPU cores, free memory and other live Claude Code sessions, takes
+  `--agents N` on every run, and reports the count and its source (#4523, #4524, #4525, #4535, #4542, #4546)
+- Default model and reasoning effort for each framework agent, overridable per project and shown in each
+  spawn's description; the implementer and diff reviewer default to Sonnet at high effort (#4553, #4560,
+  #4566, #4583, #4593)
+- `/work` re-reviews an issue whose review went stale during the run, before it moves to In review (#4549,
+  #4568, #4579)
+- `/resolve-review` pages through the full section with **Show more** (#4438), and offers **Accept** when a
+  deployment-impact line is proposed but cannot be derived (#4538)
+
+### Changed
+
+- `/work` has one run shape: a single issue merges back like any other member, and scheduling, the
+  end-of-run sweep and halt handling apply to every run (#4522, #4526, #4527, #4528, #4529, #4530, #4533,
+  #4534, #4536, #4557)
+- An agent-worked issue's diff is reviewed once, at merge-back; a later review covers only commits added
+  after it (#4539, #4548)
+- `/review-issue` dispatches a single issue to a reviewer agent (#4556, #4567)
+- `/resolve-review` asks up to four independent findings in one prompt and shows only the changed lines
+  (#4490, #4501)
+- A re-review comment lists only what did not pass, is new or changed, and earlier review comments are
+  collapsed (#4519)
+- A review renames a failing title itself (#4615), and records findings it repaired or swept as passing
+  (#4613)
+- Filing an issue without the AC feasibility gates now takes a deliberate, recorded skip, and the result
+  names criteria to re-read (#4587)
+- The `/work` and review execution rules are smaller: decisions moved into scripts and JSON, prohibitions
+  into hooks, and run-shape sections load only when a run needs them (#4492, #4493, #4494, #4495, #4496,
+  #4497, #4498, #4499, #4500, #4502, #4504, #4507, #4512, #4559, #4562, #4564, #4581)
+- The distribution repository's CI runs on Node 22 with current action versions (#4444, #4446)
+- The charter now includes editor integration, with a proposal for a VS Code extension (#4488)
+- The shell-safety hook's header states that it matches command text only and must not grow (#4628)
+- Maintenance of tests, tooling and internal duplication (#4503, #4506, #4508, #4509, #4513, #4552, #4585,
+  #4594, #4621)
+
+### Fixed
+
+- Text quoted in code blocks is no longer read or overwritten as real content by Prior Art, paths-marker,
+  Reviews-footer, fixtures and Doc-judgment handling (#4588, #4608, #4609, #4610, #4611, #4612, #4616,
+  #4617, #4619, #4625)
+- `/switch-branch` lists branches correctly when names collide or the default branch is not `main`, and
+  offers it when no branch tracker is open (#4475, #4598, #4600, #4601, #4604)
+- Closed issues are handled the same way by every review command (#4565, #4584)
+- Edits after a dash in Edge Cases and Definition of Done boxes make a review stale, and rewritten
+  Documentation boxes no longer do so falsely (#4580, #4582)
+- Failed acceptance-criterion verdicts reach the resolve pass (#4614)
+- Reviews with a long body edit history no longer overflow the `gh` output buffer (#4586)
+- `change-preview.js`: page line numbering, a crash on blank lines, needless paging, the batched prompt,
+  issue-URL arguments and a crash with the GitHub workflow off (#4484, #4485, #4486, #4491, #4510, #4511,
+  #4514, #4518)
+- Verification-layer records: wrong comment marked, gates passing on truncated or leftover records, and an
+  unreadable record read as an inline run (#4448, #4505, #4590, #4591, #4603)
+- Merge-back and pre-merge checks: false Tier 1 failures and refusal reports, leftover `wt/agent-*`
+  branches, and stale or half-finished state on resume (#4453, #4479, #4480, #4541, #4547, #4561, #4563,
+  #4577, #4578, #4595)
+- Halted and resumed runs: resume instructions, adding to a halted run, audit coverage, review-state
+  lookup and helper registration (#4540, #4543, #4545, #4558, #4596, #4597)
+- The end-of-run sweep no longer reports a pass when a declared suite was not run (#4589)
+- A renamed QA issue is no longer filed twice (#4620)
+- `wait-for-ci.js` reports a failed re-run job as a failure, not a stuck job (#4458)
+- `/merge-branch` runs the project's declared verification commands, not a bare `npm test` (#4461)
+- Replan and file-reading helpers: wrong root, state written before a failed build, and blocking on
+  non-regular files (#4464, #4470, #4471)
+- `/mockups` brief: dropped changes, a double palette load and a snapshot race (#4456, #4474)
+- The `/fw-minimize-files` spec no longer contradicts the repository (#4455)
+
 ## [0.131.0] - 2026-12-14
 
 New `/uml` command creates, updates and verifies UML diagrams stored under `Construction/UML-Diagrams/`.
@@ -4607,7 +4697,7 @@ else is a fix, a rule correction, or documentation.
 
 ### Fixed
 
-- **Start script version injection** (#1956) — Added `.cmd` and `.sh` to `deploy-dist.yml` version injection step; `v0.131.0` now substituted in start scripts
+- **Start script version injection** (#1956) — Added `.cmd` and `.sh` to `deploy-dist.yml` version injection step; `v0.132.0` now substituted in start scripts
 - **create-backlog priority consistency** (#1962) — Added explicit `--priority` flags to epic and story creation with documented derivation rules
 
 ---
@@ -4900,7 +4990,7 @@ else is a fix, a rule correction, or documentation.
 ### Fixed
 
 - **Test step references** updated after #1729 renumber, new commands registered (#1729)
-- **`code-path-discovery.zip`** — rebuilt with version substitution (was containing `v0.131.0` placeholder)
+- **`code-path-discovery.zip`** — rebuilt with version substitution (was containing `v0.132.0` placeholder)
 - **Orphaned files** — removed 2 orphaned docs files from `.min-mirror/` and temp file from `code-path-discovery/`
 
 ---
@@ -5271,13 +5361,13 @@ else is a fix, a rule correction, or documentation.
 
 ### Fixed
 
-- **framework-manifest.json version placeholder**: Replace hardcoded version with `v0.131.0` placeholder, matching the deployment pattern used by all other framework files (#1479)
-- **generate-test-plan.js**: Handle `v0.131.0` placeholder gracefully by falling through to `vX.Y.Z` default (#1479)
-- **audit.js**: Skip version mismatch check when manifest uses `v0.131.0` placeholder in dev environment (#1479)
+- **framework-manifest.json version placeholder**: Replace hardcoded version with `v0.132.0` placeholder, matching the deployment pattern used by all other framework files (#1479)
+- **generate-test-plan.js**: Handle `v0.132.0` placeholder gracefully by falling through to `vX.Y.Z` default (#1479)
+- **audit.js**: Skip version mismatch check when manifest uses `v0.132.0` placeholder in dev environment (#1479)
 
 ### Added
 
-- Manifest version validation test accepting both semver and `v0.131.0` placeholder (#1479)
+- Manifest version validation test accepting both semver and `v0.132.0` placeholder (#1479)
 
 ---
 
@@ -5975,15 +6065,15 @@ else is a fix, a rule correction, or documentation.
 ## [0.34.2] - 2026-01-29
 
 ### Fixed
-- **#1059** - Skills retain v0.131.0 placeholder after packaging
+- **#1059** - Skills retain v0.132.0 placeholder after packaging
   - Added version substitution to `/minimize-files` Step 5 (sed replacement during packaging)
   - Added MAINTENANCE.md auto-generation to `/minimize-files` Step 6
-  - Added v0.131.0 detection check to `/skill-validate` (Check 2.6)
+  - Added v0.132.0 detection check to `/skill-validate` (Check 2.6)
   - Fixed `validate-helpers.js` to validate against actual directories (removed hardcoded values)
   - All 25 skill packages now contain actual version numbers
 
 - **#1092** - Standardize skill version format to YAML frontmatter
-  - Updated all 25 skill source files to use `version: "v0.131.0"` in YAML frontmatter
+  - Updated all 25 skill source files to use `version: "v0.132.0"` in YAML frontmatter
   - Removed `**Version:**` lines from skill bodies
   - Fixed 2 malformed skills (anti-pattern-analysis, uml-generation) with proper frontmatter structure
   - All skills now have consistent frontmatter: `name`, `description`, `version`, `license`
@@ -6143,7 +6233,7 @@ else is a fix, a rule correction, or documentation.
 
 ### Changed
 - **#1019** - Standardized JS versioning with `@framework-script` tag
-  - All 52 framework JS files now use `@framework-script v0.131.0` pattern
+  - All 52 framework JS files now use `@framework-script v0.132.0` pattern
   - Added regression test to catch future non-compliant JS files
   - Replaces inconsistent `// **Version:** X.X.X` comments
 - Updated skill counts in documentation (22 → 25)
@@ -6251,7 +6341,7 @@ else is a fix, a rule correction, or documentation.
 - Moved CI wait and release notes from user extension to core steps in `/prepare-release`
 
 ### Fixed
-- **#951** - Replace hardcoded versions with `v0.131.0` placeholder
+- **#951** - Replace hardcoded versions with `v0.132.0` placeholder
 - **#956** - Clarify proposal acceptance criteria placement in documentation
 - `gh pmu sub list --json` flag usage (boolean flag, not field selector)
 - Workflow scripts: explicit JSON fields and safe parsing
@@ -6282,8 +6372,8 @@ else is a fix, a rule correction, or documentation.
   - Renamed category in `framework-manifest.json` to match filesystem path
   - Updated `deployment.js` to use consistent category name
   - Fixes "Untracked - File not in manifest" audit errors for lib files
-- **#933** - v0.131.0 tokens in 12 script files
-  - Replaced hardcoded version numbers with `v0.131.0` placeholder
+- **#933** - v0.132.0 tokens in 12 script files
+  - Replaced hardcoded version numbers with `v0.132.0` placeholder
   - Enables automatic version stamping during deployment
   - Affected: analyze-commits.js, recommend-version.js, wait-for-ci.js, and 9 others
 - **#934** - Audit scope detection for non-IDPF projects
@@ -6424,7 +6514,7 @@ else is a fix, a rule correction, or documentation.
 - **#889** - Replaced deprecated `--release` flag with `--branch` in `assign-branch.js`
   - Updated to use current gh-pmu API before deprecation period ends
 - **#900** - Fixed stale `frameworkVersion` in `framework-config.json`
-  - Changed hardcoded version to `v0.131.0` placeholder
+  - Changed hardcoded version to `v0.132.0` placeholder
   - Added self-hosted config update step to `/prepare-release` Phase 3
 - **#899** - Standardized GitHub release page formatting
   - `update-release-notes.js` now transforms CHANGELOG to formatted release pages
@@ -6464,7 +6554,7 @@ else is a fix, a rule correction, or documentation.
 ## [0.26.1] - 2026-01-17
 
 ### Fixed
-- **#887** - `framework-manifest.json` now uses `v0.131.0` placeholder for proper version injection during deployment
+- **#887** - `framework-manifest.json` now uses `v0.132.0` placeholder for proper version injection during deployment
   - Root cause of `fetch-updates.js` version verification failures on Windows
 
 ---
@@ -6541,10 +6631,10 @@ else is a fix, a rule correction, or documentation.
   - Priority distribution validation for generated backlogs
 - **#847** - Tag format standardization
   - Commands now use versionless `<!-- EXTENSIBLE -->` / `<!-- MANAGED -->`
-  - Frontmatter uses `v0.131.0` placeholder instead of hardcoded versions
+  - Frontmatter uses `v0.132.0` placeholder instead of hardcoded versions
   - Installer regex updated for backward compatibility
 - **#840** - PRD directory structure: `PRD/Active/` and `PRD/Implemented/`
-- **#821** - README-DIST.md now uses `v0.131.0` placeholder
+- **#821** - README-DIST.md now uses `v0.132.0` placeholder
 
 ### Removed
 - **#842** - Deprecated IDPF-PRD framework removed
@@ -6661,7 +6751,7 @@ else is a fix, a rule correction, or documentation.
 
 ### Infrastructure
 - **minimize-config.json** - Removed overly broad "Merge" pattern that excluded merge-branch.md
-- **Rules rebuild from minimized sources** - All rules now use v0.131.0 placeholder
+- **Rules rebuild from minimized sources** - All rules now use v0.132.0 placeholder
 
 ---
 
@@ -6709,7 +6799,7 @@ else is a fix, a rule correction, or documentation.
 ### Internal
 - Integrated extensibility.js into deployment workflow
 - Lowered coverage thresholds to match actual coverage
-- Restored v0.131.0 placeholders to 209 framework source files
+- Restored v0.132.0 placeholders to 209 framework source files
 
 ---
 
@@ -6777,12 +6867,12 @@ else is a fix, a rule correction, or documentation.
 ## [0.20.1] - 2026-01-02
 
 ### Fixed
-- **Version placeholder handling** - `parseManifest()` now correctly handles `v0.131.0` placeholder in `Templates/framework-manifest.json`
+- **Version placeholder handling** - `parseManifest()` now correctly handles `v0.132.0` placeholder in `Templates/framework-manifest.json`
 - **Skill count documentation** - Updated skill count from 21 to 22 across all documentation (Framework-Overview.md, Framework-Summary.md, Framework-Skills.md, README.md) to include `promote-to-prd` skill
 
 ### Changed
 - **Installer charter support** - Charter feature files (Charter-Enforcement.md, Runtime-Artifact-Triggers.md) now deployed by installer
-- **Version placeholder standardized** - All version tokens now use `v0.131.0` format for consistent replacement
+- **Version placeholder standardized** - All version tokens now use `v0.132.0` format for consistent replacement
 
 ---
 
@@ -6851,7 +6941,7 @@ else is a fix, a rule correction, or documentation.
 - **`gh pmu --body-file` flags** (#620) - Documented `-F/--body-file` support across `gh pmu create`, `gh pmu view`, and `gh pmu edit` commands
 
 ### Fixed
-- **Template version placeholders** (#627) - Fixed 35+ Template files missing `v0.131.0` placeholder. Commands, scripts, and shell scripts now properly receive version during installation.
+- **Template version placeholders** (#627) - Fixed 35+ Template files missing `v0.132.0` placeholder. Commands, scripts, and shell scripts now properly receive version during installation.
 - **Release branch prefix** (#625) - Fixed `/open-release` incorrectly prefixing branch names with `release/release/`
 
 ---

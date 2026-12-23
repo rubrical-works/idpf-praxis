@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * test-runner.js — suite resolution, scoped routing, sweep sets, run
  * classification (#2852).
  *
@@ -1752,6 +1752,37 @@ function runSweepPhases(run, runPhase, platform, prepareFailed) {
 }
 
 /**
+ * Whether a sweep report discharges a test-suite AC (#3316, #4493): an AC that
+ * restates the project's test command passing (`dischargedByWorkflow` in
+ * ac-feasibility-prompts.json) is checked from the Step 4f result, never worked
+ * as a run of its own — but only a passing, unnarrowed sweep discharges it. A
+ * selection-mode run (`selected N of M`) or a suite that selected none ran
+ * fewer tests than the AC names; nothing declared ran nothing. A suite the
+ * `touched` sweep scope skipped (`skipped[].touchedScope`, #4589) was not run
+ * either; a `sweep: false` or manual-only suite is declared outside the sweep
+ * and does not count. `commands` is every `full` command the sweep ran, so the
+ * session can tell whether the AC's named command differs from all of them.
+ * Pure — reads the report only.
+ * @param {{ok?: boolean, source?: string, runs?: object[], skipped?: {suiteId: string, touchedScope?: boolean}[],
+ *   selectedNone?: object[], blocksReview?: boolean}} report
+ * @returns {{discharged: boolean, reason: string, commands: string[]}}
+ */
+function testSuiteAcVerdict(report = {}) {
+  const runs = report.runs || [];
+  const commands = [...new Set(runs.flatMap((r) => (r.phases || []).filter((p) => p.phase === 'full').map((p) => p.command)))];
+  const verdict = (discharged, reason) => ({ discharged, reason, commands });
+  if (report.source === 'none') return verdict(false, 'nothing is declared (source none): run the AC\'s named command itself');
+  if (report.ok === false || report.blocksReview) return verdict(false, 'the sweep did not pass');
+  const unswept = (report.skipped || []).filter((s) => s.touchedScope).map((s) => s.suiteId);
+  if (unswept.length > 0) return verdict(false, `the touched sweep scope did not sweep: ${unswept.join(', ')}`);
+  if (runs.length === 0) return verdict(false, 'the sweep did not pass');
+  if ((report.selectedNone || []).length > 0 || runs.some((r) => !String(r.selection || '').startsWith('full'))) {
+    return verdict(false, 'a selection-mode sweep (selected N of M) ran fewer tests than the AC names');
+  }
+  return verdict(true, 'the full sweep passed');
+}
+
+/**
  * The Step 4f sweep as one call (#4130): resolve the suites, run each
  * `sweepSelect` selector through `runSelector`, hand the results to
  * `sweepInvocations()` as `selections`, then run every phase of every run
@@ -1775,11 +1806,12 @@ function sweepReport({ root = process.cwd(), changedFiles = [], runSelector, run
   const files = changedFiles.map((f) => String(f).replace(/\\/g, '/'));
   if (resolved.source === 'unreadable') {
     const blocked = sweepInvocations({ source: resolved.source, error: resolved.error });
-    return {
+    const report = {
       ok: false, tier: 'sweep', source: resolved.source, changedFiles: files,
       runs: [], manualOnly: [], skipped: [], selectedNone: [], warnings: [],
       blocksReview: true, verdict: blocked.verdict, message: blocked.message,
     };
+    return { ...report, testSuiteAc: testSuiteAcVerdict(report) };
   }
 
   const selectorSet = selectorInvocations({ suites: resolved.suites, sweepScope: resolved.sweepScope, changedFiles: files, tier: 'sweep', platform });
@@ -1812,7 +1844,10 @@ function sweepReport({ root = process.cwd(), changedFiles = [], runSelector, run
     ...set.warnings,
     ...selectorSet.notRun.map((n) => `Selector for suite "${n.suiteId}" was not run: ${n.reason}`),
   ];
-  return {
+  // #4589: a skipped suite that did not declare `sweep: false` was left out by
+  // `sweepScope: touched`, so the sweep that ran is not the full one.
+  const declaredOutside = new Set(resolved.suites.filter((s) => s.sweep === false).map((s) => s.id));
+  const report = {
     ok: true,
     tier: 'sweep',
     source: resolved.source,
@@ -1821,7 +1856,7 @@ function sweepReport({ root = process.cwd(), changedFiles = [], runSelector, run
     runs,
     collapsed: set.collapsed,
     manualOnly: set.manualOnly.map((suiteId) => ({ suiteId, status: 'declared, not run' })),
-    skipped: set.skipped.map((suiteId) => ({ suiteId, status: 'NOT SWEPT' })),
+    skipped: set.skipped.map((suiteId) => ({ suiteId, status: 'NOT SWEPT', ...(declaredOutside.has(suiteId) ? {} : { touchedScope: true }) })),
     selectedNone: set.selectedNone.map((s) => ({ ...s, status: 'NOT A PASS' })),
     warnings,
     blocksReview: runs.some((r) => r.blocksReview),
@@ -1829,6 +1864,8 @@ function sweepReport({ root = process.cwd(), changedFiles = [], runSelector, run
       ? { message: 'No verificationCommands or testCommand is declared in framework-config.json, so the verification sweep was NOT run.' }
       : {}),
   };
+  // #4493: the test-suite AC discharge verdict rule 08 Step 4 acts on.
+  return { ...report, testSuiteAc: testSuiteAcVerdict(report) };
 }
 
 /**
@@ -1851,9 +1888,9 @@ function sweepReport({ root = process.cwd(), changedFiles = [], runSelector, run
  * (`classifyEnvironmentalFailure`) is retried once after a pause, as Tier 1
  * retries it (#4117). Required lazily: merge-back-gate.js requires this module.
  *
- * Tier 1's two minimize deferrals too, through the gate's own functions and
- * in runTier1's order. First the minimize-staleness deferral (#4336), the
- * gate's `deferOwnStaleness` (#4000, #4014): when the selection holds
+ * Tier 1's deferrals too, through the gate's `applyTier1Deferrals`, the one
+ * chain runTier1 also applies (#4585). First the minimize-staleness deferral
+ * (#4336), the gate's `deferOwnStaleness` (#4000, #4014): when the selection holds
  * minimize-staleness.test.js and a stale minimize-records.json entry is on a
  * source or output among the changed files, the test is not run and is named
  * in `deferred[]` (reason `minimize-staleness`, the note runTier1 gives it),
@@ -1865,20 +1902,35 @@ function sweepReport({ root = process.cwd(), changedFiles = [], runSelector, run
  * `CommandsSrc/` source among the changed files, the test is not run and is
  * named in `deferred[]` (reason `minimized-commands`), and a mismatch on any
  * other command fails the run (`minimizedCommands`). Where the minimize chain
- * is absent either check returns null and the selection is left alone. The
- * parity is guarded by tests/scripts/shared/lib/test-runner.test.js against
- * runTier1 itself.
+ * is absent either check returns null and the selection is left alone.
+ *
+ * And, last, the /work step-parity deferral (#4578), the gate's
+ * `deferOwnStepParity` (#4563): when the selection holds the step-parity tests
+ * (work-shell-step-parity.test.js, command-instruction-set.test.js), the change
+ * touched `CommandsSrc/work.md` and a Stage 1 / Stage 2 copy lists a different
+ * step list, the tests are not run and are named in `deferred[]` (reason
+ * `minimized-commands`, the note runTier1 gives each; a gate that can narrow a parity file
+ * (#4577) runs its other tests, each narrowed run through `runPhase`, and names only the
+ * deferred ones), and a step list that
+ * disagrees with rule 08, or a task-definition gap the change added, fails the
+ * run (`stepParity`). The gaps are measured against the files at the change's
+ * merge base (`readBaseFile`, by default `baseFileReader` over the git of the
+ * command line). The parity is guarded by
+ * tests/scripts/shared/lib/test-runner.test.js against runTier1 itself.
  *
  * @param {{root?: string, changedFiles?: string[], platform?: string,
  *   runSelector: Function, runPhase: Function, settle?: Function, staleMirrors?: Function,
- *   commandMismatches?: Function}} input - the seams `sweepReport` takes, plus
+ *   commandMismatches?: Function, stepListDrift?: Function, readBaseFile?: Function}} input - the seams `sweepReport` takes, plus
  *   `settle`, the pause before an environmental retry — by default merge-back-gate.js's
  *   `settleEnvironment` (its `ENV_SETTLE_MS`), read at call time, so the pause has one owner (#4147),
  *   `staleMirrors`, the minimize-staleness check — by default merge-back-gate.js's `defaultStaleMirrors`,
- *   and `commandMismatches`, the Step-heading check — by default merge-back-gate.js's `defaultCommandMismatches`
- * @returns {object} `runs[]`, `deferred[]`, `notRun`, `minimizeStaleness`, `minimizedCommands` and `blocksReview`; `ok: false` for an unreadable config.
+ *   `commandMismatches`, the Step-heading check — by default merge-back-gate.js's `defaultCommandMismatches`,
+ *   `stepListDrift`, the /work step-list check — by default merge-back-gate.js's `defaultStepListDrift`,
+ *   and `readBaseFile`, a reader of a file at the change's merge base (null for a path not there; it throws
+ *   when the base cannot be found) — without one, a gap in the task definitions cannot be compared and is reported
+ * @returns {object} `runs[]`, `deferred[]`, `notRun`, `minimizeStaleness`, `minimizedCommands`, `stepParity` and `blocksReview`; `ok: false` for an unreadable config.
  */
-function tier1Report({ root = process.cwd(), changedFiles = [], runSelector, runPhase, platform = process.platform, settle, staleMirrors, commandMismatches } = {}) {
+function tier1Report({ root = process.cwd(), changedFiles = [], runSelector, runPhase, platform = process.platform, settle, staleMirrors, commandMismatches, stepListDrift, readBaseFile } = {}) {
   const gate = require('./merge-back-gate.js');
   const { notRunFailure, classifyEnvironmentalFailure, settleEnvironment, deferredNote } = gate;
   const pause = settle || settleEnvironment;
@@ -1889,24 +1941,20 @@ function tier1Report({ root = process.cwd(), changedFiles = [], runSelector, run
   }
   const suites = resolved.suites;
   const selectorSet = selectorInvocations({ suites, changedFiles: files, platform });
+  // Tier 1's deferral chain, from the gate itself (#4585).
   // #4271: a split selector's parts are merged into one result per suite.
-  // #4336: Tier 1's minimize-staleness deferral (#4000, #4014), then (#4322)
-  // its command-validation deferral (#4319) over what staleness left, in
-  // runTier1's order, from the gate itself.
-  const staleness = gate.deferOwnStaleness({
+  const deferrals = gate.applyTier1Deferrals({
     selections: collectSelections(selectorSet.runs, runSelector).selections,
-    touched: files, root, staleMirrors: staleMirrors || gate.defaultStaleMirrors,
+    touched: files, root, suites, readBaseFile, staleMirrors, commandMismatches, stepListDrift,
   });
-  const validation = gate.deferOwnCommandValidation({
-    selections: staleness.selections,
-    touched: files, root, commandMismatches: commandMismatches || gate.defaultCommandMismatches,
-  });
-  const { selections } = validation;
+  const { selections } = deferrals;
   const fs = require('fs');
   const path = require('path');
   // A changed file absent from the worktree was deleted by the change (#4034).
   const exists = (f) => fs.existsSync(path.join(root, f));
   const scoped = scopedInvocations({ suites, changedFiles: files, inWorktree: true, selections, selectionTier: 'sweep', platform, exists });
+  // #4577: the tests of a deferred file that stay in Tier 1, a run of their own each, as runTier1 runs them.
+  scoped.runs.push(...deferrals.narrowedRuns);
 
   const deferred = (scoped.deferred || []).map((d) => ({ suiteId: d.suiteId, reason: 'exclusive' }));
   for (const run of scoped.runs.filter((r) => !r.narrowed)) {
@@ -1951,16 +1999,13 @@ function tier1Report({ root = process.cwd(), changedFiles = [], runSelector, run
     runs,
     deferred: [
       ...deferred.map((d) => ({ ...d, note: deferredNote(d.suiteId, d.cause || d.reason) })),
-      ...(staleness.deferred ? gate.stalenessDeferrals(staleness) : []),
-      ...(validation.deferred ? gate.commandValidationDeferrals(validation) : []),
+      ...deferrals.deferredSuites,
     ],
     ...(notRun ? { notRun: notRun.message } : {}),
-    // A stale entry on a source the change did not touch fails, as it fails Tier 1.
-    ...(staleness.failure ? { minimizeStaleness: staleness.failure.message } : {}),
-    // A Step-heading mismatch on a command source the change did not touch fails, as it fails Tier 1.
-    ...(validation.failure ? { minimizedCommands: validation.failure.message } : {}),
+    // A check a deferral made itself and failed (minimizeStaleness, minimizedCommands, stepParity) fails as it fails Tier 1.
+    ...deferrals.failureMessages,
     warnings: [...(scoped.warnings || []), ...selectorSet.notRun.map((n) => `Selector for suite "${n.suiteId}" was not run: ${n.reason}`)],
-    blocksReview: runs.some((r) => r.blocksReview) || notRun !== null || staleness.failure !== null || validation.failure !== null,
+    blocksReview: runs.some((r) => r.blocksReview) || notRun !== null || deferrals.failures.length > 0,
   };
 }
 
@@ -2069,6 +2114,52 @@ function defaultGit(root) {
 }
 
 /**
+ * A reader of files at the change's merge base (#4578), the baseline
+ * merge-back-gate.js `deferOwnStepParity` measures task-definition gaps
+ * against. runTier1 reads it at `memberBase` of the HEAD of the checkout it
+ * runs in (the project root, git's main worktree, whatever branch it has
+ * checked out) and the member branch. From inside a linked worktree that
+ * checkout is the first entry of `git worktree list --porcelain`, always the
+ * main worktree, so the base is gate.memberBase of that HEAD and this
+ * worktree's HEAD: the same commit runTier1 takes, which a tracker that has
+ * moved on since the worktree was cut does not change. Resolved on the first read, so a run that
+ * never compares a gap asks git nothing. The reader returns null for a path not
+ * at the base and throws when no base can be found, which the gate reports and
+ * never takes as no gap.
+ *
+ * @param {Function} git - `git(args)`, run in the worktree root
+ * @returns {(rel: string) => string|null}
+ */
+function baseFileReader(git) {
+  let base;
+  const resolve = () => {
+    if (base !== undefined) return base;
+    base = null;
+    try {
+      const out = git(['worktree', 'list', '--porcelain']);
+      // Only the first entry (up to the first blank line): a bare main repository's
+      // entry has no HEAD line, and the next entry's HEAD is a linked worktree's, never the tracker's.
+      const first = String(out && out.stdout !== undefined ? out.stdout : out || '').split(/\r?\n\r?\n/)[0];
+      const head = /^HEAD ([0-9a-f]{7,64})\s*$/m.exec(first);
+      if (head) base = require('./merge-back-gate.js').memberBase({ git, trackerTip: null, branch: head[1] }) || null;
+    } catch (_e) {
+      base = null;
+    }
+    return base;
+  };
+  return (rel) => {
+    const at = resolve();
+    if (!at) throw new Error('the worktree has no merge base with the tracker checkout');
+    try {
+      const out = git(['show', `${at}:${rel}`]);
+      return String(out && out.stdout !== undefined ? out.stdout : out);
+    } catch (_e) {
+      return null;
+    }
+  };
+}
+
+/**
  * The command line's selector runner. The spawn is runner-probe.js's, through
  * lib/exec.js — this module stays spawn-free. Required here, not at the top:
  * runner-probe.js requires this module.
@@ -2111,7 +2202,8 @@ const SUBCOMMANDS = Object.freeze(['scoped', 'sweep', 'tier1']);
  * fails. `seams.runSelector`, `seams.runPhase`, `seams.platform` and
  * `seams.log` replace the spawns, the platform and stdout in tests;
  * `seams.staleMirrors` replaces tier1's minimize-staleness check (#4336) and
- * `seams.commandMismatches` its Step-heading check (#4322).
+ * `seams.commandMismatches` its Step-heading check (#4322); `seams.stepListDrift`
+ * its /work step-list check and `seams.readBaseFile` its merge-base reader (#4578).
  */
 function cli(argv = process.argv.slice(2), seams = {}) {
   const log = seams.log || ((s) => console.log(s));
@@ -2150,7 +2242,7 @@ function cli(argv = process.argv.slice(2), seams = {}) {
     // its state read before the run and again after, so a mid-run commit never binds.
     const git = seams.git || defaultGit(root);
     const before = worktreeState(git);
-    const report = tier1Report({ root, changedFiles: files, runSelector, runPhase: seams.runPhase || defaultPhaseRunner(root), platform, ...(seams.settle ? { settle: seams.settle } : {}), ...(seams.staleMirrors ? { staleMirrors: seams.staleMirrors } : {}), ...(seams.commandMismatches ? { commandMismatches: seams.commandMismatches } : {}) });
+    const report = tier1Report({ root, changedFiles: files, runSelector, runPhase: seams.runPhase || defaultPhaseRunner(root), platform, ...(seams.settle ? { settle: seams.settle } : {}), ...(seams.staleMirrors ? { staleMirrors: seams.staleMirrors } : {}), ...(seams.commandMismatches ? { commandMismatches: seams.commandMismatches } : {}), ...(seams.stepListDrift ? { stepListDrift: seams.stepListDrift } : {}), readBaseFile: seams.readBaseFile || baseFileReader(git) });
     if (report.ok) report.runRecord = writeTier1Record({ report, git, root, before });
     print(report);
     return report.blocksReview ? 1 : 0;
@@ -2164,6 +2256,7 @@ module.exports = {
   scopedPlan,
   sweepReport,
   tier1Report,
+  baseFileReader,
   tier1RecordFile,
   TIER1_RECORD_FILE,
   writeTier1Record,
@@ -2191,6 +2284,7 @@ module.exports = {
   WORKTREE_PREFIX,
   isWorktreePath,
   classifyRunResult,
+  testSuiteAcVerdict,
   commandLineLimit,
   commandLineBudget,
   expandChunked,

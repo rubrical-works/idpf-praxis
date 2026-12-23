@@ -2,8 +2,8 @@
 
 Show or set the two limits `/work` works within before it halts:
 
-- **Fix attempts** — `nonstopFixes.attempts` in `framework-config.json`: how many automatic fix attempts a `--nonstop` run makes per failure (a failing end-of-run sweep test, a scoped test after GREEN). An integer from 1 to 5; when it is absent, the limit is 2.
-- **Review fix cycles** — the top-level `reviewCycles` in `framework-config.json`: how many fix cycles a review asks for, at Step 4g and at the Merge-Back Review Gate, before a `fail` halts the run and a still-flagged finding is filed or logged. An integer from 1 to 5; when it is absent, the limit is 2. It applies the same way in every `/work` mode: no flag, `--nonstop`, `--concurrent` or both. An older config that still sets the retired `nonstopFixes.reviewCycles` keeps working, with a warning naming it retired; the top-level `reviewCycles` wins when both are set, and any write by this command moves the old key out.
+- **Fix attempts** — `nonstopFixes.attempts` in `framework-config.json`: how many automatic fix attempts a `/work` run makes per failure (a failing end-of-run sweep test, a scoped test after GREEN). An integer from 1 to 5; when it is absent, the limit is 2.
+- **Review fix cycles** — the top-level `reviewCycles` in `framework-config.json`: how many fix cycles a review asks for, at Step 4g and at the Merge-Back Review Gate, before a `fail` halts the run and a still-flagged finding is filed or logged. An integer from 1 to 5; when it is absent, the limit is 2. It applies the same way to every `/work` run, one issue or many. An older config that still sets the retired `nonstopFixes.reviewCycles` keeps working, with a warning naming it retired; the top-level `reviewCycles` wins when both are set, and any write by this command moves the old key out.
 
 ## Arguments
 
@@ -34,7 +34,7 @@ Show or set the two limits `/work` works within before it halts:
 - **Commit offer after a change.** When a run changed `framework-config.json`, the command offers to commit that file alone (`git commit -- framework-config.json`). Accepting commits only that file, so changes other sessions made are never swept in. Declining commits nothing and names the file left uncommitted. If git does not track the file yet, the offered commit adds it first. If git ignores it, or the project is not a git repository, no commit is offered and the command says why. A commit that fails is reported with git's own error, and nothing else is committed.
 - **No change, no question.** A bare run, a refused value, a value equal to the one stored, or `--reset` when nothing is stored reports no change and asks nothing.
 - **`--help` opens this page** through the framework's command-help helper and does nothing else, whatever other arguments are given.
-- **When a new limit applies.** The fix-attempt limit applies to the next `/work --nonstop` run; a run already in progress keeps the limit it read when it started. The review fix-cycle limit is read at each review decision.
+- **When a new limit applies.** The fix-attempt limit applies to the next `/work` run; a run already in progress keeps the limit it read when it started. The review fix-cycle limit is read at each review decision.
 
 ## Requirements
 

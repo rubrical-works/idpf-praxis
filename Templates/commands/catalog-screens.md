@@ -1,5 +1,5 @@
 ---
-version: "v0.131.0"
+version: "v0.132.0"
 description: Discover and catalog screen elements from source code, using the IDPF framework.
 argument-hint: "[#NN] [--from-screenshot <path> | --from-screenshots <dir>] [--help]"
 copyright: "Rubrical Works (c) 2026"

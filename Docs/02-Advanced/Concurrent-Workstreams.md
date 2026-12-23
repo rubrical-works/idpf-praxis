@@ -31,7 +31,7 @@ Workstreams are useful when all three conditions are met:
 
 ### When NOT to Use Workstreams
 
-- **Single epic with many stories** — Use standard `/work` with sequential story processing instead.
+- **Single epic with many stories** — Use `/work <epic>` instead; it runs the epic's independent stories side by side itself.
 - **Epics with deep interdependencies** — If Epic B depends on code that Epic A writes, they should be worked sequentially.
 - **Tightly coupled modules** — If everything shares everything, workstreams add overhead without reducing conflict risk.
 
@@ -217,9 +217,9 @@ If workstream branches have commits, the command warns you and requires `--force
 
 ---
 
-## Workstreams and `--concurrent`
+## Workstreams and `/work` Within One Epic
 
-Workstreams parallelize **across epics**: each epic gets its own branch and worktree, and a session works each one. `/work <epic> --concurrent` parallelizes **within one tracker**: the sub-issues of a single epic that declare disjoint `**Files to modify:**` blocks run at once, in worktrees the framework creates and removes inside one `/work` run, each merged back through a review gate. The two compose — plan workstreams first, then run `--concurrent` inside each — and `--streams N` and `--agents N` cap different things: workstream branches, and agents of any kind at once. The full model, including the profiler that measures whether your history collides at all, is in [Concurrent Work Within One Epic](Concurrent-Work.md).
+Workstreams parallelize **across epics**: each epic gets its own branch and worktree, and a session works each one. `/work <epic>` parallelizes **within one tracker**: the sub-issues of a single epic that declare disjoint `**Files to modify:**` blocks run at once, in worktrees the framework creates and removes inside one `/work` run, each merged back through a review gate. The two compose — plan workstreams first, then run `/work` on the epics inside each — and `--streams N` and `--agents N` cap different things: workstream branches, and agents of any kind at once. The full model, including the profiler that measures whether your history collides at all, is in [Concurrent Work Within One Epic](Concurrent-Work.md).
 
 ---
 
@@ -307,6 +307,8 @@ Status transitions are one-way. A destroyed workstream cannot be revived — cre
 | `--streams N` | 2 | Number of concurrent workstreams |
 | `--prefix <prefix>` | `workstream/` | Branch name prefix |
 | `--dry-run` | — | Show analysis and grouping without creating branches |
+| `--profile` | — | Also report how often past issues touched the same files, from git history; writes nothing |
+| `--min-pairs N` | 2 | With `--profile`: the issue-pair count at which a file counts as an accumulator |
 | `--cancel` | — | Cancel active workstream plan |
 | `--force` | — | Force cancel even when branches have commits |
 

@@ -1,7 +1,7 @@
 {
   "$schema": "./.claude/scripts/framework/manifest-schema.json",
   "name": "IDPF Framework",
-  "version": "0.131.0",
+  "version": "0.132.0",
   "description": "Interactive Development Process Frameworks for AI-assisted software development",
   "consumerCompatibility": {
     "praxisHubManager": {
@@ -642,6 +642,7 @@
         "files": [
           "accept-classifier.js",
           "active-label.js",
+          "agent-override.js",
           "announce-ledger.js",
           "announce-routing.js",
           "announcement-issues.js",
@@ -708,6 +709,7 @@
           "issue-type.js",
           "load-review-extensions.js",
           "local-server.js",
+          "machine-probe.js",
           "measure-marker.js",
           "measure-report.js",
           "measure-wiring.js",
@@ -739,6 +741,7 @@
           "regeneration-runner.js",
           "resolve-precheck.js",
           "review-body-hash.js",
+          "review-conditional-sections.js",
           "review-dispatch-plan.js",
           "review-format.js",
           "review-mode.js",

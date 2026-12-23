@@ -68,12 +68,12 @@ Five enhancements were filed from this comparison:
 | #3070 | `/correct` | An audit pairing every auto-loaded rule with what enforces it |
 | #3071 | `blast-radius` | Evidence levels for `verified` claims (asserted → cited → reasoned → executed → reproduced) |
 | #3072 | `create-verification-skill` | A generated project-local verification skill that `/qa` and host-process mode can drive |
-| #3073 | `show-me-your-work` | A decision log for `/work --nonstop`, verified at Step 6a |
+| #3073 | `show-me-your-work` | A decision log for `/work` epic and branch-tracker runs, verified at Step 6a |
 | idpf-skills-dev#352 | `principle-attack-the-premise` | A failure-recovery trigger after two fixes on one premise fail the same gate |
 
 Considered and not filed: `interrogate` (multi-model review; most of its value comes from vendor diversity Claude Code does not have), `reflect`, `pause-safely` (its `wip:` commit conflicts with `Refs #N` attribution), and `unslop` (useful, but bans the em dashes IDPF's house style uses).
 
-Not comparable rather than not taken: pstack's `swarm` skill fans a task out across agents and merges what comes back. IDPF's `/work --concurrent` also runs members in parallel, but only those with disjoint declared scopes, keeps every gate per member, and merges each back through a review gate; the orchestrator never judges, it only schedules. The two share a word and little else.
+Not comparable rather than not taken: pstack's `swarm` skill fans a task out across agents and merges what comes back. IDPF's `/work` also runs the members of an epic in parallel, but only those with disjoint declared scopes, keeps every gate per member, and merges each back through a review gate; the orchestrator never judges, it only schedules. The two share a word and little else.
 
 ---
 

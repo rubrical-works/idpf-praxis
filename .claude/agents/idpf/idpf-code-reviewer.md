@@ -2,7 +2,8 @@
 name: idpf-code-reviewer
 description: "IDPF framework code reviewer. Reads one shard of whole files against the /code-review Step 5 criteria and replies with findings as JSON. Spawned by /code-review --agents N and the Release Review Gate; read-only; not for general use."
 tools: Read, Glob, Grep
-model: inherit
+model: sonnet
+effort: medium
 omitClaudeMd: true
 ---
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * @description The one rule deciding whether CHARTER.md is an unfilled template (#2893).
  * Consulted by the startup hook, the /charter spec and Charter-Enforcement.md.
  * @checksum sha256:placeholder
@@ -92,6 +92,7 @@ function compileRules(contract) {
       '^\\s*(' + codeExclusion.fenceChars.map((c) => `${escapeChar(c)}{${codeExclusion.fenceMinLength},}`).join('|') + ')'
     ),
     INLINE_CODE_RE: new RegExp(`(${INLINE}+)[^${INLINE}]*?\\1`, 'g'),
+    INLINE_CODE_CHAR: codeExclusion.inlineCodeChar,
   };
 }
 
@@ -181,22 +182,26 @@ function rules() {
 /**
  * The fence mask, per `placeholder.codeExclusion` (#3695): per line, true when
  * it opens, sits inside or closes a fenced code block. A fence closes on a run
- * of its own character at least as long as the opening run; an unclosed fence
- * runs to the end. The one fence rule — stripCode() and charter-shape.js both
- * read it, so detection and repair never disagree on what is code.
+ * of its own character at least as long as the opening run, followed by
+ * nothing but whitespace (#4619); an unclosed fence runs to the end. A
+ * backtick run with a later backtick on its line opens none: the line is prose
+ * carrying a code span. The one fence rule — stripCode() and charter-shape.js
+ * both read it, so detection and repair never disagree on what is code.
  * @param {string[]} lines
  * @returns {boolean[]}
  */
 function fencedLines(lines) {
-  const { FENCE_RE } = rules();
+  const { FENCE_RE, INLINE_CODE_CHAR } = rules();
   const out = new Array(lines.length).fill(false);
   let fence = null;
   for (let i = 0; i < lines.length; i++) {
     const marker = lines[i].match(FENCE_RE);
     if (fence) {
       out[i] = true;
-      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length) fence = null;
-    } else if (marker) {
+      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length
+          && lines[i].slice(marker[0].length).trim() === '') fence = null;
+    } else if (marker && !(marker[1][0] === INLINE_CODE_CHAR
+        && lines[i].slice(marker[0].length).includes(INLINE_CODE_CHAR))) {
       out[i] = true;
       fence = marker[1];
     }

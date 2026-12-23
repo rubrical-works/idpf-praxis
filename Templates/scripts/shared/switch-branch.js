@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * @description Switch between branch contexts with interactive selection or direct branch name. Lists open branch trackers, validates target branch exists, performs git checkout, and updates active label. Used by /switch-branch command.
  * @checksum sha256:placeholder
  *
@@ -89,6 +89,34 @@ function getDefaultRemote() {
     return list.includes('origin') ? 'origin' : list[0];
 }
 
+// The branch refs/remotes/<remote>/HEAD points at (#4598). Only a clone or
+// `git remote set-head` records it, and a prune can leave it dangling, so
+// otherwise the conventional names are looked up, remote-tracking refs first.
+// Returns null when neither exists, or when both do and so neither can be
+// taken for the default.
+function getDefaultBranch() {
+    const remote = getDefaultRemote();
+    if (remote) {
+        // Read the full ref: --short lengthens its output when a local branch
+        // or tag shares the name, so it has no fixed prefix to strip.
+        const prefix = `refs/remotes/${remote}/`;
+        // nosemgrep: child-process-exec-interpolated -- exec is this file's execFileSync wrapper (no shell); remote is a git remote name
+        const head = exec(`git symbolic-ref --quiet ${prefix}HEAD`);
+        // nosemgrep: child-process-exec-interpolated -- exec is this file's execFileSync wrapper (no shell); head is a ref name git printed
+        if (head && head.startsWith(prefix) && exec(`git rev-parse --verify --quiet ${head}`) !== null) {
+            return head.slice(prefix.length);
+        }
+    }
+    const roots = remote ? [`refs/remotes/${remote}`, 'refs/heads'] : ['refs/heads'];
+    for (const root of roots) {
+        // nosemgrep: child-process-exec-interpolated -- exec is this file's execFileSync wrapper (no shell); root and name are literals or a git remote name
+        const found = ['main', 'master'].filter(name => exec(`git rev-parse --verify --quiet ${root}/${name}`) !== null);
+        // With both present nothing here says which is the default.
+        if (found.length > 0) return found.length === 1 ? found[0] : null;
+    }
+    return null;
+}
+
 // Best-effort refresh of one remote-tracking ref, so a stale ref does not
 // produce a false negative. Follows fetchUpstream()'s discipline
 // (branch-sync-check.js:41-65): single ref, bounded, non-interactive,
@@ -130,23 +158,16 @@ function branchExists(branch) {
     return exec(`git rev-parse --verify refs/remotes/${remote}/${branch}`) !== null;
 }
 
-// `git branch -r` includes the symbolic ref line `origin/HEAD -> origin/main`,
-// which is not a branch, and prefixes every entry with the remote name. Neither
-// is a valid argument to this command, so both are removed before display.
-function getRemoteBranchCandidates() {
-    const raw = exec('git branch -r --format=%(refname:short)');
+// lstrip=3 drops refs/remotes/<remote>/, leaving names this command accepts.
+// Not %(refname:short): git lengthens it to remotes/<remote>/<name> when a local
+// branch or tag shares the short name (#4601). The <remote>/HEAD symref arrives
+// as HEAD, which is not a branch.
+function getRemoteBranchCandidates(defaultBranch) {
+    const raw = exec('git branch -r --format=%(refname:lstrip=3)');
     if (!raw) return [];
-    const out = [];
-    for (const line of raw.split('\n')) {
-        const entry = line.trim();
-        if (!entry || entry.includes('->')) continue;
-        const slash = entry.indexOf('/');
-        if (slash === -1) continue; // bare remote name: the HEAD symref
-        const name = entry.slice(slash + 1);
-        if (!name || name === 'HEAD' || name === 'main') continue;
-        out.push(name);
-    }
-    return out;
+    return raw.split('\n')
+        .map(line => line.trim())
+        .filter(name => name && name !== 'HEAD' && name !== defaultBranch);
 }
 
 function main() {
@@ -177,6 +198,13 @@ function main() {
         const branches = listing.branches;
         if (branches.length === 0) {
             console.log('No open branches found.');
+            // After a release closes its tracker the checkout can sit on the
+            // deleted branch with only the default branch left; that branch is
+            // still a target (#4475).
+            const defaultBranch = getDefaultBranch();
+            if (defaultBranch && currentBranch !== defaultBranch) {
+                console.log(`\nSwitch to the default branch with: /switch-branch ${defaultBranch}`);
+            }
             console.log('\nCreate one with: gh pmu branch start --name "release/vX.Y.Z"');
             return;
         }
@@ -198,13 +226,17 @@ function main() {
     if (!branchExists(targetBranch)) {
         console.log(`Branch '${targetBranch}' does not exist.`);
         console.log('\nAvailable branches:');
-        const allBranches = exec('git branch --format=%(refname:short)');
+        // Not %(refname:short): git lengthens it to heads/<name> when another ref
+        // shares the name, and switching to that detaches HEAD (#4604).
+        const allBranches = exec('git branch --format=%(refname:lstrip=2)');
+        // Null when the default is unknown, which leaves every name listed (#4600).
+        const defaultBranch = getDefaultBranch();
         const localList = allBranches
-            ? allBranches.split('\n').map(b => b.trim()).filter(b => b && b !== 'main')
+            ? allBranches.split('\n').map(b => b.trim()).filter(b => b && b !== defaultBranch)
             : [];
         // On a fresh clone the local list is empty, which previously left the
         // user with an empty listing under "Available branches" (#2512).
-        const candidates = Array.from(new Set([...localList, ...getRemoteBranchCandidates()]));
+        const candidates = Array.from(new Set([...localList, ...getRemoteBranchCandidates(defaultBranch)]));
         if (candidates.length > 0) {
             candidates.forEach(b => console.log(`  ${b}`));
         } else {

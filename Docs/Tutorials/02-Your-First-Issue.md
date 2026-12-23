@@ -388,7 +388,7 @@ Resist the urge to autopilot past STOPs. If you catch yourself typing *"continue
 
 ## What to Try Next
 
-Tutorial 3 (`03-Your-First-Epic.md`) picks up your `feature/health-endpoint` project and expands it into a small epic — two stories filed with `/add-story`, grouped under one epic, branched, reviewed, and worked end-to-end with `/work {epic#} --nonstop`.
+Tutorial 3 (`03-Your-First-Epic.md`) picks up your `feature/health-endpoint` project and expands it into a small epic — two stories filed with `/add-story`, grouped under one epic, branched, reviewed, and worked end-to-end in one `/work {epic#}` run.
 
 If you want to practice the loop first, file another enhancement on the same branch right now — *"add a `/version` endpoint that returns the package version"* is a natural follow-up. The second time through, the commands feel routine.
 

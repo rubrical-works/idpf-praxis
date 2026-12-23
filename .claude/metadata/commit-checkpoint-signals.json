@@ -41,6 +41,6 @@
     "thisMeasures": "volume accumulated within one AC - changedFiles and insertions since the last commit",
     "auditMeasures": "commits per AC across a completed run - Math.ceil(acCount / 3)",
     "auditSource": ".claude/scripts/shared/nonstop-audit.js",
-    "note": "Different units, so no single number satisfies both. This checkpoint is live and fires during work; the audit is post-hoc, warning-only, and scoped to epic/--nonstop runs. The audit is deliberately left unchanged (#2557 AC5)."
+    "note": "Different units, so no single number satisfies both. This checkpoint is live and fires during work; the audit is post-hoc, warning-only, and scoped to epic and branch tracker runs (#4529). The audit is deliberately left unchanged (#2557 AC5)."
   }
 }

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
- * @description Report other Claude Code sessions running in this same working directory at session startup. Reads the session registry (<claude-config-dir>/sessions/<pid>.json) with Node built-ins only, matches peers on exact cwd, excludes the calling session and dead entries, and distinguishes peers that carry a messaging address from those that do not. Reports the session-exit records (#3912) addressed to the calling session and drops an exited session from the peer list. The check is read-only and never opens a socket; appendExitRecord, the one writer, is exported for the SessionEnd path in announce.js.
+ * @framework-script 0.132.0
+ * @description Report other Claude Code sessions running in this same working directory at session startup. Reads the session registry (<claude-config-dir>/sessions/<pid>.json) with Node built-ins only, matches peers on exact cwd, excludes the calling session and dead entries, and distinguishes peers that carry a messaging address from those that do not. Reports the session-exit records (#3912) addressed to the calling session and drops an exited session from the peer list. The check is read-only and never opens a socket; appendExitRecord, the one writer, is exported for the SessionEnd path in announce.js. countLiveSessions (#4524) counts live sessions machine-wide, in any working directory, through the same readRegistry and isLiveEntry the Peers row uses.
  * @checksum sha256:placeholder
  *
  * This script is provided by the framework and may be updated.
@@ -151,6 +151,57 @@ function livenessBasisFor(platform) {
   return platform === 'win32' ? 'pid-existence' : 'pid-and-procstart';
 }
 
+/**
+ * A registry `pid` the liveness test accepts: a positive integer, as a number
+ * or a string of digits. Anything that merely coerces (`null` and `''` to 0,
+ * `true` to 1) is unrecognized — `process.kill(0, 0)` signals the caller's own
+ * process group, so a coerced 0 would pass existence on win32 and read as live.
+ */
+function isRecognizedPid(raw) {
+  if (typeof raw === 'number') return Number.isInteger(raw) && raw > 0;
+  if (typeof raw === 'string') return /^\d+$/.test(raw.trim()) && Number(raw) > 0;
+  return false;
+}
+
+/**
+ * Is this registry entry a live session other than the caller? (#4524)
+ *
+ * The one liveness test: the Peers row (checkPeers) and the machine-wide
+ * count (countLiveSessions) both judge an entry here, so the two can never
+ * disagree on what "live" means. Checks run in this order:
+ *
+ *   1. `pid` is recognized (isRecognizedPid): a positive integer, never a
+ *      value that only coerces to one
+ *   2. `pid` is not `ctx.selfPid` (a null selfPid excludes nothing)
+ *   3. `ctx.pidExists(pid)` — existence is the floor on both platforms
+ *   4. `ctx.exited(entry)`, when given — checkPeers drops a session that
+ *      recorded its exit (#3912) even while its process lingers
+ *   5. on `pid-and-procstart` (linux): `startedAt` falls in this boot, and the
+ *      registry `procStart` matches `ctx.readProcStart(pid)`
+ *
+ * ctx: { selfPid, livenessBasis, pidExists, readProcStart, bootTimeMs, exited? }
+ */
+function isLiveEntry(entry, ctx) {
+  if (!entry || typeof entry !== 'object') return false;
+  if (!isRecognizedPid(entry.pid)) return false;
+  const pid = Number(entry.pid);
+  if (ctx.selfPid !== null && ctx.selfPid !== undefined && pid === ctx.selfPid) return false;
+
+  if (!ctx.pidExists(pid)) return false;
+
+  if (typeof ctx.exited === 'function' && ctx.exited(entry)) return false;
+
+  if (ctx.livenessBasis === 'pid-and-procstart') {
+    // The stamp is boot-relative: an entry that survived a reboot can collide
+    // with a live process's tick value. Absent a startedAt there is no way to
+    // tell which boot it belongs to, so it fails closed.
+    const startedAt = Number(entry.startedAt);
+    if (!Number.isFinite(startedAt) || startedAt < ctx.bootTimeMs) return false;
+    if (!procStartMatches(entry.procStart, ctx.readProcStart(pid))) return false;
+  }
+  return true;
+}
+
 // ─── Registry ───
 
 /**
@@ -164,8 +215,11 @@ function readRegistry(dir) {
   let names;
   try {
     names = fs.readdirSync(dir);
-  } catch {
-    return { available: false, entries: [], warnings: [] };
+  } catch (err) {
+    // `reason` (#4524) is additive: why the directory could not be read
+    // (`ENOENT`, `EACCES`, `ENOTDIR`, ...). checkPeers reads `available` only.
+    const reason = (err && (err.code || err.message)) || 'unknown';
+    return { available: false, reason, entries: [], warnings: [] };
   }
 
   const entries = [];
@@ -391,6 +445,17 @@ function exitMatchesEntry(row, entry) {
 // ─── Check ───
 
 /**
+ * The calling session's pid from `CLAUDE_PID`, or null when it is unset,
+ * blank or not a number — the case both callers report as CLAUDE_PID_UNSET.
+ */
+function parseSelfPid(env) {
+  const raw = env.CLAUDE_PID;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return null;
+  const pid = Number(String(raw).trim());
+  return Number.isNaN(pid) ? null : pid;
+}
+
+/**
  * Identify live peer sessions sharing this working directory.
  *
  * Everything the check depends on is injectable so tests never touch the real
@@ -436,11 +501,8 @@ function checkPeers(options = {}) {
 
   const warnings = [];
 
-  const rawSelf = env.CLAUDE_PID;
-  const selfPid = rawSelf === undefined || rawSelf === null || String(rawSelf).trim() === ''
-    ? null
-    : Number(String(rawSelf).trim());
-  if (selfPid === null || Number.isNaN(selfPid)) {
+  const selfPid = parseSelfPid(env);
+  if (selfPid === null) {
     // Stated, not inferred. Without it the calling session appears in its own
     // peer list and a lone session renders `1` instead of `none` — a wrong
     // answer that looks exactly like a right one.
@@ -456,11 +518,10 @@ function checkPeers(options = {}) {
   const registry = readRegistry(registryDir);
   warnings.push(...registry.warnings);
 
-  const resolvedSelf = selfPid === null || Number.isNaN(selfPid) ? null : selfPid;
   // Exit records (#3912): the sessions that told THIS session they exited.
   const exits = options.exitRecords === false
     ? { records: [], addressed: [] }
-    : readExitRecords({ cwd, selfPid: resolvedSelf, now: options.now });
+    : readExitRecords({ cwd, selfPid, now: options.now });
   if (exits.error) warnings.push(`Exit records not read: ${exits.error}.`);
   const exitsIncomplete = (exits.malformed || 0) + (exits.unreadable || 0);
   if (exitsIncomplete > 0) warnings.push(`${exitsIncomplete} exit record(s) could not be read; the exits reported are incomplete.`);
@@ -469,7 +530,7 @@ function checkPeers(options = {}) {
     registryDir,
     platform,
     livenessBasis,
-    selfPid: resolvedSelf,
+    selfPid,
     peers: [],
     addressableCount: 0,
     exited: exits.addressed.map(exitedSummary),
@@ -483,30 +544,23 @@ function checkPeers(options = {}) {
   }
 
   const peers = [];
+  const liveness = {
+    selfPid: base.selfPid,
+    livenessBasis,
+    pidExists,
+    readProcStart,
+    bootTimeMs,
+    // A session that recorded its exit is out of the picture even while its
+    // process or registry entry lingers (#3912).
+    exited: (entry) => exits.records.some((row) => exitMatchesEntry(row, entry)),
+  };
 
   for (const entry of registry.entries) {
     if (typeof entry.cwd !== 'string') continue;
     if (!sameCwd(entry.cwd, cwd, platform)) continue;
 
+    if (!isLiveEntry(entry, liveness)) continue;
     const pid = Number(entry.pid);
-    if (!Number.isFinite(pid)) continue;
-    if (base.selfPid !== null && pid === base.selfPid) continue;
-
-    // Existence is the floor on both platforms.
-    if (!pidExists(pid)) continue;
-
-    // A session that recorded its exit is out of the picture even while its
-    // process or registry entry lingers (#3912).
-    if (exits.records.some((row) => exitMatchesEntry(row, entry))) continue;
-
-    if (livenessBasis === 'pid-and-procstart') {
-      // The stamp is boot-relative: an entry that survived a reboot can collide
-      // with a live process's tick value. Absent a startedAt there is no way to
-      // tell which boot it belongs to, so it fails closed.
-      const startedAt = Number(entry.startedAt);
-      if (!Number.isFinite(startedAt) || startedAt < bootTimeMs) continue;
-      if (!procStartMatches(entry.procStart, readProcStart(pid))) continue;
-    }
 
     // Registered is not reachable, and there are TWO independent ways to be
     // unreachable. Collapsing them into one boolean is what made the first
@@ -560,6 +614,90 @@ function checkPeers(options = {}) {
     addressableCount: peers.filter((p) => p.addressable).length,
     state: peers.length === 0 ? 'none' : 'peers',
   };
+}
+
+// ─── Machine-wide count (#4524) ───
+
+/**
+ * Count the live Claude Code sessions on this machine, in ANY working
+ * directory, other than the calling session.
+ *
+ * Reads the registry through readRegistry and judges each entry through
+ * isLiveEntry — the same two functions the Peers row uses — with no cwd
+ * filter. Injectable exactly as checkPeers is: `registryDir` (or `homeDir`),
+ * `cwd`, `env`, `platform`, `pidExists`, `readProcStart`, `bootTimeMs`, `now`,
+ * and `exitRecords: false` to skip the exit-record read.
+ *
+ *   { available: true, count, warnings }   the registry was read
+ *   { available: false, reason }           it was not (`ENOENT`, `EACCES`, ...)
+ *
+ * An unreadable registry is never reported as a count of 0. An entry of
+ * unrecognized shape — not JSON, not an object, or no positive-integer `pid` — is
+ * skipped with `MALFORMED_ENTRY` and never makes the result unavailable.
+ *
+ * `CLAUDE_PID_UNSET`: the calling session cannot be excluded, so it is counted
+ * and the count is one high; a reader never presents that count as exact.
+ * `WIN32_LIVENESS_PID_ONLY`: as in checkPeers, the weaker basis is stated.
+ *
+ * Exit records (#3912) live per working directory
+ * (`.claude/.overwatch/session-exits` inside each project). The calling
+ * working directory's records are read and applied through the same `exited`
+ * hook checkPeers passes, so a session there that recorded its exit is
+ * judged exactly as the Peers row judges it. Other projects' records cannot
+ * be seen — the count has no list of those directories — so when a live
+ * session in another working directory is counted, the result carries
+ * `EXIT_RECORDS_OTHER_CWDS_NOT_CONSULTED`: such a session may have recorded
+ * its exit while its process lingers, and the count may be high by it.
+ * An exit-record directory that cannot be read adds `EXIT_RECORDS_UNREAD`.
+ */
+function countLiveSessions(options = {}) {
+  const platform = options.platform || process.platform;
+  const cwd = options.cwd || process.cwd();
+  const homeDir = options.homeDir || os.homedir();
+  const registryDir = options.registryDir || path.join(homeDir, '.claude', 'sessions');
+  const env = options.env || process.env;
+  const livenessBasis = livenessBasisFor(platform);
+  const bootTimeMs = options.bootTimeMs !== undefined
+    ? options.bootTimeMs
+    : Date.now() - os.uptime() * 1000;
+
+  const registry = readRegistry(registryDir);
+  if (!registry.available) return { available: false, reason: registry.reason };
+
+  const selfPid = parseSelfPid(env);
+  const warnings = [];
+  if (selfPid === null) warnings.push('CLAUDE_PID_UNSET');
+  if (livenessBasis === 'pid-existence') warnings.push('WIN32_LIVENESS_PID_ONLY');
+  warnings.push(...registry.warnings);
+
+  const exits = options.exitRecords === false
+    ? { records: [] }
+    : readExitRecords({ cwd, selfPid, now: options.now });
+  if (exits.error || (exits.malformed || 0) + (exits.unreadable || 0) > 0) warnings.push('EXIT_RECORDS_UNREAD');
+
+  const ctx = {
+    selfPid,
+    livenessBasis,
+    pidExists: options.pidExists || defaultPidExists,
+    readProcStart: options.readProcStart || defaultReadProcStartLinux,
+    bootTimeMs,
+    // The same hook checkPeers passes (#3912), over this cwd's records.
+    exited: (entry) => exits.records.some((row) => exitMatchesEntry(row, entry)),
+  };
+
+  let count = 0;
+  let otherCwdCounted = false;
+  for (const entry of registry.entries) {
+    if (!isRecognizedPid(entry.pid)) {
+      warnings.push('MALFORMED_ENTRY');
+      continue;
+    }
+    if (!isLiveEntry(entry, ctx)) continue;
+    count += 1;
+    if (typeof entry.cwd !== 'string' || !sameCwd(entry.cwd, cwd, platform)) otherCwdCounted = true;
+  }
+  if (otherCwdCounted) warnings.push('EXIT_RECORDS_OTHER_CWDS_NOT_CONSULTED');
+  return { available: true, count, warnings };
 }
 
 // ─── Rendering ───
@@ -660,6 +798,8 @@ module.exports = {
   exitMatchesEntry,
   parseProcStat,
   livenessBasisFor,
+  isLiveEntry,
+  countLiveSessions,
   defaultPidExists,
   defaultReadProcStartLinux,
   MESSAGES,

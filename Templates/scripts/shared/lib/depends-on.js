@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * depends-on.js — Parse a sub-issue body's `**Depends on:** #N, #M` line into
  * dependency edges (#3127, PRD Concurrent-Work Story 1.10)
  *
@@ -898,8 +898,12 @@ function applyDependsOn(body, numbers) {
 /** Upper bound on one git call from the CLI: /review-issue waits on it (#4199 review). */
 const GIT_TIMEOUT_MS = 30000;
 
-const USAGE = 'usage: depends-on.js commit-edges --issue <N> [--default-ref <ref>] [--no-status]   (issue body on stdin;\n'
-  + '                                 --no-status skips the board status read: only commits decide what is code complete)\n'
+/** The review types /review-issue 2a-vii offers a dependency for (#4199); any other --type is skipped (#4497). */
+const COMMIT_EDGE_TYPES = new Set(['bug', 'enhancement']);
+
+const USAGE = 'usage: depends-on.js commit-edges --issue <N> [--type <type>] [--default-ref <ref>] [--no-status]   (issue body on stdin;\n'
+  + '                                 --no-status skips the board status read: only commits decide what is code complete;\n'
+  + '                                 --type other than bug or enhancement: skipped, an empty offer, no git call)\n'
   + '       depends-on.js apply --add <N>[,<N>...]                          (issue body on stdin; new body on stdout)';
 
 function argValue(argv, flag) {
@@ -907,11 +911,46 @@ function argValue(argv, flag) {
   return i >= 0 && i + 1 < argv.length ? argv[i + 1] : null;
 }
 
-function main(argv = process.argv.slice(2), { stdin = () => require('fs').readFileSync(0, 'utf8'), out = process.stdout, err = process.stderr, git, readStatus = readIssueStatus } = {}) {
+/**
+ * The nearest directory at or above `start` holding `.git`; `start` when none does.
+ * Kept here, not borrowed from change-preview.js: depends-on.js ships on every
+ * install, change-preview.js only with enableGitHubWorkflow (#4511).
+ */
+function checkoutRoot(start) {
+  const nodePath = require('path');
+  const nodeFs = require('fs');
+  let dir = nodePath.resolve(start);
+  for (;;) {
+    if (nodeFs.existsSync(nodePath.join(dir, '.git'))) return dir;
+    const parent = nodePath.dirname(dir);
+    if (parent === dir) return nodePath.resolve(start);
+    dir = parent;
+  }
+}
+
+function main(argv = process.argv.slice(2), { stdin = () => require('fs').readFileSync(0, 'utf8'), out = process.stdout, err = process.stderr, git, readStatus = readIssueStatus, ...repoOpts } = {}) {
   const sub = argv[0];
   if (sub === 'commit-edges') {
-    const issue = Number(argValue(argv, '--issue'));
-    if (!Number.isInteger(issue) || issue <= 0) { err.write(`${USAGE}\n`); return 2; }
+    // #4510: /review-issue's $ISSUE, so owner/repo#N or an issue URL naming
+    // this repository too — repoOpts is parseIssueArgument's { localRepo, root }.
+    // No repoOpts → .gh-pmu.json at the checkout root above the cwd, so a run
+    // from a subdirectory still recognizes this repository.
+    const { parseIssueArgument } = require('./issue-ref-match.js');
+    const opts = Object.keys(repoOpts).length ? repoOpts : { root: checkoutRoot(process.cwd()) };
+    const parsed = parseIssueArgument(argValue(argv, '--issue'), opts);
+    if (parsed && parsed.companion) {
+      err.write(`depends-on.js commit-edges: --issue ${parsed.companion.ref} belongs to ${parsed.companion.repo}, not to this repository; dependency edges are derived for this repository's issues only.\n`);
+      return 2;
+    }
+    const issue = parsed && parsed.issue;
+    if (!issue) { err.write(`${USAGE}\n`); return 2; }
+    // #4497: the type gate rule 09 § 2a-vii used to state ("bug and enhancement only").
+    const type = argValue(argv, '--type');
+    if (type !== null && !COMMIT_EDGE_TYPES.has(type)) {
+      const skipped = { ok: true, skipped: true, reason: `#${issue} is a ${type}: the dependency offer is bug and enhancement only`, edges: [], offer: [], excluded: [], declaredPaths: [], defaultRef: null, warnings: [], error: null, line: null };
+      out.write(`${JSON.stringify(skipped, null, 2)}\n`);
+      return 0;
+    }
     const runGit = git || ((args) => require('child_process').execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1e8, timeout: GIT_TIMEOUT_MS }));
     // #4326: the board status of each issue that would be offered is read
     // here, not in the pure layer; --no-status leaves the commits to decide.
@@ -958,5 +997,6 @@ module.exports = {
   isIssueDependencyValue,
   stripNotes,
   GIT_TIMEOUT_MS,
+  COMMIT_EDGE_TYPES,
   main,
 };

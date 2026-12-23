@@ -127,7 +127,7 @@ That policy does not live in one place. It is deliberately split:
 | Layer | Governs | Nature | Size |
 |-------|---------|--------|------|
 | **gh-pmu** (`validateStatusTransition`) | Mechanical invariants — is the body empty, are the boxes checked, is a branch assigned | Deterministic; refuses at the API boundary | ~5,500 lines of Go behind a config-driven gate |
-| **`GitHub-Workflow.md`** → `.claude/rules/02-github-workflow.md` | Judgment — *when* to close, `Refs #` versus `Fixes #`, analysis-versus-work STOP, the pre-work status gate | Prose; auto-loaded into every session | 234 lines of source, 106 minimized |
+| **`GitHub-Workflow.md`** → `.claude/rules/02-github-workflow.md` | Judgment — *when* to close, `Refs #` versus `Fixes #`, analysis-versus-work STOP, the pre-work status gate | Prose; auto-loaded into every session | 137 lines of source, 81 minimized |
 
 Neither layer is sufficient alone, and **they reference each other explicitly.** When gh-pmu refuses a move with unchecked boxes, its suggestion text reads:
 
@@ -170,7 +170,7 @@ The case is not one-sided, and pretending otherwise would make this document use
 
 **Structured errors.** MCP returns typed failures. The CLI returns exit codes and stderr prose that commands must parse. IDPF works around this with the JSON envelope convention (`{ ok, context, warnings, errors }`) in its preamble scripts — a convention that exists partly *because* shell tools do not provide it natively.
 
-**No shell quoting.** This is the strongest practical argument. MCP passes strings in JSON, which would obsolete `-F file`, `--body-stdout`, `--body-stdin`, and the temp-file dance entirely. IDPF maintains over 500 lines of [Windows shell safety rules](../../Reference/Windows-Shell-Safety.md) — backticks in heredocs, `--flag=value` attachment, absolute-path mangling, `.tmp-{issue}.md` conventions — a large fraction of which exists purely because CLIs handle multiline text badly. That cost is real, recurring, and has grown since this document was first written.
+**No shell quoting.** This is the strongest practical argument. MCP passes strings in JSON, which would obsolete `-F file`, `--body-stdout`, `--body-stdin`, and the temp-file dance entirely. IDPF maintains [Windows shell safety rules](../../Reference/Windows-Shell-Safety.md) and a hook that supplies command-shape corrections from `.claude/metadata/shell-pattern-corrections.json` — backticks in heredocs, `--flag=value` attachment, absolute-path mangling, `.tmp-{issue}.md` conventions — a large fraction of which exists purely because CLIs handle multiline text badly. That cost is real and recurring, though most of it has moved out of the always-loaded rule and is paid only when a command needs a correction.
 
 **Non-shell clients.** Claude Desktop and claude.ai have no bash tool. An MCP server is the *only* way to reach them. If IDPF ever targets those surfaces, this calculus changes.
 
@@ -229,7 +229,7 @@ This is the part that decides it. The sanctioned flow today is:
 Write tool → .tmp-123.md  →  gh pmu edit 123 -F .tmp-123.md  →  rm
 ```
 
-The Write tool is not a shell command. Body text never passes through bash quoting at any point in that sequence. The backtick-in-heredoc and inline-`--body` failures cataloged in [Windows Shell Safety](../../Reference/Windows-Shell-Safety.md) are failures of the *forbidden* patterns — the approved path is already safe.
+The Write tool is not a shell command. Body text never passes through bash quoting at any point in that sequence. The backtick-in-heredoc and inline-`--body` failures cataloged in `.claude/metadata/shell-pattern-corrections.json` are failures of the *forbidden* patterns — the approved path is already safe.
 
 MCP would therefore not fix a correctness defect. It would remove **ceremony**: three tool calls collapse to one, temp files stop accumulating, and the assistant stops needing to recall a convention spread across 21 files.
 

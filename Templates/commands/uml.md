@@ -1,5 +1,5 @@
 ---
-version: "v0.131.0"
+version: "v0.132.0"
 allowed-tools: Bash, Read, Write, Edit, Glob, Grep, AskUserQuestion, Agent
 description: Create, update or verify a UML diagram under Construction/UML-Diagrams/, asking one question at a time, using the IDPF framework.
 argument-hint: "[--update <Type>/<short-description>] [--verify [<Type>/<short-description>]] [--help]"

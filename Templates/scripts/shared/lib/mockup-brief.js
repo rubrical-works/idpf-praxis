@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * @description The idpf-mockup-generator spawn request for one /mockups screen: targets, brief, agent-or-inline plan and reply check (#4424)
  *
  * `/mockups` Step 2 spawns one `idpf-mockup-generator` per screen. The brief
@@ -28,6 +28,7 @@ const path = require('path');
 const { validateResult } = require('./subagent-result.js');
 const { resolveBriefContext, briefContextLines } = require('./specialist-resolver.js');
 const { withFallback } = require('./subagent-fallback.js');
+const { withAgentOverride, spawnLabel } = require('./agent-override.js');
 const { validateFilename } = require('./input-validation.js');
 
 const ROLE = 'idpf-mockup-generator';
@@ -116,10 +117,9 @@ function updateLines(changes, elements) {
 const TOKENS_FILE = 'Design-System/idpf-design.tokens.json';
 
 /** The brief's Tokens line: what the CSS block actually carries, never a claim the palette does not back. */
-function tokenStatus({ root, kind, palette, noDesignSystem }) {
+function tokenStatus({ root, kind, pal, noDesignSystem }) {
   if (noDesignSystem) return 'skipped (--no-design-system)';
   if (kind === 'ascii') return fs.existsSync(path.join(root, TOKENS_FILE)) ? `${TOKENS_FILE} (present; not used by ASCII)` : 'none (ASCII only)';
-  const pal = loadPalette({ root, palette, noDesignSystem });
   return pal.hasTokens === false ? `none — ${TOKENS_FILE} missing or unreadable; the CSS below is the built-in default palette` : `${TOKENS_FILE} (applied)`;
 }
 
@@ -172,11 +172,14 @@ function buildMockupGeneratorRequest({ root, set, screen, kind, mode, elements, 
   if (mode === 'create') {
     if (existing.length) throw new Error(`${existing.join(', ')} exists: a create never replaces it. Step 3's collision prompt decides — overwrite is an update, another name a create at that name.`);
     if (!els.length && !base.length) throw new Error('a create needs at least one element, or basedOn an existing screen.');
+    if (!base.length && chg.length) throw new Error(`a create without basedOn has no screen to change, so it would drop these changes: ${chg.join('; ')} — give basedOn, or fold them into the elements.`);
   } else if (!existing.length) {
     throw new Error(`an update needs an existing mockup; none of ${mockups.join(', ')} exists.`);
   }
 
   const ctx = resolveBriefContext({ root });
+  // One load for the Tokens line and the CSS block: they must describe the same palette.
+  const pal = kind === 'ascii' ? null : loadPalette({ root, palette, noDesignSystem });
   const lines = [
     `${mode === 'create' ? 'Create' : 'Update'} the ${screen} mockup, as your definition (${ROLE}) states, and reply with your JSON result.`,
     '',
@@ -199,12 +202,11 @@ function buildMockupGeneratorRequest({ root, set, screen, kind, mode, elements, 
     `- Result schema: \`${SCHEMA}\``,
     '',
     '### Design tokens',
-    `- Tokens: ${tokenStatus({ root, kind, palette, noDesignSystem })}`,
+    `- Tokens: ${tokenStatus({ root, kind, pal, noDesignSystem })}`,
   ];
   if (kind === 'ascii') {
     lines.push('- Design tokens: not used (ASCII only)');
   } else {
-    const pal = loadPalette({ root, palette, noDesignSystem });
     const fonts = pal.fonts || {};
     lines.push(
       `- Sans font: ${fontText(fonts.sans, FALLBACK_FONTS.sans)}`,
@@ -216,7 +218,8 @@ function buildMockupGeneratorRequest({ root, set, screen, kind, mode, elements, 
       '```',
     );
   }
-  const request = withFallback({ description: `${mode === 'create' ? 'Create' : 'Update'} mockup ${set}/${screen}`, subagent_type: ROLE, prompt: lines.join('\n') });
+  // The project's framework-config.json agents override, when set (#4553).
+  const request = withAgentOverride(withFallback({ description: `${mode === 'create' ? 'Create' : 'Update'} mockup ${set}/${screen} ${spawnLabel(ROLE, root)}`, subagent_type: ROLE, prompt: lines.join('\n') }), root);
   return { ...request, targets, specialistNotice: ctx.notice };
 }
 
@@ -415,7 +418,7 @@ function readJson(root, file, label) {
   try {
     return JSON.parse(fs.readFileSync(path.resolve(root, file), 'utf8'));
   } catch (e) {
-    throw new Error(`${file}: ${String(e.message).split('\n')[0]}`);
+    throw Object.assign(new Error(`${file}: ${String(e.message).split('\n')[0]}`), { code: e.code });
   }
 }
 
@@ -447,7 +450,13 @@ function cli(argv, root = process.cwd()) {
       if (snap) {
         assertScratch(root, snap, '--snapshot');
         const now = snapshotTargets(root, targets);
-        const prior = fs.existsSync(path.resolve(root, snap)) ? readSnapshot(root, snap) : null;
+        // Absent (ENOENT) is the first spawn; any other read failure is reported, never taken as absent (#4474).
+        let prior = null;
+        try {
+          prior = readSnapshot(root, snap);
+        } catch (e) {
+          if (e.code !== 'ENOENT') throw e;
+        }
         fs.writeFileSync(path.resolve(root, snap), JSON.stringify({ first: prior ? prior.first : now, last: now }));
       }
       return { ok: true, targets, request, ...(snap ? { snapshot: snap } : {}) };

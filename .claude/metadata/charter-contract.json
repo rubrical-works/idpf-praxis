@@ -45,9 +45,9 @@
       "lineEndings": "crlf-to-lf",
       "fenceChars": ["`", "~"],
       "fenceMinLength": 3,
-      "fenceClose": "A line whose leading run (after optional whitespace) is the opening fence's character, at least as long as the opening run, closes the fence. Every line from the opening fence to its close, both included, is removed. An unclosed fence removes the rest of the document.",
+      "fenceClose": "A line whose leading run (after optional whitespace) is the opening fence's character, at least as long as the opening run, and is followed by nothing but whitespace, closes the fence; a run followed by an info string or any other text is content of the block. Every line from the opening fence to its close, both included, is removed. An unclosed fence removes the rest of the document.",
       "inlineCodeChar": "`",
-      "inlineCode": "Outside fences, a run of N backticks, then text (possibly empty) containing no backtick, then N backticks, form one span, matched left to right; the span is removed. Spans never cross a line."
+      "inlineCode": "Outside fences, a run of N backticks, then text (possibly empty) containing no backtick, then N backticks, form one span, matched left to right; the span is removed. Spans never cross a line. A line whose leading backtick run is followed by another backtick on the same line opens no fence: it is prose carrying a code span."
     }
   },
   "shapeThresholds": {
@@ -114,6 +114,28 @@
       }
     },
     {
+      "id": "fence-info-string-does-not-close",
+      "description": "A fence line carrying an info string does not close an open fence: it is content of the block, and the bare run after it is the close.",
+      "content": "## Tech Stack\n```\n```js\n{Still Code}\n```\n{Outside}\n",
+      "expected": {
+        "template": true,
+        "placeholders": [
+          "{Outside}"
+        ]
+      }
+    },
+    {
+      "id": "backtick-span-line-opens-no-fence",
+      "description": "A line that opens with a backtick run and holds another backtick after it is prose carrying a code span: it opens no fence, so the text below it is still read.",
+      "content": "## Vision\n```npm test```\n```npm run lint```\n{Vision text}\n",
+      "expected": {
+        "template": true,
+        "placeholders": [
+          "{Vision text}"
+        ]
+      }
+    },
+    {
       "id": "unclosed-fence",
       "description": "An unclosed fence removes the rest of the document.",
       "content": "## Vision\n{Before}\n```\n{After}\n",
@@ -127,7 +149,7 @@
     {
       "id": "inline-code-double-brace",
       "description": "A double-braced token inside a double-backtick span is literal content; one outside code is a placeholder.",
-      "content": "Stamp ``0.131.0`` at build; vision: {{VISION}}\n",
+      "content": "Stamp ``0.132.0`` at build; vision: {{VISION}}\n",
       "expected": {
         "template": true,
         "placeholders": [

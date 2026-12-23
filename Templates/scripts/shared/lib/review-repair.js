@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * review-repair.js — Which review findings carry a deterministic fix, decided
  * by criterion id (#3544).
  *
@@ -83,6 +83,9 @@ function repairEntry(id, ctx = {}) {
  * <path> …`, `conventions-unreadable: …`, `no-test-path: …`) and the finding
  * goes to /resolve-review Pass 2; an accepted one returns `files`.
  *
+ * A `title` entry (#4615) takes the new title as `fix`; one `composeTitle()`
+ * refuses (a placeholder, a bare prefix, two lines) is not concrete.
+ *
  * A `deployment-impact` entry given `ctx.body` (#3986) is decided by
  * `deriveDeploymentImpact` alone: repairable with the derived line as `fix`
  * whether or not the finding carries one; a failed derivation is not
@@ -114,6 +117,10 @@ function classifyRepair(finding, ctx = {}) {
     return { repairable: true, id, kind: entry.kind, reason: null, fix: d.line };
   }
   if (typeof finding.fix !== 'string' || finding.fix.trim() === '') return no('no-concrete-fix', entry.kind);
+  if (entry.kind === 'title') {
+    const { reason } = composeTitle('', finding.fix);
+    if (reason) return no(reason, entry.kind);
+  }
   if (entry.kind === 'test-ac') {
     const guard = checkTestAc(finding, ctx);
     if (guard.reason) return no(guard.reason, entry.kind);
@@ -605,6 +612,11 @@ function derivationRefusal(derived) {
  * @returns {{ applied: boolean, body: string, repair: {criterion: string|null, before: string, after: string}|null, reason: string|null, unknown: string[] }}
  */
 function applyDeploymentImpactRepair(body, opts = {}) {
+  return insertDeploymentImpact(body, opts, deriveDeploymentImpact);
+}
+
+/** applyDeploymentImpactRepair()'s insertion, its line from `derive` (#4538: a resolver's proposal). */
+function insertDeploymentImpact(body, opts, derive) {
   const text = typeof body === 'string' ? body : '';
   const none = (reason, unknown = []) => ({ applied: false, body: text, repair: null, reason, unknown });
   let lines = text.split(/\r?\n/);
@@ -612,7 +624,7 @@ function applyDeploymentImpactRepair(body, opts = {}) {
     return none('already-present: the body already carries a Deployment Impact section');
   }
 
-  const derived = deriveDeploymentImpact(text, opts);
+  const derived = derive(text, opts);
   if (!derived.line) return none(derivationRefusal(derived), derived.unknown);
 
   const eol = text.includes('\r\n') ? '\r\n' : '\n';
@@ -650,11 +662,47 @@ function applyDeploymentImpactRepair(body, opts = {}) {
  * (rewriting one row would break the table), or when the line already equals
  * the derived one.
  *
+ * A refusal carries `options`, the only Pass 2 answers left (#4497):
+ * Provide alternative or Skip — there is no change to accept. When the
+ * derivation is what refused (`unclassified`, `underivable`) and the resolver
+ * passes a concrete `proposedLine` — one `**Deployment Impact:** dev-only` or
+ * `deployed (<areas>)` line — the same rewrite writes that line into
+ * `proposal` (`body`, `before`, `after`, `repair`) and `options` leads with
+ * Accept suggestion, which writes `proposal.body` (#4538). A `table-row` or
+ * `unchanged` refusal ignores a proposal, as does an applied rewrite.
+ *
  * @param {string} body
- * @param {{ root?: string, criterion?: string }} [opts]
- * @returns {{ applied: boolean, body: string, before: string, after: string|null, repair: {criterion: string|null, before: string, after: string}|null, reason: string|null, unknown: string[] }}
+ * @param {{ root?: string, criterion?: string, proposedLine?: string }} [opts]
+ * @returns {{ applied: boolean, body: string, before: string, after: string|null, repair: {criterion: string|null, before: string, after: string}|null, reason: string|null, unknown: string[], options: string[]|null, proposal: {body: string, before: string, after: string, repair: object}|null }}
  */
 function replaceDeploymentImpact(body, opts = {}) {
+  const r = rewriteDeploymentImpact(body, opts);
+  if (r.applied) return { ...r, options: null, proposal: null };
+  const proposal = proposeDeploymentImpact(body, opts, r.reason);
+  return { ...r, options: proposal ? PROPOSED_REWRITE_OPTIONS.slice() : REFUSED_REWRITE_OPTIONS.slice(), proposal };
+}
+
+/** What Pass 2 offers when replaceDeploymentImpact() writes nothing (#4497). */
+const REFUSED_REWRITE_OPTIONS = Object.freeze(['Provide alternative', 'Skip']);
+/** What it offers when that refusal carries a resolver-proposed line (#4538). */
+const PROPOSED_REWRITE_OPTIONS = Object.freeze(['Accept suggestion', ...REFUSED_REWRITE_OPTIONS]);
+// The one line a proposal may be: the two forms deriveDeploymentImpact() writes.
+const PROPOSED_LINE = /^\*\*Deployment Impact:\*\* (?:dev-only|deployed \([^()\r\n]+\))$/;
+
+/**
+ * The resolver's proposed line written as the derived one would be, or null:
+ * only after a derivation refusal, and only for a concrete line (#4538).
+ */
+function proposeDeploymentImpact(body, opts, reason) {
+  if (!/^(?:unclassified|underivable):/.test(reason || '')) return null;
+  const line = typeof opts.proposedLine === 'string' ? opts.proposedLine.trim() : '';
+  if (!PROPOSED_LINE.test(line)) return null;
+  const p = rewriteDeploymentImpact(body, opts, () => ({ line }));
+  return p.applied ? { body: p.body, before: p.before, after: p.after, repair: p.repair } : null;
+}
+
+/** replaceDeploymentImpact()'s rewrite, its line from `derive`, before the refusal options are attached. */
+function rewriteDeploymentImpact(body, opts = {}, derive = deriveDeploymentImpact) {
   const text = typeof body === 'string' ? body : '';
   const lines = text.split(/\r?\n/);
   const { computeFenceMask } = require('./checkbox-scan.js');
@@ -665,7 +713,7 @@ function replaceDeploymentImpact(body, opts = {}) {
     if (form) markers.push({ i, form });
   });
   if (markers.length === 0) {
-    const r = applyDeploymentImpactRepair(text, opts);
+    const r = insertDeploymentImpact(text, opts, derive);
     return { ...r, before: '', after: r.applied ? r.repair.after : null };
   }
 
@@ -696,7 +744,7 @@ function replaceDeploymentImpact(body, opts = {}) {
     return none('table-row: a Deployment Impact table row is not rewritten — the table would break', before);
   }
 
-  const derived = deriveDeploymentImpact(text, opts);
+  const derived = derive(text, opts);
   if (!derived.line) return none(derivationRefusal(derived), before, derived.unknown);
   // A blockquote, list or task-list prefix is kept; only the text after it is replaced.
   const after = markerPrefix(lines[first.start]) + derived.line;
@@ -747,7 +795,179 @@ function replaceDeploymentImpact(body, opts = {}) {
   };
 }
 
+// ─── Title repair (kind: title, #4615) ───
+
+// The type prefix an issue title carries (`[Bug]: `, `Story 1.2: `, `[epic] `),
+// kept across a rename. TYPE_TAGS drives every form, in any case, with an
+// optional number; a word not in it, bracketed or not, is title text.
+const TYPE_TAGS = ['Bug', 'Enhancement', 'Story', 'Epic', 'PRD', 'Proposal', 'QA', 'Audit', 'Branch'];
+const TYPE_TAG = `(?:${TYPE_TAGS.join('|')})[ 0-9.]*`;
+// `[Tag]`, `[Tag]:` or `Tag:`.
+const TITLE_PREFIX = new RegExp(`^(?:\\[${TYPE_TAG}\\]:?|${TYPE_TAG}:)\\s*`, 'i');
+// A branch tracker: what follows is the branch name, which active-label.js
+// getAllOpenTrackers reads back, so the title is never rewritten.
+const BRANCH_TRACKER = /^\s*Branch:/i;
+// GitHub's issue title limit.
+const TITLE_MAX = 256;
+const PLACEHOLDER_TITLE = /^(?:tbd|to be documented|\.{3}|…)$/i;
+
+/**
+ * `current` renamed to `next`: the current type prefix, then the new title with
+ * any prefix of its own removed. A `reason` means nothing is to be written: no
+ * concrete new title, or a `current` that is a branch tracker.
+ *
+ * @param {string} current
+ * @param {string} next
+ * @returns {{ title: string|null, reason: string|null }}
+ */
+function composeTitle(current, next) {
+  const refuse = (reason) => ({ title: null, reason });
+  if (BRANCH_TRACKER.test(String(current || ''))) return refuse('branch-tracker: the name after "Branch:" is the branch name, so a tracker is never renamed');
+  const prefix = (String(current || '').match(TITLE_PREFIX) || [''])[0];
+  const text = String(next || '').trim().replace(TITLE_PREFIX, '');
+  if (!text || PLACEHOLDER_TITLE.test(text)) return refuse('no-title: no concrete new title to write');
+  if (/[\r\n]/.test(text)) return refuse('multi-line: a title is one line');
+  const title = `${prefix}${text}`;
+  if (title.length > TITLE_MAX) return refuse(`too-long: ${title.length} characters, over the ${TITLE_MAX} limit`);
+  if (title === current) return refuse('unchanged: the new title equals the current one');
+  return { title, reason: null };
+}
+
+// gh.js ships under the same enableGitHubWorkflow gate as this script.
+function defaultRunGh(args) {
+  const { execFileTimed } = require('./exec.js');
+  require('./gh.js').guardGhArgs(args, { spawnFns: [execFileTimed], source: 'review-repair.js' });
+  return execFileTimed('gh', args, { encoding: 'utf8' });
+}
+
+/**
+ * Rename the issue for a `title` repair, before finalize. Reads the current
+ * title and writes `composeTitle()`'s result with `gh issue edit`, the title
+ * passed as one argument, never through a shell. Writes nothing —
+ * `applied: false` with a reason — when the new title is refused or a `gh` call
+ * fails. The returned `repair` is the findings `repairs` record, the old and new
+ * title, so the rename can be reverted.
+ *
+ * @param {{ issue: number|string, title: string, criterion?: string }} repair
+ * @param {{ runGh?: (args: string[]) => string }} [opts]
+ * @returns {{ applied: boolean, title: string|null, repair: {criterion: string, before: string, after: string}|null, reason: string|null }}
+ */
+function applyTitleRepair({ issue, title, criterion = 'title-clear' } = {}, { runGh = defaultRunGh } = {}) {
+  const none = (reason) => ({ applied: false, title: null, repair: null, reason });
+  let current;
+  try {
+    current = JSON.parse(runGh(['issue', 'view', String(issue), '--json', 'title'])).title;
+    if (typeof current !== 'string') throw new Error('gh issue view returned no title');
+  } catch (err) {
+    return none(`read-failed: ${err.message}`);
+  }
+  const next = composeTitle(current, title);
+  if (next.reason) return none(next.reason);
+  try {
+    runGh(['issue', 'edit', String(issue), '--title', next.title]);
+  } catch (err) {
+    return none(`write-failed: ${err.message}`);
+  }
+  return { applied: true, title: next.title, repair: { criterion, before: current, after: next.title }, reason: null };
+}
+
+// ─── Files to modify writer (rule 09 § 2a-ii (b), #4497) ───
+
+/**
+ * Write the review's derived file list as the `**Files to modify:**`
+ * declaration `extractFilesToModifySection` reads: the header on its own line,
+ * then one bullet block of backticked paths with no blank line inside it.
+ * An existing declaration — bullet list or table — is replaced in place, so a
+ * re-review never adds a second one and writing the same list twice leaves
+ * the body unchanged. An absent one goes before the AC section, else at the
+ * end. Writes nothing when no path is given or the written body does not
+ * parse back to the list.
+ *
+ * @param {string} body
+ * @param {string[]} paths
+ * @returns {{ ok: boolean, changed: boolean, body: string, reason?: string }}
+ */
+function writeFilesToModify(body, paths) {
+  const text = typeof body === 'string' ? body : '';
+  const list = [...new Set((Array.isArray(paths) ? paths : []).map(normalizePath).filter(Boolean))];
+  if (list.length === 0) return { ok: false, changed: false, body: text, reason: 'no-paths: no path to declare' };
+
+  const { computeFenceMask } = require('./checkbox-scan.js');
+  const { extractFilesToModifySection } = require('../scope-drift-check.js');
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const lines = text.split(/\r?\n/);
+  const block = ['**Files to modify:**', ...list.map((p) => `- \`${p}\``)];
+  const mask = computeFenceMask(lines);
+  const header = lines.findIndex((l, i) => !mask[i] && FILES_HEADERS.has(l.trim().toLowerCase()));
+
+  let out;
+  if (header !== -1) {
+    let first = header + 1;
+    while (first < lines.length && lines[first].trim() === '') first++;
+    const isTable = first < lines.length && lines[first].trim().startsWith('|');
+    let last = first - 1;
+    const inBlock = (line) => BLOCK_LINE.test(line) || (!isTable && last >= first && /^\s+\S/.test(line));
+    while (last + 1 < lines.length && inBlock(lines[last + 1])) last++;
+    const end = last >= first ? last : header;
+    out = [...lines.slice(0, header), ...block, ...lines.slice(end + 1)];
+  } else {
+    const loc = locateAcInsert(lines);
+    if (loc) {
+      out = [...lines.slice(0, loc.start), ...block, '', ...lines.slice(loc.start)];
+    } else {
+      const trimmed = lines.slice();
+      while (trimmed.length && trimmed[trimmed.length - 1].trim() === '') trimmed.pop();
+      const tail = lines.length - trimmed.length > 0 ? [''] : [];
+      out = [...trimmed, ...(trimmed.length ? [''] : []), ...block, ...tail];
+    }
+  }
+  const next = out.join(eol);
+  const parsed = extractFilesToModifySection(next).paths.map(normalizePath);
+  if (parsed.length !== list.length || parsed.some((p, i) => p !== list[i])) {
+    return { ok: false, changed: false, body: text, reason: 'write-unverified: the written body does not parse back to the list' };
+  }
+  return { ok: true, changed: next !== text, body: next };
+}
+
+/**
+ * CLI: `<body on stdin> | node review-repair.js files-to-modify <path>...`
+ * prints the written body. An empty stdin (a failed read) or a refused write
+ * exits 1 with nothing on stdout, so a `> file && gh pmu edit -F file` chain
+ * never writes an empty body to the issue.
+ *
+ * `node review-repair.js title <issue> < <new title file>` renames the issue
+ * (`applyTitleRepair`) and prints its result as JSON; a refusal exits 1.
+ */
+function main(argv = process.argv.slice(2), stdin = () => require('fs').readFileSync(0, 'utf8'), runGh = defaultRunGh) {
+  const [command, ...paths] = argv;
+  if (command === 'title' && /^[0-9]+$/.test(paths[0] || '')) {
+    const r = applyTitleRepair({ issue: paths[0], title: stdin() }, { runGh });
+    process.stdout.write(`${JSON.stringify(r, null, 2)}\n`);
+    return r.applied ? 0 : 1;
+  }
+  if (command !== 'files-to-modify') {
+    process.stderr.write('Usage: <body> | node review-repair.js files-to-modify <path>...\n'
+      + '       node review-repair.js title <issue number> < <new title file>\n');
+    return 2;
+  }
+  const body = stdin();
+  if (!body.trim()) {
+    process.stderr.write('Refused: the body on stdin is empty (a failed read?); nothing printed.\n');
+    return 1;
+  }
+  const r = writeFilesToModify(body, paths);
+  if (!r.ok) {
+    process.stderr.write(`Refused: ${r.reason}; nothing printed.\n`);
+    return 1;
+  }
+  process.stdout.write(r.body);
+  return 0;
+}
+
+if (require.main === module) process.exitCode = main();
+
 module.exports = {
   loadRepairs, isDevRepo, repairEntry, classifyRepair, deriveDeploymentImpact, applyDeploymentImpactRepair, replaceDeploymentImpact, DATA_PATH,
-  checkTestAc, pathsInText, applyTestAcRepair, addDeclaredFiles, CONVENTIONS_PATH,
+  checkTestAc, pathsInText, applyTestAcRepair, addDeclaredFiles, CONVENTIONS_PATH, writeFilesToModify,
+  composeTitle, applyTitleRepair, main,
 };

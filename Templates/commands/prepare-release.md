@@ -1,5 +1,5 @@
 ---
-version: "v0.131.0"
+version: "v0.132.0"
 description: Prepare a release by opening a PR, merging to main, and tagging, using the IDPF framework.
 argument-hint: "[version] [--skip-coverage] [--skip-review] [--dry-run] [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -26,7 +26,7 @@ Validate, create PR to main, merge, and tag for deployment.
 3. **Track Progress:** Mark tasks `in_progress` → `completed`
 4. **Post-Compaction:** Re-read spec and call `TaskList` to resume from first incomplete task
 **Task Rules:** One task per numbered phase/step; one per active extension; skip commented-out extensions.
-**Prompt shape (#3233).** Every **ASK USER** below follows `{frameworkPath}/Reference/AskUserQuestion-Shape.md`: context printed first as markdown (a results table where there are results), never an options table: Claude Code lists each option's number, label and `description` itself (#4359); a one-sentence question; unprefixed option labels (a prefixed label renders doubled, `1. 1.Proceed`); a one-line `description` per option stating what that choice does. What the user must see while choosing goes in the `question` text as plain lines, never a markdown table, above the question sentence; no option carries `preview` (2.1.339 refuses it, #4353). Each prompt names its context, question, options and descriptions; `.claude/hooks/ask-question-shape-hook.js` acts only on the tool's hard limits (blocks more than 4 options, trims a header over 12 characters); the rest of the shape is convention.
+**Prompt shape (#3233).** Every **ASK USER** below follows `{frameworkPath}/Reference/AskUserQuestion-Shape.md`: context printed first as markdown (a results table where there are results), never an options table: Claude Code lists each option's number, label and `description` itself (#4359); a one-sentence question; unprefixed option labels (a prefixed label renders doubled, `1. 1.Proceed`); a one-line `description` per option stating what that choice does. What the user must see while choosing goes in the `question` text as plain lines, never a markdown table, above the question sentence; no option carries `preview` (2.1.339 refuses it, #4353). Each prompt names its context, question, options and descriptions; `.claude/hooks/ask-question-shape-hook.js` acts on the tool's hard limits (blocks more than 4 options, trims a header over 12 characters) and refuses an option `preview` or a multi-line option `description` (#4498); the rest of the shape is convention.
 
 ## Pre-Checks
 ### Check for Uncommitted Changes

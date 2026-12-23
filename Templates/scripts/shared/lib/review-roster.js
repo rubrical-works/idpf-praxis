@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * @description Multi-issue review aggregator (#3807): renders a `#N <state> (M/T)` progress line as each review result returns, then one closing roster in typed order naming every member's state and reviewer. Pure renderers; no aggregate verdict. A reviewer's raw reply becomes its member only through issue-reviewer-result-schema.json validation (#3806): a failed reply is an error under its issue with no verdict event, never retried; a skipped 2a-ii or 2a-iv write is flagged on its roster line.
  * @checksum sha256:placeholder
  *
@@ -11,6 +11,7 @@
 'use strict';
 
 const { validateResult } = require('./subagent-result.js');
+const { SPAWN_LABEL } = require('./agent-override.js');
 
 /**
  * A member result, as the parent session records it:
@@ -70,13 +71,18 @@ function renderProgress(results, total) {
 
 /**
  * Who reviewed: a dispatched `idpf-issue-reviewer` subagent, or the parent
- * session inline. The dispatch sets no model (#4044), so the agent
- * definition's `model:` line decides it — the label names none (#4047).
- * review-finalize.js writes the same label into the review comment, so the
- * roster and the comment cannot disagree.
+ * session inline. These are the reviewer keys and the labels they stand for.
+ * The fixed dispatched label names no model: the override, the definition or a
+ * forced environment variable decides it, and none is known here (#4047,
+ * #4566). `reviewerLabel` names a dispatched reviewer with the `(model,
+ * effort)` its spawn request was built with (#4560) — the roster through
+ * `memberFromReply`'s `spawnLabel`, the review comment through
+ * review-finalize.js `--spawn-label` — so both read as the spawn description did.
  */
+const REVIEWER_ROLE = 'idpf-issue-reviewer';
+
 const REVIEWER_LABELS = Object.freeze({
-  dispatched: 'idpf-issue-reviewer (definition model)',
+  dispatched: 'idpf-issue-reviewer (model not recorded)',
   inline: 'inline (session model)',
 });
 
@@ -88,11 +94,25 @@ function formatReviewerLabel(reviewer) {
 }
 
 /**
+ * The label a reviewer is named with (#4566): `formatReviewerLabel`, except a
+ * dispatched reviewer given a well-formed `(model, effort)` is `idpf-issue-reviewer
+ * <spawnLabel>`. A malformed or absent label leaves the fixed label; an inline
+ * reviewer never takes one.
+ */
+function reviewerLabel(reviewer, spawnLabel) {
+  const label = formatReviewerLabel(reviewer);
+  return label === REVIEWER_LABELS.dispatched && typeof spawnLabel === 'string' && SPAWN_LABEL.test(spawnLabel)
+    ? `${REVIEWER_ROLE} ${spawnLabel}`
+    : label;
+}
+
+/**
  * `review: <label>`, plus `; resolved inline in N cycle(s)` when a resolve
  * pass followed — a resolved issue names both reviewers.
  */
 function reviewerClause(member) {
-  let clause = `review: ${formatReviewerLabel(member.reviewer) || 'reviewer unknown'}`;
+  const named = reviewerLabel(member.reviewer, member.spawnLabel);
+  let clause = `review: ${named || 'reviewer unknown'}`;
   const cycles = member.resolve && Number.isInteger(member.resolve.cycles) ? member.resolve.cycles : null;
   if (cycles !== null && cycles > 0) clause += `; resolved inline in ${cycles} ${cycles === 1 ? 'cycle' : 'cycles'}`;
   return clause;
@@ -165,7 +185,19 @@ function renderRoster(results, options = {}) {
   ];
 }
 
-const REVIEWER_ROLE = 'idpf-issue-reviewer';
+/**
+ * The label a dispatched request was built with (#4560): `spawnLabels.typed`,
+ * or `.generalPurpose` when the request ran as general-purpose (planned, or a
+ * not-found re-spawn keeping every other field). Resolved at plan time, never
+ * re-read here, so it is the label the request's description carried. Null
+ * without a request or a well-formed label: the roster then names no model.
+ */
+function plannedSpawnLabel(request) {
+  const labels = request && typeof request === 'object' ? request.spawnLabels : null;
+  if (!labels || typeof labels !== 'object') return null;
+  const label = request.subagent_type === 'general-purpose' ? labels.generalPurpose : labels.typed;
+  return typeof label === 'string' && SPAWN_LABEL.test(label) ? label : null;
+}
 
 /** subagent-result.js failure → the reason the roster prints under the issue. */
 function failureReason(validation) {
@@ -195,10 +227,15 @@ function failureReason(validation) {
  * @param {string} [input.agentError]   The Agent call's error, when it crashed
  * @param {string} [input.reviewer]     `dispatched` or `inline` (roster label key)
  * @param {string} [input.root]         Project root for the schema (default: cwd)
- * @returns {object} a roster member
+ * @param {object} [input.request]      The spawn request dispatched for it (issue-reviewer-brief.js),
+ *   as run: a not-found re-spawn's request carries `subagent_type: 'general-purpose'`
+ * @returns {object} a roster member; a dispatched one with its request carries
+ *   `spawnLabel`, the `(model, effort)` that request was built with (#4560)
  */
-function memberFromReply({ issue, text, value, agentError, reviewer, root } = {}) {
+function memberFromReply({ issue, text, value, agentError, reviewer, root, request } = {}) {
   const base = reviewer === undefined ? { issue } : { issue, reviewer };
+  const planned = formatReviewerLabel(reviewer) === REVIEWER_LABELS.dispatched ? plannedSpawnLabel(request) : null;
+  if (planned) base.spawnLabel = planned;
   const validation = validateResult({ role: REVIEWER_ROLE, text, value, agentError, instance: `#${issue}`, root });
   if (!validation.ok) return { ...base, kind: 'error', reason: failureReason(validation) };
   const result = validation.result;
@@ -221,7 +258,8 @@ function memberFromReply({ issue, text, value, agentError, reviewer, root } = {}
 
 /**
  * Collect one member per issue from `dispatch(issue)`, which returns that
- * reviewer's reply `{ text | value | agentError }`. Each issue is dispatched
+ * reviewer's reply `{ text | value | agentError }`, plus the `request` it was
+ * dispatched with for its roster label (#4560). Each issue is dispatched
  * exactly once — a failure, a rate limit included, is reported, never retried —
  * and a throwing dispatch is that issue's crash alone; siblings are unaffected.
  */
@@ -254,6 +292,7 @@ module.exports = {
   WRITE_FLAGS,
   REVIEWER_LABELS,
   formatReviewerLabel,
+  reviewerLabel,
   STATE_WORDS,
   stateOf,
   formatProgressLine,

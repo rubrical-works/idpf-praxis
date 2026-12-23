@@ -94,7 +94,7 @@
         "routes": {
           "type": "object",
           "description": "Which notes each hook route appends, in order. Keys are the hook's route names, not pattern names.",
-          "propertyNames": { "enum": ["workflowTrigger", "review", "work", "done"] },
+          "propertyNames": { "enum": ["workflowTrigger", "review", "work", "addToWork", "done"] },
           "additionalProperties": {
             "type": "array",
             "items": { "type": "string", "pattern": "^[a-z][A-Za-z0-9]*$" },

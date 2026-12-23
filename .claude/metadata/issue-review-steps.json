@@ -13,7 +13,7 @@
     "No Step 2b questions: you have no AskUserQuestion. Solo review mode asks none. Otherwise record the brief's `Step 2b answers` as `userEvaluated` and never re-ask; with none supplied, report the subjective criteria as not evaluated.",
     "No task tools: track these steps with an inline checklist.",
     "The parent owns Steps 1c and 3b (peer announcements), 3a and 4, every `gh pmu move`, any other issue, commits, push and merge.",
-    "Your write surface is your one issue: its body (2a-ii, 2a-iv and 2a-vi, all before finalize), its findings comment and labels through `review-finalize.js`, and the `security-finding` label at 2c-ii.",
+    "Your write surface is your one issue: its title (the 2a-vi `title` repair only), its body (2a-ii, 2a-iv and 2a-vi, all before finalize), its findings comment and labels through `review-finalize.js`, and the `security-finding` label at 2c-ii.",
     "Scratch files are `.tmp-<N>-*` only, where <N> is your issue, and are removed when you finish.",
     "Body writes go through a scratch file: `gh pmu view <N> --body-stdout > .tmp-<N>.md`, edit it, `gh pmu edit <N> -F .tmp-<N>.md`; never an inline body."
   ],
@@ -60,13 +60,12 @@
         "exports": [],
         "reads": [
           ".claude/metadata/review-mode-criteria.json",
-          ".claude/metadata/review-criteria.json",
-          ".claude/metadata/review-extensions.json"
+          ".claude/metadata/review-criteria.json"
         ]
       },
       "inputs": {
         "$ISSUE": "The issue number your brief names.",
-        "flags": "The brief's `Flags:` line, verbatim (`--step-wise` is always there; `--force` when the parent found the review stale)."
+        "flags": "The brief's `Flags:` line, verbatim (`--step-wise` is always there; `--with`, `--without`, `--mode`, `--force` and `--prior-art` when the parent's command was given them; `--force` also when the parent found the review stale). A single-issue parent never passes `--accept`: it runs the resolve pass that flag applies to (#4556)."
       },
       "results": [
         {
@@ -103,9 +102,7 @@
       "helperCalls": {
         "commands": [],
         "exports": [],
-        "reads": [
-          ".claude/metadata/review-criteria.json"
-        ]
+        "reads": []
       },
       "inputs": {
         "criteria": "Every objective criterion in `criteria.common` and `criteria.typeSpecific` from Step 1, with its `autoCheck` as the evaluation guidance.",
@@ -124,6 +121,10 @@
         {
           "when": "a test-coverage criterion",
           "then": "Name each pairing result — source path and test file — in its evidence. When the pairing is not run, or no pairing resolves, state the specific reason (no source path could be inferred, the conventions file is unreadable, no convention matches the path), never an empty or silent result."
+        },
+        {
+          "when": "a re-review (the issue already carries a review comment)",
+          "then": "Each criterion gets its status and evidence as in a first review — never a sentence saying a section is unchanged. Finalize compares with the previous review and counts what passes in both on one line."
         }
       ],
       "ordering": "Before 2a-ii, 2a-iv and 2a-vi, which act on its statuses."
@@ -134,7 +135,8 @@
       "condition": "`context.type` is `bug`, `enhancement` or `story` (never `epic`). Part (a) only when `proposed-solution` or `proposed-fix-described` is `fail` or `warn`; part (b) always.",
       "helperCalls": {
         "commands": [
-          "node .claude/scripts/shared/lib/minimize-byproducts.js <listed paths>"
+          "node .claude/scripts/shared/lib/minimize-byproducts.js <listed paths>",
+          "gh pmu view $ISSUE --body-stdout | node .claude/scripts/shared/lib/review-repair.js files-to-modify <path>… > .tmp-$N.md && gh pmu edit $ISSUE -F .tmp-$N.md"
         ],
         "exports": [],
         "reads": []
@@ -154,7 +156,7 @@
         },
         {
           "when": "(b), always",
-          "then": "Write the list into the body as `**Files to modify:**` on its own line followed by one bullet list of backticked paths — no blank line inside it, never followed by a table. Replace an existing section in place; reviewing an unchanged issue twice produces no body diff. Report `filesToModifyWritten: true`."
+          "then": "Write the list into the body with the `review-repair.js files-to-modify` command, never by hand: it writes the one bullet block the parser reads and replaces an existing section in place, so an unchanged issue gets no body diff. Report `filesToModifyWritten: true`."
         }
       ],
       "ordering": "Before Step 3 finalize: `review-finalize.js` read-modify-writes the body for `**Reviews:** N`, so a body write during or after it silently loses to the later write. Never write the body during or after Step 3."
@@ -165,17 +167,12 @@
       "condition": "`prior-art-checked` evaluated `fail` at 2a (marker absent or `PARTIAL`), or `--prior-art` is in the brief's flags.",
       "helperCalls": {
         "commands": [
-          "node -e \"console.log(JSON.stringify(require('./.claude/scripts/shared/lib/prior-art-marker.js').decideSweep({body:BODY,createdAt:CREATED_AT,reviewSweep:REVIEW_SWEEP})))\"",
-          "node -e \"console.log(JSON.stringify(require('./.claude/scripts/shared/lib/framework-config.js').ensureReviewSweep(process.cwd())))\""
+          "node .claude/scripts/shared/lib/review-conditional-sections.js --section review-issue:2a-iv"
         ],
         "exports": [
           {
             "module": ".claude/scripts/shared/lib/prior-art-marker.js",
-            "name": "decideSweep"
-          },
-          {
-            "module": ".claude/scripts/shared/lib/framework-config.js",
-            "name": "ensureReviewSweep"
+            "name": "decideReviewSweep"
           },
           {
             "module": ".claude/scripts/shared/lib/prior-art-marker.js",
@@ -187,34 +184,24 @@
         ]
       },
       "inputs": {
-        "BODY": "`context.issue.body`. Write it to `.tmp-<N>-body.md` and pass `require('fs').readFileSync('.tmp-<N>-body.md', 'utf8')`, never an inline copy.",
-        "CREATED_AT": "`context.issue.createdAt`, never a hand-entered date.",
-        "REVIEW_SWEEP": "The `mode` the `ensureReviewSweep` command returns — run it first."
+        "priorArtSweep": "`context.priorArtSweep` from Step 1: the preamble's verdict, made after it materialized `reviewSweep`; never re-derive it."
       },
       "results": [
         {
-          "when": "status `pass`",
-          "then": "No sweep, no body write."
+          "when": "always",
+          "then": "Relay the verdict's `warning`."
         },
         {
-          "when": "status `fail`",
+          "when": "`sweep` true (status `fail`)",
           "then": "Run the sweep (`sweep` below)."
         },
         {
-          "when": "status `recommend`",
-          "then": "No sweep, no write. Report ⊘ with the `formatSweepAdvisory()` text as evidence — not `fail`, not `warn`; no effect on the recommendation."
+          "when": "`sweep` false",
+          "then": "No sweep, no body write; a `recommend` ⊘ never lowers the recommendation, and `configMissing` never fails the review."
         },
         {
-          "when": "status `skip`",
-          "then": "No sweep, no write. Report ⊘, not `fail`."
-        },
-        {
-          "when": "status `not-applicable`",
-          "then": "No sweep. With a `CREATED_AT_UNAVAILABLE` warning, say so in the criterion rather than a bare `not-applicable`."
-        },
-        {
-          "when": "`.claude/metadata/prior-art-sweep.json` missing or unreadable",
-          "then": "Report the criterion, warn, skip the sweep; do not fail the review."
+          "when": "no sweep runs",
+          "then": "Report `prior-art-checked` with the verdict's `findingStatus` and its `evidence` verbatim."
         }
       ],
       "ordering": "Before Step 3 finalize: `review-finalize.js` read-modify-writes the body for `**Reviews:** N`, so a body write during or after it silently loses to the later write. Never write the body during or after Step 3.",
@@ -223,7 +210,7 @@
         "results": [
           {
             "when": "`--prior-art` passed",
-            "then": "`decideFlagSweep({ reviewSweep })` decides, not the status: mode `off` → no sweep, no write, report ⊘ with its `message` verbatim and continue; any other mode → sweep, even over a complete marker, an exempt `createdAt` or a type with no `prior-art-checked` criterion (report that as a standalone **Prior Art:** observation, never an invented criterion)."
+            "then": "`decideFlagSweep({ reviewSweep })`, with `context.priorArtSweep.mode` as `reviewSweep`, decides, not the status: mode `off` → no sweep, no write, report ⊘ with its `message` verbatim and continue; any other mode → sweep, even over a complete marker, an exempt `createdAt` or a type with no `prior-art-checked` criterion (report that as a standalone **Prior Art:** observation, never an invented criterion)."
           },
           {
             "when": "sweeping",
@@ -236,9 +223,13 @@
           {
             "when": "prior art duplicates the issue's scope",
             "then": "A blocking concern: `Needs revision` or stronger at 2d."
+          },
+          {
+            "when": "after a sweep",
+            "then": "Set findings `priorArtVerdict` to the sweep's verdict (`already-shipped`, `found-but-warranted` or `none-found`) and report `prior-art-checked`, where the type has it, over the swept body, never the pre-sweep `findingStatus`: `pass` over a complete section, `fail` over a `PARTIAL` one or on `already-shipped`. Finalize records it as passing over a complete section unless the verdict is `already-shipped`."
           }
         ],
-        "procedure": "{frameworkPath}/Reference/review-execution-conditional.md § Step 2a-iv — Read that section only when sweeping and a detail above is not enough.",
+        "procedure": "{frameworkPath}/Reference/review-execution-conditional.md § Step 2a-iv — load that section only when sweeping and a detail above is not enough, with `node .claude/scripts/shared/lib/review-conditional-sections.js --section review-issue:2a-iv`.",
         "helperCalls": {
           "commands": [
             "node -e \"console.log(JSON.stringify(require('./.claude/scripts/shared/lib/prior-art-marker.js').decideFlagSweep({reviewSweep:REVIEW_SWEEP})))\""
@@ -247,6 +238,10 @@
             {
               "module": ".claude/scripts/shared/lib/prior-art-marker.js",
               "name": "decideFlagSweep"
+            },
+            {
+              "module": ".claude/scripts/shared/lib/prior-art-marker.js",
+              "name": "decideReviewSweep"
             },
             {
               "module": ".claude/scripts/shared/lib/prior-art-marker.js",
@@ -272,7 +267,9 @@
       "title": "Repairs (#3544)",
       "condition": "Always, after 2a, 2a-ii and 2a-iv, for every `warn` or `fail` finding.",
       "helperCalls": {
-        "commands": [],
+        "commands": [
+          "node .claude/scripts/shared/lib/review-repair.js title $N < .tmp-$N-title.txt"
+        ],
         "exports": [
           {
             "module": ".claude/scripts/shared/lib/review-repair.js",
@@ -289,14 +286,13 @@
             "name": "classifyRepair"
           }
         ],
-        "reads": [
-          ".claude/metadata/review-repairs.json"
-        ]
+        "reads": []
       },
       "inputs": {
         "finding": "`{ id, status, fix, files }` — the criterion id and status, and the concrete fix when you can state one.",
         "ctx": "`{ type: context.type, mode: <review mode from the brief>, body: <current issue body>, root: <project root> }`. `body` is required: the deployment-impact derivation is the fix.",
-        "testAc": "For a `test-ac` repair: the `files` `classifyRepair` returned and the AC text."
+        "testAc": "For a `test-ac` repair: the `files` `classifyRepair` returned and the AC text.",
+        "title": "For a `title` repair (`title-clear`): the finding's `fix` is the new title alone, without its type prefix, written to `.tmp-<N>-title.txt`."
       },
       "results": [
         {
@@ -312,12 +308,20 @@
           "then": "Call `applyDeploymentImpactRepair` — with Pass 2's `replaceDeploymentImpact`, the only writers of the `**Deployment Impact:**` line; write the returned `body`, record the returned `repair`."
         },
         {
+          "when": "repairable, kind `title`",
+          "then": "Run the `review-repair.js title` command, with or without `--accept`: it renames the issue and keeps the type prefix, never `gh issue edit --title` by hand. Record the printed `repair` in the findings `repairs` array and set the findings `title` to the printed `title`."
+        },
+        {
           "when": "a helper returns `applied: false`",
           "then": "Write nothing, report its `reason`, and leave the finding."
         },
         {
           "when": "after the repairs",
           "then": "Re-check `references-valid` and `acVerdicts` on the repaired body: a repair they flag stays a finding, never `✅ repaired`. Never write a repair by hand."
+        },
+        {
+          "when": "reporting a repaired criterion",
+          "then": "Finalize records every criterion listed in `repairs` as passing, so list only a repair that was written and passed the re-check."
         }
       ],
       "ordering": "Before Step 3 finalize: `review-finalize.js` read-modify-writes the body for `**Reviews:** N`, so a body write during or after it silently loses to the later write. Never write the body during or after Step 3."
@@ -379,9 +383,7 @@
       "helperCalls": {
         "commands": [],
         "exports": [],
-        "reads": [
-          ".claude/metadata/review-criteria.json"
-        ]
+        "reads": []
       },
       "inputs": {
         "findings": "Every status from 2a–2c-ii, after the 2a-vi repairs."
@@ -424,6 +426,10 @@
           "then": "Take `labelAssigned` (`reviewed`, `pending` or `null`) and the `**Reviews:** N` it wrote verbatim; remove `.tmp-<N>-findings.json` and every other `.tmp-<N>-*` file; return your result."
         },
         {
+          "when": "finalize reports `minimizeErrors`",
+          "then": "An earlier review comment was not minimized as outdated. Name each message in your result; the review itself is recorded and `labelAssigned` stands."
+        },
+        {
           "when": "finalize fails",
           "then": "Return `outcome: \"error\"` with its message verbatim; never a guessed recommendation."
         }
@@ -435,7 +441,7 @@
     {
       "id": "1d",
       "title": "Load Conditional Sections (#3009)",
-      "reason": "Loads the conditional file for an epic, a test-plan/PRD label or a multi-issue run, none of which reaches you. The one body you can need, the 2a-iv sweep, is named in that step's `sweep` entry."
+      "reason": "Loads the conditional sections for an epic, a test-plan/PRD label, `--accept` or a multi-issue run, none of which reaches you. The one body you can need, the 2a-iv sweep, is named in that step's `sweep` entry."
     },
     {
       "id": "1c",

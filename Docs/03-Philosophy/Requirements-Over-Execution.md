@@ -58,10 +58,10 @@ The interesting observation is that these approaches aren't competing — they'r
 | Ideation → Proposal | `/proposal`, `/review-proposal` | (manual) |
 | Proposal → Requirements | `/create-prd`, `/review-prd` | (manual) |
 | Requirements → Stories | `/create-backlog`, `/review-issue` | (manual) |
-| Story → Code → Review | `/work`, `/done` (manual orchestration) | Automated agent pipeline |
+| Story → Code → Review | `/work` (an agent per story; an epic runs without a pause between stories), `/done` (user-triggered) | Automated agent pipeline |
 | Quality gates | Per-command STOP boundaries | Automated quality gate skills |
 
-The gap in each system is where the other is strongest. IDPF produces vetted stories but orchestrates execution manually. Execution systems automate execution brilliantly but assume the stories are already vetted.
+The gap in each system is where the other is strongest. IDPF produces vetted stories and executes one epic at a time, with the user closing each result. Execution systems automate execution brilliantly but assume the stories are already vetted.
 
 A combined pipeline would look like:
 
@@ -96,7 +96,7 @@ File-based checkpoints (a technique borrowed from execution-focused systems) hav
 
 ### 2. Execution orchestration is lower priority than upstream resilience
 
-Automating the `/work` → `/done` → next story cycle is valuable but secondary. By the time execution starts, the hard work — getting the requirements right — is done. The remaining manual steps are lightweight and benefit from human oversight.
+Automating the `/work` → `/done` → next story cycle is valuable but secondary. `/work` on an epic now covers the implementation half: it works every story with no pause between them and STOPs at the end, while `/done` stays with the user. By the time execution starts, the hard work — getting the requirements right — is done. The remaining manual steps are lightweight and benefit from human oversight.
 
 The higher-priority investment is making the upstream pipeline resilient: checkpoint persistence, context isolation for long-running PRD sessions, and crash recovery for multi-story backlog creation.
 

@@ -27,10 +27,7 @@
       ],
       "type": "objective",
       "autoCheck": "Verify title is specific (>3 words), contains actionable context, not generic like 'Fix bug' or 'Update code'",
-      "description": "Issue title is clear and descriptive",
-      "alwaysAsk": {
-        "reason": "A change here rewords the title, the name the user and the board know the issue by."
-      }
+      "description": "Issue title is clear and descriptive"
     },
     "description-sufficient": {
       "name": "Description sufficient?",

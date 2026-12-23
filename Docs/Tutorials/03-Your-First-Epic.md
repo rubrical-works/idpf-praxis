@@ -1,8 +1,8 @@
 # Tutorial 3: Your First Epic
 
 **Level:** Intermediate — you have the single-issue loop down, now group work into an epic
-**Time:** ~60 minutes (most of it `/work --nonstop` chewing through both stories)
-**Outcome:** A two-story epic, reviewed, branched, autonomously implemented end-to-end with `/work --nonstop`, smoke-tested, and closed in one go via `/done`.
+**Time:** ~60 minutes (most of it `/work` chewing through both stories)
+**Outcome:** A two-story epic, reviewed, branched, autonomously implemented end-to-end with one `/work` run, smoke-tested, and closed in one go via `/done`.
 
 ---
 
@@ -47,11 +47,11 @@ The flow you will run:
 | 1 | `/add-story` (×2) | First call creates the epic *and* the first story; second call adds another story to the existing epic |
 | 2 | `/review-issue {epic#}` | Reviews the epic body and recursively reviews each sub-issue |
 | 3 | `/assign-branch {epic#}` | Attaches the epic and all its sub-issues to the current branch in one go |
-| 4 | `/work {epic#} --nonstop` | Processes every sub-issue end-to-end with TDD, **no STOP between stories** |
+| 4 | `/work {epic#}` | Processes every sub-issue end-to-end with TDD, **no STOP between stories** |
 | 5 | Smoke-test | Confirm both new endpoints respond and the log line appears |
 | 6 | `/done {epic#}` | Closes every sub-issue and the epic in one batch, pushes once |
 
-The big new thing in this tutorial is `/work --nonstop`. In Tutorial 2 every command stopped and waited. Here, **only the boundary commands stop** — `/work` plows through both stories without asking. You watch.
+The big new thing in this tutorial is `/work` on an epic. In Tutorial 2 every command stopped and waited. Here, **only the boundary commands stop** — `/work` plows through both stories without asking and stops once, at the end. You watch.
 
 ---
 
@@ -184,22 +184,25 @@ When you assign an **epic** to a branch, `/assign-branch` attaches the epic and 
 
 ---
 
-## Step 5: Work the Epic — `/work {epic#} --nonstop`
+## Step 5: Work the Epic — `/work {epic#}`
 
 This is the new shape. In Tutorial 2 you ran `/work #1` and it processed one issue. Here you run:
 
 ```
-/work 3 --nonstop
+/work 3
 ```
 
-`/work` sees the `epic` label on #3 and enters **autonomous epic processing mode**. With `--nonstop`:
+`/work` sees the `epic` label on #3 and works every remaining sub-issue in this one run. This is the only way `/work` runs — there is no flag to pick a mode:
 
-- Sub-issues are processed in ascending numeric order (`#4` before `#5`).
-- For each sub-issue: move to In Progress → run the full TDD cycle for every AC (RED → GREEN → REFACTOR with the `tdd-process` checklist enforced, exactly as in Tutorial 2) → run the full test suite → move to In Review.
-- **No STOP between sub-issues.** When `#4` reaches In Review, Claude immediately starts `#5`.
+- Sub-issues are ordered by their `**Depends on:**` lines, otherwise in ascending numeric order (`#4` before `#5`).
+- Each sub-issue is implemented by its own implementer agent in its own worktree, which the framework creates from the tip of your branch and removes afterward. The main session keeps the gates, the board moves and the STOP.
+- Sub-issues run at the same time only when they cannot collide: their declared `**Files to modify:**` do not overlap and what they depend on has merged back. These two stories most likely both declare the Express app setup file, so Story 2 waits for Story 1 to merge back. How many agents may run at once is sized from your machine; `--agents N` sets it yourself (`/work 3 --agents 1` works one sub-issue at a time).
+- For each sub-issue: move to In Progress → run the full TDD cycle for every AC (RED → GREEN → REFACTOR with the `tdd-process` checklist enforced, exactly as in Tutorial 2) → merge back onto your branch through a review gate that reads the diff → move to In Review.
+- **No STOP between sub-issues.** When `#4` reaches In Review, `#5` starts without asking.
 - Commits are still scoped — one commit per AC deliverable, message `Refs #4 — ...` or `Refs #5 — ...`.
 - **The push is deferred** until `/done`. Commits land in your local branch only during `/work`.
 - Per-sub-issue progress reports appear: `Sub-issue #4: Add /api/version endpoint → In Review (1/2 processed)`.
+- The full test suite runs once, after the last sub-issue merges back.
 
 When both sub-issues are in In Review, `/work` evaluates the **epic's own** acceptance criteria and moves the epic to In Review. Then it STOPs:
 
@@ -211,11 +214,13 @@ Nonstop Processing Complete
 Say "done" or run /done #3 to close the epic and all sub-issues.
 ```
 
-Expect this to take 20–40 minutes, mostly during the GREEN phases. You can step away. If anything fails — a test does not pass for the right reason, an AC cannot be satisfied, `gh pmu` errors out — `/work --nonstop` halts immediately, reports which sub-issue and AC, and tells you the resume command. Address the failure, then re-run `/work 3 --nonstop`; it skips sub-issues already in In Review.
+Expect this to take 20–40 minutes, mostly during the GREEN phases. You can step away. A failing test gets a bounded number of automatic fix attempts first. If something still fails — a test does not pass for the right reason, an AC cannot be satisfied, `gh pmu` errors out twice — `/work` halts, reports which sub-issue and AC, keeps every worktree, and tells you the resume command. Address the failure, then re-run `/work 3`; it skips sub-issues already in In Review.
 
-### What `--nonstop` is *not* for
+### When you want a checkpoint between stories
 
-`--nonstop` is convenience for an epic whose stories are well-specified and unlikely to surprise you. The first time you run an epic — when you do not know yet whether the stories' ACs were too sparse — drop the flag. Plain `/work 3` STOPs between sub-issues and lets you sanity-check each one before continuing. Once you have run a few epics, `--nonstop` is the default.
+An epic run never stops between sub-issues. The first time you run an epic — when you do not know yet whether the stories' ACs were too sparse — work the stories one at a time instead: `/work 4`, check the result, then `/work 5`. Each single-issue run STOPs when its story reaches In Review. Once you have run a few epics, `/work {epic#}` is the usual shape.
+
+(Older guides passed `--nonstop` here. That flag is removed: `/work` accepts it, prints one line saying it is no longer needed, and runs as if it were absent.)
 
 ---
 
@@ -301,7 +306,7 @@ You drove a multi-issue epic through the IDPF pipeline:
 2. **A second `/add-story` call** added a second story to the existing epic
 3. `/review-issue` validated the epic and **recursed into both sub-issues**
 4. `/assign-branch` attached the epic plus all its sub-issues to your existing branch in one batch
-5. `/work {epic#} --nonstop` autonomously processed every sub-issue end-to-end with TDD — no STOP between stories
+5. `/work {epic#}` autonomously processed every sub-issue end-to-end with TDD — no STOP between stories
 6. You smoke-tested both new endpoints
 7. `/done {epic#}` closed every sub-issue and the epic in one batch, pushed once
 
@@ -321,15 +326,15 @@ For a learning project this size, `/add-story` is the right tool. For real produ
 
 ---
 
-## When to Drop `--nonstop`
+## When to Work the Stories One at a Time
 
-`--nonstop` saves you the keystrokes between sub-issues but it also defers your sanity-checking until the end. Drop the flag when:
+An epic run saves you the keystrokes between sub-issues but it also defers your sanity-checking until the end. Run `/work` on each story instead of the epic when:
 
 - The stories' ACs are vague or you suspect they will need adjustment mid-flight
 - You are testing a new pattern in your codebase and want to see it land before more stories build on it
 - Failure on Story 1 would change how you write Story 2
 
-Plain `/work {epic#}` (no `--nonstop`) STOPs between sub-issues and waits for you to say *"continue"*. Same epic completion, more checkpoints.
+`/work {story#}` STOPs when that story reaches In Review; run the next one when you are satisfied. Once every story is In Review, `/done {epic#}` closes them and the epic as in Step 7. Same epic completion, more checkpoints.
 
 ---
 

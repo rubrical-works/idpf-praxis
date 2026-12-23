@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * @description Poll GitHub Actions workflow status with adaptive timeout. Monitors workflow runs
  * by commit SHA with 15-second polling intervals and 5-minute default timeout. Detects running/queued
  * jobs and extends timeout by 30s increments up to a 15-minute hard cap; a caller may set its own step and
@@ -767,7 +767,8 @@ function withRetries(data, retries) {
  * - continue — a retry was made, or the run finished on its own while it was
  *   being made: the next poll takes the verdict.
  * - exit FAILURE (data with no status) — a failed job stops the retry, before
- *   it or while the cancel settled.
+ *   it or while the cancel settled, or a run already re-run holds one (#4458,
+ *   the prior retry attached).
  * - exit JOB_STUCK (`job_stuck`) — the retry failed, or a job is stuck again
  *   in a run already retried.
  *
@@ -788,7 +789,7 @@ async function handleStuckJob(stuck, { target, retries, deadline, retryDeps }) {
             `CI workflow failed: ${failing.map(f => `${f.job} (${f.conclusion})`).join(', ')} in run ${stuck.runId}; job ${stuck.job.name} ${describeCondition(stuck.condition)}, and the run was ${what}, as a re-run would repeat the failed job.`,
             { runId: stuck.runId, conclusion: failing[0].conclusion, branch: target.headBranch, sha: target.headSha, failing, stuck: { job: stuck.job, condition: stuck.condition, waitedMs: stuck.waitedMs }, retry: retry || null });
     };
-    if (!prior && stuck.failed.length) return failedBeforeRetry(stuck.failed, 'not retried');
+    if (stuck.failed.length) return failedBeforeRetry(stuck.failed, prior ? 'not retried again' : 'not retried', prior);
     // With the --max-total budget spent, no retry starts: the cap decides.
     if (!prior && Date.now() >= deadline) return null;
     let retry = prior;

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * @description File bug and enhancement issues on the local board — one entry
  * or a batch — with the standard template (#3049). The single creation path
  * for `/bug`, `/enhancement` and `/code-review` Step 8.
@@ -25,9 +25,14 @@
  *     membership: the priority must be on the board's scale
  *     (`lib/priority-scale.js`, `.gh-pmu.json` `fields.priority.values`).
  *   - The AC feasibility gates (`verificationGate`, `phaseFeasibility`) are
- *     judgments over prose. Each result names the ones the caller did NOT
- *     declare applied, so a batch path that skipped them says so instead of
- *     looking identical to `/bug`.
+ *     judgments over prose, so this script never applies them. A CLI run
+ *     requires each entry to declare both in `gatesApplied` (#4587): an entry
+ *     that does not is refused, unless the run passes
+ *     `--gates-skipped "<reason>"`, which files and records the reason in each
+ *     result. `fileIssues()` called in-process requires no declaration. Each
+ *     result names the gates not declared, and carries `gateHints` per
+ *     acceptance criterion: a scan for the gates' `triggerPhrases`, read from
+ *     ac-feasibility-prompts.json at run time and never restated here.
  *
  * THE FILING QUEUE. `/code-review` enqueues approved findings in
  * `.code-review-manifest.json` `filingQueue` BEFORE filing, and the manifest is
@@ -45,6 +50,8 @@
  *   node file-issue.js --manifest <path>                       file every unfiled queue entry
  *   node file-issue.js --manifest <path> --list                report the unfiled entries
  *   node file-issue.js --schema
+ *
+ * The three forms that file or render take `--gates-skipped "<reason>"`.
  *
  * Output: JSON envelope on stdout. Exit 0 when every entry filed, 1 otherwise.
  * Node built-ins and `gh` only, per `04-deployment-awareness.md`.
@@ -82,7 +89,7 @@ const ENVELOPE_SCHEMA = {
   filed: 'number — new issues created',
   updated: 'number — confirmed duplicates that commented on (and possibly edited) an existing issue instead (#3516)',
   failed: 'number',
-  results: '[{index, id?, type, title, ok, number|null, url|null, priority, gatesNotApplied: string[], action?: "updated", bodyUpdated?: boolean, error?, warning?}]',
+  results: '[{index, id?, type, title, ok, number|null, url|null, priority, gatesNotApplied: string[], gatesSkipped?: string, gateHints: [{criterion, hints: [{gate, phrase}]}], gateHintsNote, gateHintsError?, action?: "updated", bodyUpdated?: boolean, error?, warning?}]',
   checkDuplicates: '--check-duplicates: {ok, searchError?, searched?, results: [{index, title, classification: new|duplicate|related|unchecked, match: number|null, similarity?, reasons: string[]}]}',
 };
 
@@ -92,9 +99,14 @@ function text(v) {
   return typeof v === 'string' && v.trim() !== '' ? v.trim() : TBD;
 }
 
+/** The non-blank criteria of a supplied list, trimmed. */
+function criteriaOf(list) {
+  return Array.isArray(list) ? list.filter((s) => typeof s === 'string' && s.trim()).map((s) => s.trim()) : [];
+}
+
 function acLines(list) {
-  const items = Array.isArray(list) ? list.filter((s) => typeof s === 'string' && s.trim()) : [];
-  return items.length ? items.map((s) => `- [ ] ${s.trim()}`).join('\n') : `- [ ] ${TBD}`;
+  const items = criteriaOf(list);
+  return items.length ? items.map((s) => `- [ ] ${s}`).join('\n') : `- [ ] ${TBD}`;
 }
 
 function scopeLines(f) {
@@ -205,6 +217,56 @@ function validateEntry(entry, board = boardScale(process.cwd())) {
 function gatesNotApplied(entry) {
   const applied = Array.isArray(entry && entry.gatesApplied) ? entry.gatesApplied : [];
   return JUDGED_GATES.filter((g) => !applied.includes(g));
+}
+
+/** The refusal for an entry that does not declare every judged gate, or null (#4587). */
+function gatesRefusal(entry) {
+  if (gatesNotApplied(entry).length === 0) return null;
+  return `gatesApplied must name both judged gates (${JUDGED_GATES.join(', ')}): apply them and declare them, `
+    + 'or file anyway with --gates-skipped "<reason>"';
+}
+
+// ─── Gate hints (#4587) ─────────────────────────────────────
+
+/**
+ * Every judged gate's trigger phrases, from the project's
+ * ac-feasibility-prompts.json. NEVER THROWS: a file that cannot be used is
+ * reported in each result, and never stops a filing.
+ * @returns {{matchers: Array<{gate: string, phrase: string, pattern: RegExp}>}|{error: string}}
+ */
+function readGateMatchers(projectDir) {
+  try {
+    const file = path.join(projectDir, '.claude', 'metadata', 'ac-feasibility-prompts.json');
+    const prompts = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return {
+      matchers: JUDGED_GATES.flatMap((gate) => prompts[gate].triggerPhrases.map((phrase) => ({
+        gate,
+        phrase,
+        // Bounded on the left only: a phrase never starts inside a word.
+        pattern: new RegExp(`(?<![A-Za-z0-9])${phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i'),
+      }))),
+    };
+  } catch (err) {
+    return { error: `ac-feasibility-prompts.json could not be read: ${firstLine(err)}` };
+  }
+}
+
+/** Said beside every `gateHints`, so an empty list is never read as a gate passed. */
+const GATE_HINTS_NOTE = 'gateHints are a heuristic trigger-phrase scan: this script made no gate judgment, '
+  + 'and a criterion with no hint has not passed either gate.';
+
+/** One `{criterion, hints}` per criterion the entry writes to an issue. */
+function gateHintFields(entry, gates) {
+  if (gates.error) return { gateHints: [], gateHintsNote: GATE_HINTS_NOTE, gateHintsError: gates.error };
+  // A confirmed duplicate writes only its additions, never `fields`.
+  const written = entry && entry.duplicateOf !== undefined ? entry.duplicateOf : entry && entry.fields;
+  return {
+    gateHintsNote: GATE_HINTS_NOTE,
+    gateHints: criteriaOf(written && written.acceptanceCriteria).map((criterion) => ({
+      criterion,
+      hints: gates.matchers.filter((m) => m.pattern.test(criterion)).map(({ gate, phrase }) => ({ gate, phrase })),
+    })),
+  };
 }
 
 function parseCreated(raw) {
@@ -407,8 +469,10 @@ function fileOne(entry, index, d, prior) {
     url: null,
     priority: entry && entry.priority,
     gatesNotApplied: gatesNotApplied(entry),
+    ...(d.gatesSkipped ? { gatesSkipped: d.gatesSkipped } : {}),
+    ...gateHintFields(entry, d.gates),
   };
-  const problem = validateEntry(entry, d.board);
+  const problem = validateEntry(entry, d.board) || (d.requireGates && !d.gatesSkipped ? gatesRefusal(entry) : null);
   if (problem) return { ...result, error: problem };
   if (entry.duplicateOf !== undefined) return updateOne(entry, result, d, prior);
 
@@ -429,14 +493,19 @@ function fileOne(entry, index, d, prior) {
 
 function withDefaults(d) {
   const x = d || {};
+  // Where .gh-pmu.json (#4342) and the gate prompts (#4587) are read. Not
+  // `cwd`, which is only where the body files go: a caller may keep those in a
+  // scratch directory.
+  const projectDir = x.projectDir || process.cwd();
   return {
     cwd: x.cwd || process.cwd(),
-    // Where .gh-pmu.json is read (#4342). Not `cwd`, which is only where the
-    // body files go: a caller may keep those in a scratch directory.
-    board: boardScale(x.projectDir || process.cwd()),
+    board: boardScale(projectDir),
+    gates: readGateMatchers(projectDir),
     runGh: typeof x.runGh === 'function' ? x.runGh : defaultRunGh,
     writeFile: x.writeFile || ((p, body) => fs.writeFileSync(p, body, 'utf-8')),
     removeFile: x.removeFile || ((p) => fs.unlinkSync(p)),
+    requireGates: x.requireGates === true,
+    gatesSkipped: x.gatesSkipped || null,
     randomSuffix: x.randomSuffix || (() => crypto.randomBytes(4).toString('hex')),
   };
 }
@@ -526,7 +595,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--schema' || a === '--list') out[a.slice(2)] = true;
-    else if (['--input', '--manifest', '--enqueue', '--render-to', '--check-duplicates'].includes(a) && i + 1 < argv.length) {
+    else if (['--input', '--manifest', '--enqueue', '--render-to', '--check-duplicates', '--gates-skipped'].includes(a) && i + 1 < argv.length) {
       out[a.slice(2)] = argv[++i];
     }
   }
@@ -539,6 +608,13 @@ function readJson(p) {
 
 function main(argv, deps) {
   const args = parseArgs(argv);
+  // #4587: the gate declaration is a CLI contract — every filing path below
+  // carries it, and the override must state why.
+  const reason = String(args['gates-skipped'] || '').trim();
+  if (argv.includes('--gates-skipped') && (!reason || reason.startsWith('--'))) {
+    return { code: 1, out: { ok: false, error: '--gates-skipped requires a reason: --gates-skipped "<reason>"' } };
+  }
+  const gated = { ...deps, requireGates: true, gatesSkipped: reason || null };
   if (args.schema) return { code: 0, out: ENVELOPE_SCHEMA };
   if (args['check-duplicates']) {
     // #3516: classify approved entries against open bugs and enhancements.
@@ -560,23 +636,32 @@ function main(argv, deps) {
     return { code: 0, out: { ok: true, unfiled: items.map((q) => ({ id: q.id, status: q.status, title: q.entry && q.entry.title, error: q.error })) } };
   }
   if (args.manifest) {
-    const r = fileQueue(args.manifest, deps);
+    const r = fileQueue(args.manifest, gated);
     return { code: r.ok ? 0 : 1, out: r };
   }
   if (args.input && args['render-to']) {
     // The --target companion path: same template, but file-companion-issue.js
     // does the filing, because the local board must not be touched.
     const entry = readJson(args.input);
-    const problem = Array.isArray(entry) ? '--render-to takes one entry, not a batch' : validateEntry(entry);
+    const problem = Array.isArray(entry) ? '--render-to takes one entry, not a batch' : validateEntry(entry) || (reason ? null : gatesRefusal(entry));
     if (problem) return { code: 1, out: { ok: false, error: problem } };
     fs.writeFileSync(args['render-to'], renderBody(entry), 'utf-8');
-    return { code: 0, out: { ok: true, rendered: args['render-to'], gatesNotApplied: gatesNotApplied(entry) } };
+    return {
+      code: 0,
+      out: {
+        ok: true,
+        rendered: args['render-to'],
+        gatesNotApplied: gatesNotApplied(entry),
+        ...(reason ? { gatesSkipped: reason } : {}),
+        ...gateHintFields(entry, withDefaults(deps).gates),
+      },
+    };
   }
   if (args.input) {
-    const r = fileIssues(readJson(args.input), deps);
+    const r = fileIssues(readJson(args.input), gated);
     return { code: r.ok ? 0 : 1, out: r };
   }
-  return { code: 1, out: { ok: false, error: 'Usage: file-issue.js --input <json> [--render-to <md>] | --manifest <path> [--enqueue <json> | --list] | --check-duplicates <json> [--manifest <path>] | --schema' } };
+  return { code: 1, out: { ok: false, error: 'Usage: file-issue.js --input <json> [--render-to <md>] [--gates-skipped <reason>] | --manifest <path> [--enqueue <json> | --list | --gates-skipped <reason>] | --check-duplicates <json> [--manifest <path>] | --schema' } };
 }
 
 if (require.main === module) {

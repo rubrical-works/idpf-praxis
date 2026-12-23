@@ -37,8 +37,7 @@
       "phase2": {
         "file": ".claude/scripts/shared/lib/work-task-definitions.json",
         "trackerTypes": ["epic", "branch"],
-        "trackerOmitScopes": ["per-sub-issue"],
-        "trackerOmitScopesUnlessFlag": { "flag": "--nonstop", "scopes": ["per-sub-issue-unless-nonstop"] }
+        "trackerOmitScopes": ["per-sub-issue"]
       }
     },
     "/done": {

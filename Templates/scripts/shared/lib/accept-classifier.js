@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * @description Sort a review's Pass 2 findings for --accept (#3879): each needsUserInput finding is `accept` (applied through the Accept-suggestion path) or `hold` (asked through AskUserQuestion), with the reason. Shared by /review-issue Step 3c and /resolve-review Pass 2, so the two cannot disagree about which findings are held.
  * @checksum sha256:placeholder
  *
@@ -9,14 +9,17 @@
  * Do not modify directly — changes will be overwritten on hub update.
  *
  * Precedence, first match wins:
- *   1. metadata  — the criterion carries `alwaysAsk: { reason }` in
+ *   1. ac-verdict — an acceptance-criterion verdict finding (#4614). Accepting
+ *                  it rewrites a criterion, which changes what the issue commits
+ *                  to deliver. Always held; no judgment can accept it.
+ *   2. metadata  — the criterion carries `alwaysAsk: { reason }` in
  *                  review-criteria.json (its type) or review-mode-criteria.json.
  *                  Always held; no judgment can accept it.
- *   2. runtime   — the suggestion asserts runtime behavior that was not run.
+ *   3. runtime   — the suggestion asserts runtime behavior that was not run.
  *                  Held, never accepted as unverified.
- *   3. judgment  — the caller holds it and states why. A hold with no reason
+ *   4. judgment  — the caller holds it and states why. A hold with no reason
  *                  is rejected (`HOLD_WITHOUT_REASON`), never treated as one.
- *   4. default   — accepted.
+ *   5. default   — accepted.
  * Unreadable criteria metadata holds every finding: a policy that cannot be
  * read must not turn into "accept everything".
  */
@@ -25,6 +28,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { AC_VERDICT_ID_PATTERN } = require('./review-format.js');
 
 const TYPE_FILE = '.claude/metadata/review-criteria.json';
 const MODE_FILE = '.claude/metadata/review-mode-criteria.json';
@@ -88,7 +92,9 @@ function classifyAccept({ findings, judgments, runtime, type, root = process.cwd
     const decide = (decision, source, reason) => decisions.push({ id, criterion, decision, source, reason });
     const judged = judgments[id];
     const run = runtime[id];
-    if (error) {
+    if (AC_VERDICT_ID_PATTERN.test(id)) {
+      decide('hold', 'ac-verdict', 'accepting it rewrites an acceptance criterion, which changes what the issue commits to deliver');
+    } else if (error) {
       decide('hold', 'metadata-unreadable', `the always-ask metadata could not be read (${error}), so nothing is accepted without asking`);
     } else if (index.has(id)) {
       decide('hold', 'metadata', index.get(id));

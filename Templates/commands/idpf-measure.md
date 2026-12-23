@@ -1,5 +1,5 @@
 ---
-version: "v0.131.0"
+version: "v0.132.0"
 description: Instrument an IDPF command run and report where its time went.
 argument-hint: "--start | --stop | --report | --reset | --schema [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -18,7 +18,7 @@ Exactly one mode per invocation.
 |----------|-----------|
 | `--start` | Arm collection: calibrate the spawn cost, reset the log, write the marker, wire the tap |
 | `--stop` | Disarm — remove the marker, remove the wiring — and print the report |
-| `--report` | Print the report **without** disarming, so a long `--nonstop` run can be inspected mid-flight |
+| `--report` | Print the report **without** disarming, so a long `/work` run can be inspected mid-flight |
 | `--reset` | Clear the event log **without** disarming: the marker, its calibrated `spawnMs` and `startedAt`, and the wiring are untouched. Reports how many events were discarded and the span they covered |
 | `--schema` | Print the envelope reference and exit, mutating nothing |
 | `--help` | Open this command's docs page. Takes precedence over every other argument and performs no action. |
@@ -52,7 +52,7 @@ The tap is wired through `.claude/settings.local.json`, which has no per-session
 The report names each excluded session and its call count, so a filtered report never reads like one with no peer present. Records with no session id (logged before attribution) are an **unattributed** group, excluded — never folded into the active session's totals.
 **Every session still pays the per-call spawn** whether or not its records are reported — inherent to project-scoped wiring.
 ## Timelines: the main thread and each agent (#3914)
-**Session filtering is not enough when agents run.** A spawned agent's calls carry its parent's `session_id`, so they land among the main thread's records; with agents running at once, the record after a main-thread call is often an agent's, and that gap is nobody's generation time — #2798 one level down. `/work --concurrent` and the review gates spawn agents routinely.
+**Session filtering is not enough when agents run.** A spawned agent's calls carry its parent's `session_id`, so they land among the main thread's records; with agents running at once, the record after a main-thread call is often an agent's, and that gap is nobody's generation time — #2798 one level down. `/work` and the review gates spawn agents routinely.
 **The tap records which timeline made each call.** A live `PostToolUse` dump showed `agent_id`/`agent_type` on calls inside an agent and neither on main-thread calls; `transcript_path` and the hook environment are identical for both. Every record carries `agent_id` and `agent_type`, `null` on the main thread; an `Agent` call also records `background` and `launched_agent_id` from its response. See `Construction/Design-Decisions/2026-11-24-idpf-measure-per-agent-timelines.md`.
 | Element | Behavior |
 |---|---|

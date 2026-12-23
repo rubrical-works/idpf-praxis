@@ -83,7 +83,7 @@ The framework is not opposed to agent delegation. It uses it — along a specifi
 
 Three places in the codebase enforce this:
 
-**`/work` spawns implementation Agents, then distrusts them.** By default every `/work` run hands each issue's acceptance criteria to an `idpf-implementer` agent (`--inline` keeps the implementation in the main session), while the main session keeps the gates, the issue's status and the STOP. Rule `08-work-execution.md` imposes a Sub-Agent Review Gate after any Agent returns: list the files each of its commits changed (`git show --name-only`), then read each one and verify the changes match the current acceptance criterion. The rule is explicit that *"Agent summaries or passing tests never satisfy it — file content must be read and verified."* Delegation moves the typing, not the responsibility.
+**`/work` spawns implementation Agents, then distrusts them.** Every `/work` run hands each issue's acceptance criteria to an `idpf-implementer` agent (only a session with no Agent tool implements in the main session), while the main session keeps the gates, the issue's status and the STOP. Rule `08-work-execution.md` imposes a Sub-Agent Review Gate after any Agent returns: its changed files are read and verified against the acceptance criteria, and *"summaries or passing tests never satisfy it."* For an implementer, that check happens where its branch merges back: the main session reads the changed files, an independent reviewer judges the diff, and Step 4 re-reads each file before a criterion is ticked. Delegation moves the typing, not the responsibility.
 
 **`/overwatch --auto-create` delegates bug filing to stay responsive.** Filing is multi-step — sweep, compose, create — and running it inline blocks the monitor. As the spec puts it, *"a monitor that stops monitoring while it files has stopped being one."* So filing goes to a subagent.
 
@@ -97,11 +97,11 @@ That is the cleanest statement of IDPF's position on swarms available anywhere i
 
 ## The Most Telling Design Choice
 
-IDPF has a full multi-session story. Sessions discover each other in the same working directory, and eleven lifecycle events are broadcast between them — work started, work completed, push started, review passed, review findings, and more.
+IDPF has a full multi-session story. Sessions discover each other in the same working directory, and fifteen lifecycle events can be announced between them — work started, work completed, push started, review passed, review findings, and more.
 
 And the entire channel is **deliberately non-coordinating.**
 
-Announcements are advisory and fire-and-forget. Nothing waits on delivery. Nothing blocks on a peer. Rule `08-work-execution.md` says each announcement is "never a gate", and `Reference/review-execution-rationale.md` states the constraint as a principle:
+Announcements are advisory and fire-and-forget. Nothing waits on delivery. Nothing blocks on a peer. Rule `09-review-execution.md` calls every announcement "advisory, fire-and-forget", and `Reference/review-execution-rationale.md` states the constraint as a principle:
 
 > An advisory channel that can fail a command has become a gate.
 
@@ -117,9 +117,9 @@ Sequential gating is not free, and two costs are real.
 
 **Wall clock.** A small enhancement through creation, review, resolution and re-review is four commands and a meaningful stretch of time. A swarm would have produced *something* far sooner.
 
-**Bookkeeping overhead.** The framework measures its own. Rule `07-task-creation-timing.md` records a full `/work 2789` run costing 66 task-tool calls across 298.3 seconds — 37.3% of a 799.5-second run. That figure carries a caveat the rule states emphatically, having already had a units error propagate onward once: those are **intervals, not execution time**. An interval is wall-clock from one call to the next, so it contains the model's generation for that turn as well as the call itself. A separately instrumented run — `/work 2787`, measured with `/idpf-measure` — put actual task-tool execution at 433ms for 19 `TaskCreate` calls against 55.85s of interval, and 1.19s of task-tool execution across an 856-second run. The cost is per *round trip*, not per tool call, which is why batching calls into one message removes it and why the raw percentage overstates what the bookkeeping itself consumes.
+**Bookkeeping overhead.** The framework measures its own. `Reference/Task-Creation-Timing-Rationale.md` records a full `/work 2789` run costing 66 task-tool calls across 298.3 seconds — 37.3% of a 799.5-second run. That figure carries a caveat the file states emphatically, having already had a units error propagate onward once: those are **intervals, not execution time**. An interval is wall-clock from one call to the next, so it contains the model's generation for that turn as well as the call itself. A separately instrumented run — `/work 2787`, measured with `/idpf-measure` — put actual task-tool execution at 433ms for 19 `TaskCreate` calls against 55.85s of interval, and 1.19s of task-tool execution across an 856-second run. The cost is per *round trip*, not per tool call, which is why batching calls into one message removes it and why the raw percentage overstates what the bookkeeping itself consumes.
 
-**Context budget.** The deployed rule set is roughly 100,000 characters, loaded before the user's first message and paid every session, whether or not any given rule is consulted. It has been trimmed from 158,841 characters and is held by a per-rule no-growth budget, but it remains a standing cost.
+**Context budget.** The deployed rule set is roughly 92,000 characters, loaded before the user's first message and paid every session, whether or not any given rule is consulted. It has been trimmed from 158,841 characters and is held under a 150,000-character cap that the test suite enforces, but it remains a standing cost.
 
 A swarm pays none of these. It pays tokens instead, and gives up the audit trail.
 
@@ -127,15 +127,15 @@ A swarm pays none of these. It pays tokens instead, and gives up the audit trail
 
 ## Where IDPF Now Fans Out — and What It Keeps
 
-`/work --concurrent` is the one place IDPF runs implementation in parallel, and it is built to concede nothing the thesis above argues for.
+`/work` on an epic, a branch tracker or a selection of issues is the one place IDPF runs implementation in parallel, and it is built to concede nothing the thesis above argues for.
 
-**It fans out only what it can prove independent.** Members of an epic run at once only when their declared `**Files to modify:**` blocks are disjoint and their `**Depends on:**` lines are satisfied. Two members whose scopes overlap, or that declare paths under the same always-protected pattern, are never run together: the later one is deferred to a later group, after the first has merged back. What the plan cannot prove safe at all falls to a sequential tail: undeclared scope, an unreadable protected-path list, or an unreadable or unmet dependency. The decision is made from declarations on disk, not from an orchestrator's judgment in context.
+**It fans out only what it can prove independent.** Members of an epic run at once only when their declared `**Files to modify:**` blocks are disjoint and their `**Depends on:**` lines are satisfied. Two members whose scopes overlap, or that declare paths under the same always-protected pattern, are never run together: the later one waits until the first has merged back. What the plan cannot prove safe at all falls to a run-last tail, worked one member at a time: undeclared scope, an unreadable protected-path list, or an unreadable or unmet dependency. The decision is made from declarations on disk, not from an orchestrator's judgment in context.
 
-**Every gate and the externalized-state model survive per member.** Each member passes the Review-State Gate and the Pre-Work Status Gate, fires its own peer announcement pair, commits as `Refs #N`, and reaches `in_review` through Steps 4–4f in the parent session. The parent's task list holds one entry per member; the ledger holds one opener and one closer per member; the audits read a concurrent run exactly as a sequential one. A swarm's coordination evaporates when the run ends; here it is still on disk.
+**Every gate and the externalized-state model survive per member.** Each member passes the Review-State Gate and the Pre-Work Status Gate, fires its own peer announcement pair, commits as `Refs #N`, and reaches `in_review` through Step 4's verification in the parent session; one full-suite sweep follows the last member. The parent's task list holds one entry per member; the ledger holds one opener and one closer per member; the audits read a run of several members exactly as an issue worked alone. A swarm's coordination evaporates when the run ends; here it is still on disk.
 
 **Nothing merges without a second read.** A member's branch comes back through the Merge-Back Review Gate — mechanical checks, the parent's file-by-file read, and an independent reviewer that never sees the implementer's summary. A bounded number of fix cycles — the limit `/nonstop-config --review-cycles` sets, 2 by default, the same in every mode — and a fail after the last one halts with the worktree kept. The member agent, like every delegable agent in IDPF, has no `AskUserQuestion`: it cannot decide, only implement.
 
-**The sequential thesis still governs** everything the disjointness check cannot prove: the tail, the merge-back order, the gates, the audits, and the halt that keeps every worktree rather than leaving a partial merge. `--concurrent` moves the TDD cycle of provably independent members into parallel worktrees and brings each result back through a gate before it counts. It is a bounded concession to wall clock, not a change of model. The mechanics are in [Concurrent Work Within One Epic](../02-Advanced/Concurrent-Work.md).
+**The sequential thesis still governs** everything the disjointness check cannot prove: the tail, the merge-back order, the gates, the audits, and the halt that keeps every worktree rather than leaving a partial merge. A run moves the TDD cycle of provably independent members into parallel worktrees and brings each result back through a gate before it counts. It is a bounded concession to wall clock, not a change of model. The mechanics are in [Concurrent Work Within One Epic](../02-Advanced/Concurrent-Work.md).
 
 ---
 
@@ -158,9 +158,9 @@ A swarm pays none of these. It pays tokens instead, and gives up the audit trail
 | Does IDPF reject agent delegation? | No — it delegates execution and refuses to delegate judgment or interaction |
 | How is that refusal enforced? | By the tool boundary: delegable agents have no `AskUserQuestion` |
 | Does IDPF coordinate across sessions? | It broadcasts, deliberately without coordinating — advisory, never a gate |
-| What does sequential cost? | Wall clock, round-trip bookkeeping, and ~100k characters of rules per session |
+| What does sequential cost? | Wall clock, round-trip bookkeeping, and ~92k characters of rules per session |
 | What does a swarm cost? | Attribution, compaction survival, and the audit trail |
-| Does IDPF ever parallelize implementation? | Yes — `--concurrent`, only for members with disjoint declared scopes, every gate kept per member, merged back through a review gate; the sequential thesis still governs the rest |
+| Does IDPF ever parallelize implementation? | Yes — a `/work` run of several issues, only for members with disjoint declared scopes, every gate kept per member, merged back through a review gate; the sequential thesis still governs the rest |
 
 ---
 

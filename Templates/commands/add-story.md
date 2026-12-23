@@ -1,5 +1,5 @@
 ---
-version: "v0.131.0"
+version: "v0.132.0"
 description: Add a story to an epic with charter compliance checks, using the IDPF framework.
 argument-hint: "[epic-number] (e.g., 42 or #42) [--help]"
 copyright: "Rubrical Works (c) 2026"
@@ -145,7 +145,7 @@ N/A
 **Priority:** {P0|P1|P2}
 **Parent Epic:** #{epic_num}
 ```
-**Depends on — machine-read, fixed shape (#3127).** Value is `none` or comma-separated `#N` refs to **sibling sub-issues of the same epic** — never `Story 1.1`, a bare number, or the story's own number. `/work --nonstop`/`--concurrent` order members from it via `.claude/scripts/shared/lib/depends-on.js`; an unreadable entry yields no edge and is never treated as satisfied, and `/review-issue`'s `depends-on-valid` flags it. `none` asserts no dependency — write it only when the user says so, never for "unknown". A parenthetical after an entry is ignored (`#12 (shares the helpers)`).
+**Depends on — machine-read, fixed shape (#3127).** Value is `none` or comma-separated `#N` refs to **sibling sub-issues of the same epic** — never `Story 1.1`, a bare number, or the story's own number. `/work` orders members from it via `.claude/scripts/shared/lib/depends-on.js`; an unreadable entry yields no edge and is never treated as satisfied, and `/review-issue`'s `depends-on-valid` flags it. `none` asserts no dependency — write it only when the user says so, never for "unknown". A parenthetical after an entry is ignored (`#12 (shares the helpers)`).
 
 **Relevant Skills renders `N/A` when skills ARE configured (#2817).** The section used to emit the whole `projectSkills` array into every story; there is no relevance filter here or in `/create-backlog`, so all stories got the same list — ten identical copies in a ten-story epic — and the name was a misnomer, the content being project-wide. It was also a third copy: the session lists available skills, and `/work` loads TDD skills from `.claude/skills/tdd-process/tdd-checklist.json`, not the story body. The unconfigured branch stays: it is the only actionable half.
 **E2E — the source is `framework-config.json` `testing.suites[]`, the suite whose `role` is `e2e` (#2851).** **This inverts the #2817 instruction that stood here**, which named the Test-Strategy document as the only source and forbade a `framework-config.json` key. That was right while the prose artifact was the only declaration; since #2849 the config carries `testing.suites[]` and since #2851 the Framework table is **rendered from it**, so reading the prose means reading a view and calling it the source. The reason is recorded rather than the rule deleted, because nothing else stops it being reinstated. `Project/Test-Strategy.md` remains **corroboration** when the config declares nothing. Three states, and the last two stay distinguishable:

@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  *
  * Resolver for the `crossSessionMessaging` project config (#2702).
  *

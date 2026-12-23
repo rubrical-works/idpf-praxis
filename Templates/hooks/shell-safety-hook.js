@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * shell-safety-hook.js
  *
  * PreToolUse hook (matcher: Bash) that emits Git Bash corrections only for the
@@ -9,6 +9,12 @@
  * always-on 05-windows-shell rule, read in every session though each applies
  * to a handful of commands; they now live in
  * .claude/metadata/shell-pattern-corrections.json.
+ *
+ * Keep it small (#4628): this hook matches command text only and must not grow.
+ * A check that needs command parsing or a complicated pattern does not belong
+ * in this hook or in shell-pattern-corrections.json. A check that read commands
+ * as bash does took the file from 142 lines to 942, kept misreading them, and
+ * was removed.
  *
  *   advise → stdout {hookSpecificOutput: {hookEventName, additionalContext}},
  *            exit 0; the call proceeds.

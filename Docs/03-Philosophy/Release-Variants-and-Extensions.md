@@ -65,7 +65,7 @@ Release workflows don't exist in isolation. The `/ci` command provides the CI/CD
 | Subcommand | What It Does |
 |------------|-------------|
 | `/ci` | View existing workflow status |
-| `/ci --list` | Show available CI features (18 features, tiered) |
+| `/ci --list` | Show available CI features (21 features, tiered) |
 | `/ci --add <feature>` | Add CI features (caching, cross-OS testing, etc.) |
 | `/ci --validate` | Check workflows for errors, anti-patterns, security issues |
 | `/ci --recommend` | Analyze your project and suggest CI improvements |

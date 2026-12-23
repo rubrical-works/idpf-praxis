@@ -43,7 +43,8 @@ This is the fastest path from idea to working code while still maintaining issue
        ↓
 ┌──────────────┐
 │ work #N      │  ← Assign to branch + build the POC
-│   --assign   │
+│  --assign    │
+│  --unreviewed│
 └──────┬───────┘
        ↓
 ┌──────────────┐
@@ -96,10 +97,10 @@ Any prefix works (`spike/`, `idpf/`, `feature/`, `explore/`), but `spike/` commu
 #### 3. Work the Proposal
 
 ```
-work #N --assign
+work #N --assign --unreviewed
 ```
 
-The `--assign` flag links the proposal issue to the current branch and starts work in one step. This replaces the separate `/assign-branch #N` → `work #N` sequence.
+`/work` requires a clean review before it starts, and a spike skips `/review-proposal`, so `--unreviewed` waives that requirement; the run report names the waived issue. The `--assign` flag links the proposal issue to the current branch and starts work in one step. This replaces the separate `/assign-branch #N` → `work #N` sequence.
 
 The command will:
 - Assign the issue to the current branch tracker
@@ -145,7 +146,7 @@ The spike workflow intentionally bypasses these steps from the full planning flo
 
 | Skipped Step | Why It's OK |
 |--------------|-------------|
-| `/review-proposal` | Spike scope is small enough to self-validate |
+| `/review-proposal` | Spike scope is small enough to self-validate; pass `--unreviewed` to `/work` |
 | `/create-prd` | No production requirements to elaborate |
 | `/review-prd` | No PRD exists |
 | `/create-backlog` | No epics/stories needed for a single exploration |
@@ -164,7 +165,7 @@ The spike workflow intentionally bypasses these steps from the full planning flo
 ```
 /proposal Evaluate Mermaid.js for browser-based architecture diagrams
 /create-branch          → spike/mermaid-eval
-work #150 --assign
+work #150 --assign --unreviewed
 ```
 
 Build a minimal page that renders a diagram. Answer: does it work? Is the output quality acceptable? What are the limitations?
@@ -176,7 +177,7 @@ Build a minimal page that renders a diagram. Answer: does it work? Is the output
 ```
 /proposal Test GitHub GraphQL API for dashboard data requirements
 /create-branch          → spike/gh-graphql-dashboard
-work #151 --assign
+work #151 --assign --unreviewed
 ```
 
 Write queries, test response shapes, measure rate limits. Answer: does the API provide what we need?
@@ -188,7 +189,7 @@ Write queries, test response shapes, measure rate limits. Answer: does the API p
 ```
 /proposal Benchmark MessagePack vs JSON for data serialization
 /create-branch          → spike/messagepack-bench
-work #152 --assign
+work #152 --assign --unreviewed
 ```
 
 Build benchmarks, measure the difference. Answer: is the speedup worth the added dependency?

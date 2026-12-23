@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * ask-question-shape-hook.js
  *
  * PreToolUse hook (matcher: AskUserQuestion) for a call over the tool's own
  * hard limits (#3233, #3463): more than `maxOptions` options, or a `header`
  * over `maxHeaderLength` characters (#3198). The tool rejects both as
  * "Invalid tool parameters" without saying which, so the hook acts first.
+ * It also refuses two option shapes rule 3 of the shape doc forbids (#4498):
+ * an option carrying `preview`, and a multi-line option `description`.
  *
  * A header over the limit is rewritten, not blocked (#3638). The header is
  * only the chip label above the question, so the hook trims it — at a word
@@ -16,8 +18,13 @@
  * the user and the model does not retry.
  *
  * More than `maxOptions` options still blocks: the hook cannot choose which
- * options to merge or drop. A call with both problems blocks and names both,
- * as does an over-long header with nothing to trim to (whitespace only). The
+ * options to merge or drop. So does an option carrying `preview`, which
+ * Claude Code 2.1.339 refuses in the terminal, and an option `description` of
+ * more than one line, whose line break shows as a control character (#4498:
+ * both moved here from rule 09's prose); the hook cannot choose where the
+ * content goes, so the remedy names the `question` text. A call with several
+ * problems blocks and names each, as does an over-long header with nothing to
+ * trim to (whitespace only). The
  * correction names each offending question and the remedy for each kind of
  * problem, each once (#3452), then the pointer (#3440).
  *
@@ -52,6 +59,9 @@ const DATA_FILE = path.resolve(__dirname, '..', 'metadata', 'ask-question-shape.
 
 const SILENT = Object.freeze({ code: 0, stdout: '', stderr: '' });
 
+/** Every kind of problem, in the order its remedy is named (#3452, #4498). */
+const REMEDY_KINDS = Object.freeze(['options', 'header', 'preview', 'description']);
+
 /** The rules, or null when they cannot be read. Never throws. */
 function loadRules() {
   try {
@@ -66,7 +76,7 @@ function usable(rules) {
   return !!rules
     && Number.isInteger(rules.maxOptions)
     && Number.isInteger(rules.maxHeaderLength)
-    && rules.remedy && typeof rules.remedy.header === 'string' && typeof rules.remedy.options === 'string'
+    && rules.remedy && REMEDY_KINDS.every((k) => typeof rules.remedy[k] === 'string')
     && typeof rules.pointer === 'string' && rules.pointer.length > 0;
 }
 
@@ -75,7 +85,7 @@ function usable(rules) {
  * the kind of fix it needs (#3452).
  * @param {object} question - one entry of the AskUserQuestion `questions` array
  * @param {object} rules - the loaded shape rules (`maxOptions`, `maxHeaderLength`, …)
- * @returns {{text: string, kind: 'options'|'header'}[]}
+ * @returns {{text: string, kind: 'options'|'header'|'preview'|'description'}[]}
  */
 function problemsWith(question, rules) {
   const problems = [];
@@ -84,6 +94,19 @@ function problemsWith(question, rules) {
   }
   if (typeof question.header === 'string' && question.header.length > rules.maxHeaderLength) {
     problems.push({ kind: 'header', text: `its header "${question.header}" is ${question.header.length} characters (the tool accepts at most ${rules.maxHeaderLength} characters)` });
+  }
+  // #4498: shapes rule 09 stated as prose. Claude Code 2.1.339 refuses any
+  // option `preview` in the terminal; a line break in a `description` shows as
+  // a control character. Anything that is not an option object is the tool's to reject.
+  for (const option of Array.isArray(question.options) ? question.options : []) {
+    if (!option || typeof option !== 'object') continue;
+    const label = String(option.label || '').slice(0, 40);
+    if (Object.prototype.hasOwnProperty.call(option, 'preview')) {
+      problems.push({ kind: 'preview', text: `option "${label}" carries \`preview\`` });
+    }
+    if (typeof option.description === 'string' && /[\r\n]/.test(option.description)) {
+      problems.push({ kind: 'description', text: `option "${label}" has a \`description\` of more than one line` });
+    }
   }
   return problems;
 }
@@ -96,7 +119,7 @@ function problemsWith(question, rules) {
  */
 function remediesFor(problems, rules) {
   const fill = (s) => s.replace(/\{maxHeaderLength\}/g, rules.maxHeaderLength).replace(/\{maxOptions\}/g, rules.maxOptions);
-  return ['options', 'header']
+  return REMEDY_KINDS
     .filter((k) => problems.some((p) => p.kind === k))
     .map((k) => fill(rules.remedy[k]));
 }
@@ -166,7 +189,7 @@ function respond(rawInput, rules) {
 
   // Findings, their remedy and one pointer — never the whole convention (#3440).
   const reason = [
-    'AskUserQuestion blocked: the call exceeds a limit the tool itself enforces (ask-question-shape.json).',
+    'AskUserQuestion blocked: the call exceeds a limit the tool itself enforces, or has a shape it refuses or renders broken (ask-question-shape.json).',
     ...findings,
     rules.pointer,
   ].join('\n');

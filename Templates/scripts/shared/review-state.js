@@ -1,29 +1,31 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * @description Classify an issue's review state for the /work review-state gate (#2577).
  * Returns exactly one of never-reviewed, findings-pending, reviewed-clean, stale-reviewed (#3543) or indeterminate,
  * reading the two signals the review subsystem already writes: the reviewed/pending labels
  * from review-finalize.js determineLabel(), and the `**Reviews:** N` body marker from
  * updateBodyReviewCount(). A stale review keeps its `reviewed` label and is read
- * from the body hash; it is never relabeled `pending` (#4030). Emits a JSON verdict on stdout. Exits 0 on any classification
+ * from the body hash; it is never relabeled `pending` (#4030), and the command line names which reviewed part
+ * changed — acceptance criteria, `Files to modify:` or other author content — from the issue's edit history (#4549).
+ * Emits a JSON verdict on stdout. Exits 0 on any classification
  * (indeterminate included — the gate fails open), 2 on bad arguments.
  *
  * This script is provided by the framework and may be updated.
  * Do not modify directly — changes will be overwritten on hub update.
  */
 
-const { execTimed } = require('./lib/exec.js');
+const { execTimed, execFileTimed } = require('./lib/exec.js');
 const {
-  REVIEWS_MARKER_PATTERN,
+  findReviewsMarker,
   REVIEW_HEADER_PATTERN,
   MALFORMED_REVIEW_HEADER_PATTERN,
   REVIEW_TYPES,
   RECOMMENDATION_PATTERN,
 } = require('./lib/review-format.js');
 
-const { computeReviewHash, readReviewHash } = require('./lib/review-body-hash.js');
+const { computeReviewHash, readReviewHash, changedParts } = require('./lib/review-body-hash.js');
 const { validateIssueNumber } = require('./lib/input-validation.js');
 
 /**
@@ -67,10 +69,11 @@ function parseArgs(argv) {
  */
 function parseReviewCount(body) {
   if (typeof body !== 'string') return null;
-  // Standalone marker line only (#2880). A quoted marker read as a recorded
-  // review let a bare `reviewed` label classify reviewed-clean, defeating
-  // #2869's rule that a label with no marker counts for nothing.
-  const match = body.match(REVIEWS_MARKER_PATTERN);
+  // Standalone marker line only (#2880), outside every code fence (#4612). A
+  // quoted marker read as a recorded review let a bare `reviewed` label
+  // classify reviewed-clean, defeating #2869's rule that a label with no
+  // marker counts for nothing.
+  const match = findReviewsMarker(body);
   return match ? parseInt(match[1], 10) : 0;
 }
 
@@ -147,6 +150,42 @@ function latestReviewRecommendation(comments) {
   const latest = findLatestReview(comments);
   if (!latest.found || latest.malformed) return null;
   return extractRecommendation(latest.body).recommendation;
+}
+
+// ─── Review statuses marker (#4519) ───
+// A re-review comment counts the criteria and verdicts that passed in both
+// reviews instead of listing them, so the statuses behind it ride along in one
+// hidden line: review-finalize.js compares the next review against it, and
+// resolve-preamble.js reads the collapsed passes back. Values are criterion
+// ids or name keys, statuses and short hashes — never text that could hold `-->`.
+const REVIEW_STATUSES_PATTERN = /^<!-- review-statuses: (\{.*\}) -->[ \t]*\r?$/m;
+
+/**
+ * The hidden statuses line for a review comment.
+ * @param {{criteria: Object<string, string>, ac: Object<string, string>}} statuses
+ * @returns {string}
+ */
+function formatReviewStatusesMarker(statuses) {
+  return `<!-- review-statuses: ${JSON.stringify(statuses)} -->`;
+}
+
+/**
+ * The statuses a review comment's hidden line records, or null when the
+ * comment has none (a full-format comment) or it does not parse.
+ * @param {string} body
+ * @returns {{criteria: Object<string, string>, ac: Object<string, string>}|null}
+ */
+function readReviewStatusesMarker(body) {
+  const match = typeof body === 'string' ? body.match(REVIEW_STATUSES_PATTERN) : null;
+  if (!match) return null;
+  try {
+    const parsed = JSON.parse(match[1]);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+    return { criteria: obj(parsed.criteria), ac: obj(parsed.ac) };
+  } catch {
+    return null;
+  }
 }
 
 function labelNames(labels) {
@@ -398,17 +437,95 @@ function classifyAndRelabel(issue, execFn = execTimed) {
   return { verdict, relabel: null };
 }
 
+// ─── What changed on a stale review (#4549) ───
+
+// The issue body's edit history, newest first: each node's `diff` is the whole
+// body as that edit left it. 100 is GitHub's page limit; a review older than
+// the last 100 edits is reported as not found.
+const EDIT_HISTORY_QUERY = 'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { userContentEdits(first: 100) { nodes { diff } } } } }';
+// Node's 1 MiB default overflows on a long history (#4586). 100 bodies of
+// GitHub's 65,536 characters at 4 bytes each is 25 MiB; the rest is JSON.
+const HISTORY_MAX_BUFFER_MIB = 32;
+const PART_NAMES = Object.freeze({
+  'acceptance-criteria': 'acceptance criteria',
+  'files-to-modify': '`Files to modify:`',
+  other: 'other author content',
+});
+
+/**
+ * The issue body as each of its last 100 edits left it, newest first. Throws
+ * on a failed call or a response with no edit list.
+ * @returns {string[]}
+ */
+function fetchBodyHistory(issueNumber, execFileFn = execFileTimed) {
+  const raw = execFileFn('gh', [
+    'api', 'graphql',
+    '-F', 'owner={owner}', '-F', 'name={repo}', '-F', `number=${issueNumber}`,
+    '-f', `query=${EDIT_HISTORY_QUERY}`,
+  ], { encoding: 'utf8', maxBuffer: HISTORY_MAX_BUFFER_MIB * 1024 * 1024 });
+  const parsed = JSON.parse(typeof raw === 'string' ? raw : String(raw));
+  const edits = parsed && parsed.data && parsed.data.repository && parsed.data.repository.issue
+    && parsed.data.repository.issue.userContentEdits;
+  if (!edits || !Array.isArray(edits.nodes)) throw new Error('the response carries no edit history');
+  return edits.nodes.map((n) => (n && typeof n.diff === 'string' ? n.diff : null)).filter((b) => b !== null);
+}
+
+/**
+ * Which reviewed parts changed on a stale-reviewed issue: the body diffed
+ * against the newest version in its edit history whose hash is the one the
+ * review recorded. `changed` is null, with a warning, when that version
+ * cannot be read or found. Never throws.
+ * @returns {{changed: string[]|null, warning: string|null}}
+ */
+function staleCause(issueNumber, body, execFileFn = execFileTimed) {
+  const recorded = readReviewHash(body);
+  let history;
+  try {
+    history = fetchBodyHistory(issueNumber, execFileFn);
+  } catch (e) {
+    const why = e.code === 'ENOBUFS' ? `its edit history is larger than the ${HISTORY_MAX_BUFFER_MIB} MiB read limit.` : e.message;
+    return { changed: null, warning: `Could not read what changed on #${issueNumber} since its review: ${why}` };
+  }
+  // A review recorded before #4549 hashed the work-record lines too.
+  const reviewed = history.find((b) => computeReviewHash(b) === recorded || computeReviewHash(b, { workRecords: false }) === recorded);
+  if (reviewed === undefined) {
+    return { changed: null, warning: `Could not read what changed on #${issueNumber} since its review: no version in its last ${history.length} edits matches the recorded review hash.` };
+  }
+  return { changed: changedParts(reviewed, body), warning: null };
+}
+
+/** The reason sentence for a stale verdict's `changed`, or '' when it is unknown. */
+function causeSentence(changed) {
+  if (!Array.isArray(changed)) return '';
+  // Empty: the reviewed version and the body differ only in what the hash now
+  // excludes, so only a hash recorded before #4549 can have read them as different.
+  if (changed.length === 0) return ' No reviewed part changed: the difference is work-record lines a hash recorded before #4549 counted.';
+  return ` Changed since the review: ${changed.map((id) => PART_NAMES[id]).join(', ')}.`;
+}
+
 /**
  * The command line's call: fetch, then classifyAndRelabel (#3666, #4030).
  * `relabel` is the restore made, or null when none was called for; a failed
- * restore joins `warnings` and changes nothing else.
+ * restore joins `warnings` and changes nothing else. A stale-reviewed verdict
+ * also names what changed (#4549): `signals.changed` and a sentence in
+ * `reason`, or null and a warning when the edit history cannot say.
  */
-function runAndRelabel(issueNumber, execFn = execTimed) {
+function runAndRelabel(issueNumber, execFn = execTimed, execFileFn = execFileTimed) {
   const { issue, warnings } = tryFetch(issueNumber, execFn);
   if (!issue) return { ...envelope(issueNumber, UNREADABLE_VERDICT, warnings), relabel: null };
-  const { verdict, relabel } = module.exports.classifyAndRelabel({ ...issue, number: issueNumber }, execFn);
-  const out = envelope(issueNumber, verdict, warnings);
+  const { verdict: classified, relabel } = module.exports.classifyAndRelabel({ ...issue, number: issueNumber }, execFn);
+  let verdict = classified;
   const extra = relabel && relabel.warning ? [relabel.warning] : [];
+  if (verdict.state === STATES.STALE_REVIEWED) {
+    const cause = staleCause(issueNumber, issue.body, execFileFn);
+    verdict = {
+      ...verdict,
+      reason: `${verdict.reason}${causeSentence(cause.changed)}`,
+      signals: { ...verdict.signals, changed: cause.changed },
+    };
+    if (cause.warning) extra.push(cause.warning);
+  }
+  const out = envelope(issueNumber, verdict, warnings);
   return {
     ...out,
     relabel,
@@ -435,9 +552,13 @@ module.exports = {
   findLatestReview,
   extractRecommendation,
   latestReviewRecommendation,
+  formatReviewStatusesMarker,
+  readReviewStatusesMarker,
   restoreReviewed,
   classifyAndRelabel,
   fetchIssue,
+  fetchBodyHistory,
+  staleCause,
   run,
   runAndRelabel
 };

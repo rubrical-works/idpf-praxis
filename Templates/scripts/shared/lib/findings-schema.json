@@ -30,7 +30,13 @@
     "repairs": {
       "type": "array",
       "items": { "criterion": "string", "before": "string", "after": "string" },
-      "description": "Pre-finalize repairs (#3544): one per criterion /review-issue fixed in the body before finalize, unprompted. criterion is the criterion id (review-repairs.json); before is the replaced text, empty when the section was absent; after is the text written. Rendered as ✅ repaired in the review comment so each can be reverted."
+      "description": "Pre-finalize repairs (#3544): one per criterion /review-issue fixed before finalize, unprompted: in the body, or, for a title repair (#4615), by renaming the issue, which writes no body. criterion is the criterion id (review-repairs.json); before is the replaced text or title, empty when the section was absent; after is the text or title written. Rendered as ✅ repaired in the review comment so each can be reverted."
+    },
+    "priorArtVerdict": {
+      "type": "string",
+      "enum": ["already-shipped", "found-but-warranted", "none-found"],
+      "optional": true,
+      "description": "The verdict of this review's prior-art sweep (prior-art-sweep.json dispositions), set when a sweep ran (#4613). finalize records prior-art-checked as passing when the body holds a complete Prior Art section, unless this is already-shipped or an unrecognized value."
     },
     "acVerdicts": {
       "type": "array",
@@ -48,6 +54,7 @@
   "notes": [
     "findings.userEvaluated is empty [] in solo review mode",
     "type must match the issue type from preamble context",
-    "type drives the review comment header verb in review-finalize.js formatReviewComment(); prd/proposal/test-plan are tracker-shaped (#2594)"
+    "type drives the review comment header verb in review-finalize.js formatReviewComment(); prd/proposal/test-plan are tracker-shaped (#2594)",
+    "a re-review records every criterion and verdict as a first review does: finalize compares them with the previous review comment and lists only what is non-passing, new or changed, counting the rest (#4519)"
   ]
 }

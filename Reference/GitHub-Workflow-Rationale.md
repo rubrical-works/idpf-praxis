@@ -1,9 +1,9 @@
 # GitHub Workflow Integration — Rationale
-**Version:** v0.131.0
+**Version:** v0.132.0
 **Source:** Reference/GitHub-Workflow-Rationale.md
 The reasoning behind decisions `Reference/GitHub-Workflow.md` (rule 02) directs without re-arguing (#3252). Nothing auto-loads this file; rule 02 names it. It ships with every other `Reference/` document and is never registered under `deploymentFiles.rules`.
 ## Pre-Work Status Gate (#2483)
-The gate covers two distinct failure modes: compaction between the `/work` preamble and the start of work losing the status transition, and — for epics and branch trackers — the preamble having moved only the tracker, never the sub-issues. It was previously named for Agent spawning and triggered on it; keying it to the mechanism meant the direct-work path bypassed it entirely. The trigger is now the workflow moment — work beginning on an issue. `/work` Step 3 in `Reference/work-execution.md` states the same contract; the two must be changed together.
+The gate covers two distinct failure modes: compaction between the `/work` preamble and the start of work losing the status transition, and — for epics and branch trackers — the preamble having moved only the tracker, never the sub-issues. It was previously named for Agent spawning and triggered on it; keying it to the mechanism meant the direct-work path bypassed it entirely. The trigger is now the workflow moment — work beginning on an issue. `/work` Step 3 in `Reference/work-execution.md` states the gate moment and the status check, and points to rule 02 for the move; the two must be changed together.
 ## Commit keywords
 GitHub automatically closes issues when commits containing `Fixes/Closes/Resolves #XXX` are merged to the default branch. That bypasses the STOP checkpoint and closes issues without user approval.
 ## Issue-creating commands are not substitutable

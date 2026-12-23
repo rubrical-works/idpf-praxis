@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * @description Derive, compose and record a /work, review-lifecycle, branch-operation or /done push-group peer announcement in one call. For /work it runs the `git log --grep` itself so the commit payload is never transcribed, and verifies every identifier against the object store; for the review events it makes the --force suppression and the labelAssigned verdict mapping its own decisions. Every composed announcement is recorded to the sender-side ledger. Delivery remains the caller's SendMessage tool call — this script, like peer-announce.js, cannot send. A session's exit (#3912) is recorded, never sent: written to the exit record addressed to a live /overwatch alone, else to every addressable sibling.
  * @checksum sha256:placeholder
  *
@@ -48,7 +48,7 @@
 const { execFileSync } = require('child_process');
 
 const { buildAnnouncement, EVENTS, SESSION_EXITED, composeSessionExit } = require('./peer-announce.js');
-const { issueRefGrepPattern } = require('./lib/issue-ref-match.js');
+const { issueRefGrepPattern, parseIssueArgument } = require('./lib/issue-ref-match.js');
 const { BASE_REF_CANDIDATES, resolveBranchBase } = require('./lib/branch-diff.js');
 const ledger = require('./lib/announce-ledger.js');
 const { appendLedgerId } = require('./lib/overwatch-receipt.js');
@@ -1017,17 +1017,48 @@ function recordReceipts({ ledgerIds, from, cwd } = {}) {
   return { ok: refused.length === 0, recorded, flagged: flagged.map((f) => f.id), refused, warnings, line };
 }
 
-function parseArgs(argv) {
+/**
+ * The nearest directory at or above `start` holding `.git`; `start` when none does.
+ * Kept here, not borrowed from change-preview.js: announce.js ships on every
+ * install, change-preview.js only with enableGitHubWorkflow (#4511).
+ */
+function checkoutRoot(start) {
+  const nodePath = require('path');
+  const nodeFs = require('fs');
+  let dir = nodePath.resolve(start);
+  for (;;) {
+    if (nodeFs.existsSync(nodePath.join(dir, '.git'))) return dir;
+    const parent = nodePath.dirname(dir);
+    if (parent === dir) return nodePath.resolve(start);
+    dir = parent;
+  }
+}
+
+/**
+ * @param {string[]} argv
+ * @param {{localRepo?: string|null, root?: string}} [repoOpts] — parseIssueArgument's
+ *   options: --issue may be owner/repo#N or an issue URL naming this repository (#4510)
+ */
+function parseArgs(argv, repoOpts = {}) {
   const out = {
     event: null, issue: null, dispatchResult: null, ledgerId: null, ledgerIds: [], receiptReceived: false, from: null,
     detail: null, force: false, schema: false, branch: null, tag: null, unrecognizedFlags: [],
     reason: null, sessionId: null,
     issues: null, outcome: null, runUrl: null, ciResultFile: null,
   };
+  // An --issue naming another repository (#4510): refused by name below.
+  let companion = null;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--event' && argv[i + 1]) out.event = argv[++i];
-    else if (a === '--issue' && argv[i + 1]) out.issue = parseInt(argv[++i], 10);
+    else if (a === '--issue' && argv[i + 1]) {
+      // No repoOpts → .gh-pmu.json at the checkout root above the cwd, so a run
+      // from a subdirectory still recognizes this repository (#4510).
+      const opts = Object.keys(repoOpts).length ? repoOpts : { root: checkoutRoot(process.cwd()) };
+      const parsed = parseIssueArgument(argv[++i], opts);
+      out.issue = parsed && parsed.issue ? parsed.issue : NaN;
+      if (parsed && parsed.companion) companion = parsed.companion;
+    }
     else if (a === '--dispatch-result' && argv[i + 1]) out.dispatchResult = argv[++i];
     // Repeatable and comma-separated for a batch of receipts (#3455);
     // `ledgerId` stays the first, the one --dispatch-result closes out.
@@ -1072,6 +1103,10 @@ function parseArgs(argv) {
   // Keyed by the exiting session, not an issue (#3912).
   if (out.event === SESSION_EXITED) return out;
 
+  if (companion) {
+    return { ...out, error: `--issue ${companion.ref} belongs to ${companion.repo}, not to this repository: announce.js announces this repository's issues only.` };
+  }
+
   const hasLabel = Object.prototype.hasOwnProperty.call(out, 'labelAssigned');
   if (out.event && hasLabel) {
     return { ...out, error: 'Pass --event or --label-assigned, not both — the verdict event is derived from the label.' };
@@ -1104,7 +1139,7 @@ function parseArgs(argv) {
     if (out.issue !== null && Number.isNaN(out.issue)) return { ...out, error: 'Invalid --issue <number>.' };
     return out;
   }
-  if (!out.issue || Number.isNaN(out.issue)) return { ...out, error: 'Missing or invalid --issue <number>.' };
+  if (!out.issue || Number.isNaN(out.issue)) return { ...out, error: 'Missing or invalid --issue <number, owner/repo#N or issue URL naming this repository>.' };
   return out;
 }
 

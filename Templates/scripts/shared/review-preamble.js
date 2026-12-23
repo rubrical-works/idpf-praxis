@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * @description Consolidate /review-issue setup into a single JSON response. Fetches issue metadata, detects type for routing (redirects to /review-proposal, /review-prd, /review-test-plan as needed), loads review mode and criteria (common + type-specific + domain extensions), and computes review sequence number. Pass --no-redirect to suppress redirect and load criteria directly (used by redirected review commands to avoid infinite loops).
  * @checksum sha256:placeholder
  *
@@ -19,7 +19,7 @@ const { reportUnrecognizedFlags } = require('./lib/command-args.js');
 // One definition of a review comment, shared with resolve-preamble.js (#2837),
 // and one of the body marker, shared with every reader and locator (#2880).
 // Required with the other lib imports (#3627) so no function reads it in its TDZ.
-const { REVIEW_HEADER_PATTERN, REVIEWS_MARKER_PATTERN } = require('./lib/review-format.js');
+const { REVIEW_HEADER_PATTERN, findReviewsMarker } = require('./lib/review-format.js');
 // #3811: --status resolves through the function /work --status uses — one
 // definition in the shared module, never a copy here.
 const { resolveStatusIssues } = require('./lib/status-selection.js');
@@ -120,11 +120,15 @@ function parseArgs(args) {
       }
       agents = parseInt(val, 10);
       i += arg === '--agents' ? 2 : 1;
-    } else if (arg === '--with') {
-      withExtensions = args[i + 1] || null;
-      i += 2;
-    } else if (arg === '--without') {
-      withoutExtensions = args[i + 1] || null;
+    } else if (arg === '--with' || arg === '--without') {
+      // #4599: unchecked, `--with --force` took --force as the extension list
+      // and dropped the flag, and a trailing --with was silently ignored.
+      const val = args[i + 1];
+      if (!val || val.startsWith('--')) {
+        return { error: { code: 'MISSING_ARGUMENT', message: `${arg} requires a value.` } };
+      }
+      if (arg === '--with') withExtensions = val;
+      else withoutExtensions = val;
       i += 2;
     } else if (arg === '--mode') {
       const val = args[i + 1];
@@ -221,11 +225,12 @@ function parseArgs(args) {
 
 // ─── Review Number Computation ───
 
-// Standalone marker line only (#2880): a marker quoted in the body's prose is
-// not a recorded review and must not advance the number.
+// Standalone marker line only (#2880), outside every code fence (#4612): a
+// marker quoted in the body is not a recorded review and must not advance the
+// number.
 function computeReviewNumber(body) {
   if (!body) return 1;
-  const match = body.match(REVIEWS_MARKER_PATTERN);
+  const match = findReviewsMarker(body);
   return match ? parseInt(match[1], 10) + 1 : 1;
 }
 
@@ -236,11 +241,17 @@ function checkEarlyExit(issue, force) {
   const hasReviewedLabel = labels.includes('reviewed');
 
   if (hasReviewedLabel && !force) {
-    const reviewMatch = (issue.body || '').match(REVIEWS_MARKER_PATTERN);
+    const reviewMatch = findReviewsMarker(issue.body);
     const reviewCount = reviewMatch ? parseInt(reviewMatch[1], 10) : 0;
     // #3554: a recorded hash that no longer matches is stale-reviewed (#3543),
     // the state review-state.js and the /work gate re-review — so the label
     // alone must not refuse it. No recorded hash predates #3543: still exits.
+    // #4568: the one compare review-state.js makes, over computeReviewHash's
+    // normalization, so it already excludes the work-record lines #4549 added.
+    // Since #4582 it also reads the two workflow rewrites of a Documentation
+    // box (#4535: `No design decisions…`, `No tech debt…`) as work records.
+    // Any other rewritten box text is author content and reads stale, and this
+    // re-review is the cure.
     const recorded = readReviewHash(issue.body);
     if (recorded !== null && recorded !== computeReviewHash(issue.body)) {
       // #3572: say whether the Reviews marker exists, so the warning never
@@ -801,7 +812,7 @@ function formatSelectionSource(selection) {
  * @param {object} input.selection - selectByStatus() result
  * @param {Object<number, object>} input.envelopes - each member's review-preamble envelope
  * @param {Object<number, object>} [input.memberExtras] - per-member planDispatch fields
- *   (`prdTracker`, `children`, `childEnvelopes`, `closedDecision`)
+ *   (`prdTracker`, `children`, `childEnvelopes`)
  * @param {number} input.cap
  * @param {boolean} [input.agentAvailable]
  * @param {boolean} [input.sequential]
@@ -940,6 +951,7 @@ async function main() {
         issue,
         type: null,
         redirect,
+        redirectInvocation: buildRedirectInvocation(redirect, args),
         reviewNumber: computeReviewNumber(issue.body)
       },
       null,
@@ -991,6 +1003,8 @@ async function main() {
     reviewMode,
     reviewNumber: resolveReviewNumber(reviewNumber, commentCount),
     hasReviewedLabel: (issue.labels || []).some(l => l.name === 'reviewed'),
+    // 2a-iv's verdict (#4497); null for a type with no prior-art-checked criterion and no --prior-art.
+    priorArtSweep: priorArtSweepVerdict({ criteria, issue, warnings: issueWarnings, root: process.cwd(), priorArt: Boolean(args.priorArt) }),
     ...contextFlags(args)
   };
 
@@ -998,6 +1012,81 @@ async function main() {
   envelope.roundTrips = roundTrips;
   reportUnrecognizedFlags(envelope, args);
   process.stdout.write(JSON.stringify(envelope, null, 2) + '\n');
+}
+
+/**
+ * Whether `.claude/metadata/prior-art-sweep.json` can be read and parsed in a
+ * project root — the config a 2a-iv sweep follows.
+ *
+ * @param {string} root
+ * @returns {boolean}
+ */
+function sweepConfigReadable(root) {
+  try {
+    JSON.parse(fs.readFileSync(path.join(root, '.claude', 'metadata', 'prior-art-sweep.json'), 'utf-8'));
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
+/**
+ * The 2a-iv prior-art verdict for the envelope (#4497), or null when the
+ * type carries no `prior-art-checked` criterion and `--prior-art` was not
+ * passed (its `mode` is the `reviewSweep` the explicit path decides with). Materializes an absent
+ * `reviewSweep` first (#2564) — one of its two writers — and decides with the
+ * mode that returns, the body, `createdAt` and whether CREATED_AT_UNAVAILABLE
+ * fired, so the rule substitutes nothing by hand.
+ *
+ * @param {{criteria: object, issue: object, warnings: object[], root: string, priorArt?: boolean}} input
+ * @param {{ensureReviewSweep?: Function, sweepConfigReadable?: Function}} [deps]
+ * @returns {object|null} decideReviewSweep()'s verdict plus `materialized`
+ */
+function priorArtSweepVerdict({ criteria, issue, warnings, root, priorArt = false }, deps = {}) {
+  const typeSpecific = (criteria && criteria.typeSpecific) || [];
+  if (!priorArt && !typeSpecific.some((c) => c && c.id === 'prior-art-checked')) return null;
+  const ensure = deps.ensureReviewSweep || ((cwd) => require('./lib/framework-config.js').ensureReviewSweep(cwd));
+  const readable = deps.sweepConfigReadable || sweepConfigReadable;
+  let materialized = false;
+  let reviewSweep;
+  let configError = null;
+  try {
+    const ensured = ensure(root);
+    materialized = Boolean(ensured.written);
+    reviewSweep = ensured.mode;
+  } catch (e) {
+    configError = `reviewSweep could not be materialized (${e.message}); the default mode applies`;
+  }
+  const { decideReviewSweep } = require('./lib/prior-art-marker.js');
+  const verdict = decideReviewSweep({
+    body: issue && issue.body,
+    createdAt: issue && issue.createdAt,
+    createdAtUnavailable: (warnings || []).some((w) => w && w.code === 'CREATED_AT_UNAVAILABLE'),
+    reviewSweep,
+    sweepConfigReadable: readable(root),
+  });
+  const warning = [configError, verdict.warning].filter(Boolean).join('; ') || null;
+  return { ...verdict, materialized, warning };
+}
+
+/**
+ * The skill call a redirect makes (#4497): the redirect target without its
+ * leading `/`, and the issue with the `--with`, `--mode`, `--force` and
+ * `--prior-art` flags this run was given — the flags the redirected review
+ * accepts. `--prior-art` must survive the redirect (#2725).
+ *
+ * @param {string|null} redirect - `context.redirect`, e.g. `/review-prd`
+ * @param {{issue: number, withExtensions?: string, modeOverride?: string, force?: boolean, priorArt?: boolean}} args - parsed CLI arguments
+ * @returns {{skill: string, args: string}|null} null when there is no redirect
+ */
+function buildRedirectInvocation(redirect, args) {
+  if (typeof redirect !== 'string' || !redirect) return null;
+  const parts = [`#${args.issue}`];
+  if (args.withExtensions) parts.push(`--with ${args.withExtensions}`);
+  if (args.modeOverride) parts.push(`--mode ${args.modeOverride}`);
+  if (args.force) parts.push('--force');
+  if (args.priorArt) parts.push('--prior-art');
+  return { skill: redirect.replace(/^\//, ''), args: parts.join(' ') };
 }
 
 /**
@@ -1052,6 +1141,9 @@ if (require.main === module) {
 
 module.exports = {
   parseArgs,
+  buildRedirectInvocation,
+  priorArtSweepVerdict,
+  sweepConfigReadable,
   contextFlags,
   flagWarnings,
   reportUnrecognizedFlags,

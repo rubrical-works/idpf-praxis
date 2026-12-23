@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  *
  * Fence-aware checkbox and section scanning for issue bodies (#2600).
  *
@@ -44,6 +44,33 @@
 // ─── Fence masking ───
 
 const FENCE_RE = /^\s*(`{3,}|~{3,})/;
+// A list marker ahead of a run: `- ```` opens a fence inside a list item (#4588).
+const LIST_MARKER_RE = /^\s*(?:[-*+]|\d{1,9}[.)])[ \t]+/;
+
+/**
+ * Length of all the list markers leading a line, or 0. Markers nest on one line
+ * (`- 1. ````, #4608); they are consumed one at a time because a repeated group
+ * in the pattern would be a nested quantifier.
+ */
+function listMarkersWidth(line) {
+  let width = 0;
+  let marker;
+  while ((marker = LIST_MARKER_RE.exec(line.slice(width)))) width += marker[0].length;
+  return width;
+}
+
+/**
+ * Width of a line's prefix in columns, a tab advancing to the next multiple of
+ * four (#4619). Every indent compared here is measured by this one rule.
+ */
+function columnWidth(prefix) {
+  let column = 0;
+  for (const ch of prefix) column += ch === '\t' ? 4 - (column % 4) : 1;
+  return column;
+}
+
+/** Leading whitespace of a line in columns. */
+const indentWidth = (line) => columnWidth(line.match(/^\s*/)[0]);
 
 /**
  * Split a body into lines with any trailing CR removed.
@@ -70,8 +97,12 @@ function splitLines(text) {
  * Mark every line that sits inside (or is) a fenced code block.
  *
  * An opening fence that never closes is treated as LITERAL TEXT, so the
- * remainder of the body is still scanned. This deliberately departs from
- * CommonMark, which runs an unclosed block to end of document.
+ * remainder of the body is still scanned, later fenced blocks included. This
+ * deliberately departs from CommonMark, which runs an unclosed block to end of
+ * document.
+ *
+ * A fence opened on a list-marker line ends with its innermost list item: a
+ * non-blank line indented less than that item's content leaves it unclosed.
  *
  * The trade is asymmetric. Issue bodies are hand-written and unbalanced
  * backticks are common; running an unclosed fence to the end would swallow the
@@ -89,21 +120,51 @@ function computeFenceMask(lines) {
   let openIndex = -1;
   let openMarker = '';
   let openIndent = 0;
+  let openInList = false;
+  // Per fence character, the last opener that ran to the end of the body with no
+  // closer. One after it, as long or longer and no deeper, cannot close either,
+  // so it is not rescanned: without this the cost is quadratic in openers.
+  const unclosed = new Map();
 
-  for (let i = 0; i < lines.length; i++) {
-    const m = lines[i].match(FENCE_RE);
+  for (let i = 0; i <= lines.length; i++) {
+    // The open fence never closed: its list item ended, or the body did. It is
+    // literal text, and scanning goes on from the line after it (#4588).
+    if (openIndex !== -1 && (i === lines.length
+        || (openInList && lines[i].trim() !== '' && indentWidth(lines[i]) < openIndent))) {
+      if (i === lines.length) unclosed.set(openMarker[0], { length: openMarker.length, indent: openIndent });
+      i = openIndex;
+      openIndex = -1;
+      continue;
+    }
+    if (i === lines.length) break;
+
+    const start = listMarkersWidth(lines[i]);
+    const m = lines[i].slice(start).match(FENCE_RE);
     if (!m) continue;
     const run = m[1];
-    const indent = m[0].length - run.length;
+    const indent = columnWidth(lines[i].slice(0, start + m[0].length - run.length));
+    const rest = lines[i].slice(start + m[0].length);
+
+    // A backtick later on a backtick line makes it an inline code span opening
+    // a sentence, not a fence (#4588): CommonMark allows none in a backtick
+    // fence's info string. A tilde fence has no such limit.
+    if (run[0] === '`' && rest.includes('`')) continue;
 
     if (openIndex === -1) {
+      const failed = unclosed.get(run[0]);
+      if (failed && run.length >= failed.length && indent <= failed.indent) continue;
       openIndex = i;
       openMarker = run;
       openIndent = indent;
+      openInList = start > 0;
       continue;
     }
-    // Three conditions, each earning its place:
+    // Five conditions, each earning its place:
     //
+    //   no list marker   `- ```` inside a block is content (#4588).
+    //   no info string   only spaces or tabs follow a closing run (#4588). A
+    //                    ```md quoted inside a block is content; closing there
+    //                    exposed every quoted line after it.
     //   same character   a ~~~ never closes a ```; without this a body mixing
     //                    fence styles closes early and leaks the quoted boxes.
     //   at least as long a ``` inside a ```` block is content, not a closer.
@@ -116,16 +177,15 @@ function computeFenceMask(lines) {
     //                    hiding. The bound is relative rather than absolute so
     //                    a fence legitimately indented inside a list item still
     //                    opens and closes normally.
-    if (run[0] === openMarker[0]
+    if (start === 0
+        && /^[ \t\r]*$/.test(rest)
+        && run[0] === openMarker[0]
         && run.length >= openMarker.length
         && indent <= openIndent + 3) {
       for (let j = openIndex; j <= i; j++) mask[j] = true;
       openIndex = -1;
-      openMarker = '';
-      openIndent = 0;
     }
   }
-  // openIndex !== -1 here means an unpaired opening fence; leave it unmasked.
   return mask;
 }
 

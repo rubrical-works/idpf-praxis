@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * @description The /uml diagram store under Construction/UML-Diagrams/ and the idpf-uml-verifier spawn request: resolve a diagram, build its brief, check staleness, record a verification (#4310)
  *
  * `/uml` keeps one diagram per `<Type>/<short-description>.md` (a split
@@ -29,6 +29,7 @@ const YAML = require('yaml');
 const { execFileTimed } = require('./exec.js');
 const { resolveBriefContext, briefContextLines } = require('./specialist-resolver.js');
 const { withFallback } = require('./subagent-fallback.js');
+const { withAgentOverride, spawnLabel } = require('./agent-override.js');
 
 /** The store, relative to the project root. */
 const STORE = 'Construction/UML-Diagrams';
@@ -253,7 +254,8 @@ function buildUmlVerifierRequest({ root, ref }) {
     ...d.sources.map((s) => `- Source: \`${s}\``),
     '- Result schema: `.claude/metadata/uml-verifier-result-schema.json`',
   ];
-  const request = withFallback({ description: `Verify UML diagram ${d.ref}`, subagent_type: ROLE, prompt: lines.join('\n') });
+  // The project's framework-config.json agents override, when set (#4553).
+  const request = withAgentOverride(withFallback({ description: `Verify UML diagram ${d.ref} ${spawnLabel(ROLE, root)}`, subagent_type: ROLE, prompt: lines.join('\n') }), root);
   return { ...request, specialistNotice: ctx.notice };
 }
 

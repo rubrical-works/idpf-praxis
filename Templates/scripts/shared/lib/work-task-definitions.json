@@ -5,8 +5,8 @@
     {
       "order": 1,
       "subject": "Step 1d: Load Conditional Sections",
-      "condition": "context.type == 'epic' || context.type == 'branch' || --nonstop || --concurrent || selection of 2+ issues",
-      "description": "Runs .claude/scripts/shared/lib/work-conditional-sections.js for the run shape and holds its output: only the sections of {frameworkPath}/Reference/work-execution-conditional.md that shape needs (a default-mode epic gets Steps 2b and 2b-ii, never the --nonstop/--concurrent cadence and lifecycle — #3325); their headings in the rule are stubs. A deferred read with no task entry is invisible to compaction recovery — the same silent-skip shape #2763 fixed for the steps themselves — so the read is its own entry. Runs first, before Step 1a, because Step 1b's body lives in the file it loads."
+      "condition": "context.type == 'epic' || context.type == 'branch' || selection of 2+ issues",
+      "description": "Runs .claude/scripts/shared/lib/work-conditional-sections.js for the run shape and holds its output: only the sections of {frameworkPath}/Reference/work-execution-conditional.md that shape needs (an epic gets Steps 1b, 2b, 2b-ii, 2c, 3, 4f, 4g, 6 and 6a, its concurrent plan's test scope and lifecycle included — #3325, #4529, #4533); their headings in the rule are stubs. A deferred read with no task entry is invisible to compaction recovery — the same silent-skip shape #2763 fixed for the steps themselves — so the read is its own entry. Runs first, before Step 1a, because Step 1b's body lives in the file it loads."
     },
     {
       "order": 2,
@@ -17,8 +17,8 @@
     {
       "order": 3,
       "subject": "Step 1b: Epic Complexity Assessment",
-      "condition": "context.type == 'epic' && --nonstop",
-      "description": "Functional epics need stricter TDD enforcement — sets strictTDD which makes the Sub-Agent Review Gate mandatory rather than post-hoc. Body lives in {frameworkPath}/Reference/work-execution-conditional.md, loaded at Step 1d."
+      "condition": "context.type == 'epic'",
+      "description": "Functional epics need stricter TDD enforcement — sets strictTDD which makes the Sub-Agent Review Gate mandatory rather than post-hoc. Every epic run assesses it before its first member starts, flag or not, from the preamble's context.complexity (#4529). Body lives in {frameworkPath}/Reference/work-execution-conditional.md, loaded at Step 1d."
     },
     {
       "order": 4,
@@ -47,14 +47,14 @@
     {
       "order": 8,
       "subject": "Step 2b-ii: Tree-Wide Review Gate",
-      "condition": "context.type == 'epic' || (context.type == 'branch' && --nonstop) || non-epic selection of 2+ issues",
-      "description": "Classifies every issue the run will process before the first acceptance criterion is worked, raising one question over the whole set. Without an entry this step is skipped after compaction, and on a non-epic selection no per-sub-issue gate exists to cover the loss — the review gate is bypassed with nothing reporting it. Body lives in {frameworkPath}/Reference/work-execution-conditional.md, loaded at Step 1d."
+      "condition": "context.type == 'epic' || context.type == 'branch' || selection of 2+ issues",
+      "description": "Classifies every issue the run will process before the first acceptance criterion is worked, raising one question over the whole set — resolve now, drop the flagged members (a selection of two or more only) or stop; only --unreviewed waives it (#4529: every epic, branch tracker and selection of two or more, flag or not). Without an entry this step is skipped after compaction, and on a selection no per-sub-issue gate exists to cover the loss — the review gate is bypassed with nothing reporting it. Body lives in {frameworkPath}/Reference/work-execution-conditional.md, loaded at Step 1d."
     },
     {
       "order": 9,
       "subject": "Step 2c: Proposed Work Order",
-      "condition": "context.proposedOrder present",
-      "description": "Reports the derived sub-issue order against the current one and offers to persist it. The derivation is deliberately incomplete, so it proposes rather than applies; --nonstop removes the per-sub-issue STOP where a wrong order would otherwise be caught. Body lives in {frameworkPath}/Reference/work-execution-conditional.md, loaded at Step 1d."
+      "condition": "context.type == 'epic' || context.type == 'branch'",
+      "description": "Reports the derived sub-issue order against the current one on every epic and branch tracker run, and asks once to persist it when the two differ. The derivation is deliberately incomplete, so it proposes rather than applies; no run STOPs between sub-issues, so this report is where a wrong order is caught (#4529). Body lives in {frameworkPath}/Reference/work-execution-conditional.md, loaded at Step 1d."
     },
     {
       "order": 10,
@@ -130,34 +130,40 @@
       "order": 20,
       "subject": "Step 4f: Full-Suite Regression Sweep",
       "condition": "always",
-      "scope": "per-sub-issue-unless-nonstop",
-      "description": "Scoped per-AC tests can miss cross-cutting regressions; the full sweep at the sub-issue boundary catches them before in_review. Runs once per sub-issue after Step 4c (which follows 4d/4e), before Step 5. Failure blocks the in_review move; commit a fix, re-run, and once it passes re-run Step 4c before Step 5 (#3261). Under --nonstop on an epic or branch tracker it runs once at the end of the run instead, over every processed sub-issue's changed files, after the last sub-issue and before Step 6a; sub-issues move to in_review on their scoped tests, and a failure halts the run with attribution while they stay in_review. Mark this task completed after that sweep."
+      "description": "Scoped per-AC tests can miss cross-cutting regressions; the full sweep catches them. A single issue runs it once after Step 4c (which follows 4d/4e), before Step 5: failure blocks the in_review move; commit a fix, re-run, and once it passes re-run Step 4c before Step 5 (#3261). A run of two or more issues (an epic, a branch tracker or a selection, flag or not) runs it once at the end of the run instead (#4536), over every processed sub-issue's changed files, after the last member and before Step 6a; members move to in_review on their scoped tests, the verdict is posted on the tracker, and a failure the fix loop cannot clear halts the run with attribution, naming the members not yet swept, while they stay in_review. Mark this task completed after that sweep."
     },
     {
       "order": 21,
       "subject": "Step 4g: Independent Review",
       "condition": "always (a skip — --no-review, workReview, no commits, skill absent — is reported, never a pass)",
       "scope": "per-sub-issue",
-      "description": "An unanchored diff-review of the issue's own Refs #N commits through merge-back-gate.js review-plan/review-outcome, before the in_review move (#3457). Runs once per sub-issue, under --nonstop too; a fail buys the top-level reviewCycles fix cycles (default 2), the same in every /work mode, and a fail after the last halts before Step 5 (#4340)."
+      "description": "An unanchored diff-review of the issue's own Refs #N commits through merge-back-gate.js review-plan/review-outcome, before the in_review move (#3457). Runs once per sub-issue; a fail buys the top-level reviewCycles fix cycles (default 2), the same on every /work run, and a fail after the last halts before Step 5 (#4340)."
     },
     {
       "order": 22,
+      "subject": "Step 4h: Review Re-Check",
+      "condition": "always",
+      "scope": "per-sub-issue",
+      "description": "Classifies the issue again before its in_review move (#4549): a body whose acceptance criteria or Files to modify: changed during the run reads stale-reviewed, and the run re-reviews it through one idpf-issue-reviewer with no status move instead of naming /review-issue --force for the user. Once, at the point the body is settled, so several edits cost one review; pending or a failed review stops the issue before in_review; --unreviewed waives it. Its own task so a compaction resume does not skip it on the way to Step 5."
+    },
+    {
+      "order": 23,
       "subject": "Step 5: Move to in_review",
       "condition": "always",
       "scope": "per-sub-issue",
       "description": "Status transition is the handoff to user review."
     },
     {
-      "order": 23,
+      "order": 24,
       "subject": "Step 6: STOP Boundary — Cleanup, Report, Wait",
       "condition": "always",
       "description": "Three-part sequence executed in order: (1) prune invocation-owned tasks from the task list (Step/AC/Sub-issue/preamble prefixes; leave user tasks intact), (2) emit the in_review report, (3) STOP and wait for 'done'. Cleanup is part of the STOP sequence, not a sibling step after it — the task list is the runtime step machine and accumulated tasks pollute compaction recovery if left across the STOP boundary. Hard stop after part (3); closing an issue is irreversible from the workflow's perspective."
     },
     {
-      "order": 24,
-      "subject": "Step 6a: Post-Nonstop Audit",
-      "condition": "--nonstop",
-      "description": "Six audits before the epic moves to in_review, over the processed set (--processed): commit density (warning), AC checkbox (blocking), test coverage (advisory, skill-delegated — invoke tdd-refactor-coverage-audit per sub-issue; degrades gracefully when the skill is absent), announcement pairing (warning; with groups.work on, a processed child with no events is a finding), doc judgment (warning) and Review-State Gate decisions (warning). An end-of-run Step 4f sweep failure blocks beside the AC checkbox audit (#3271). Body lives in {frameworkPath}/Reference/work-execution-conditional.md, loaded at Step 1d."
+      "order": 25,
+      "subject": "Step 6a: Post-Run Audit",
+      "condition": "context.type == 'epic' || context.type == 'branch'",
+      "description": "Every epic and branch tracker run ends with it, flag or not (#4529). Six audits before the epic moves to in_review, over the processed set (--processed): commit density (warning), AC checkbox (blocking), test coverage (advisory, skill-delegated — invoke tdd-refactor-coverage-audit per sub-issue; degrades gracefully when the skill is absent), announcement pairing (warning; with groups.work on, a processed child with no events is a finding), doc judgment (warning) and Review-State Gate decisions (warning). An end-of-run Step 4f sweep failure blocks beside the AC checkbox audit (#3271). Body lives in {frameworkPath}/Reference/work-execution-conditional.md, loaded at Step 1d."
     }
   ]
 }

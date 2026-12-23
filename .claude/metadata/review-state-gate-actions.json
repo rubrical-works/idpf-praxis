@@ -1,44 +1,46 @@
 {
   "$schema": "./review-state-gate-actions-schema.json",
-  "version": 2,
+  "version": 3,
   "_meta": {
     "description": "Action matrix for the /work Step 3 Review-State Gate (#2577), externalized from Reference/work-execution.md (#2765, target identified in #2605). The state names and every rationale blockquote stay inline in the rule; only the state x run-shape lookup lives here.",
     "consumer": "/work Step 3 — re-read from disk at use (rule 01: externalized file references)",
     "classifier": ".claude/scripts/shared/review-state.js",
     "staleReviewed": "#3543: a reviewed label whose recorded body hash no longer matches — mapped exactly like never-reviewed, since the review on record no longer describes the body.",
-    "cleanReviewFirst": "#3537 (version 2): /work reviews a never-reviewed or stale-reviewed issue itself before its first AC instead of warning or offering, because only /review-issue Step 2a-ii writes the Files to modify declaration scope drift, always-protected licensing and --concurrent planning depend on. warn-proceed was removed; a declined stop no longer proceeds unless the waiver flag is passed."
+    "cleanReviewFirst": "#3537 (version 2): /work reviews a never-reviewed or stale-reviewed issue itself before its first AC instead of warning or offering, because only /review-issue Step 2a-ii writes the Files to modify declaration scope drift, always-protected licensing and concurrency planning depend on. warn-proceed was removed; a declined stop no longer proceeds unless the waiver flag is passed.",
+    "preInReview": "#4549: the review action also runs at rule 08 Step 4h, before the in_review move, on a stale-reviewed verdict — a reviewed part changed during the run (acceptance criteria, Files to modify: or other author content, review-state.js signals.changed). One re-review at the point the body is settled, not one per body edit; the shapes are unchanged: a single issue is single, a member of a running run is midRun. It reverses #3925's 'a body edit during /work no longer forces a re-review' for reviewed content; the work-record lines the run writes are excluded from the hash instead.",
+    "midRun": "#4533 (version 3): the shape keyed on the removed nonstop flag went with it (#4526). Every run is nonstop, so the shapes are keyed on when the gate meets the issue: before the run starts (single, batch) a human is present to answer; once the run is under way (midRun: an issue added mid-run, #4532, or a member whose review ends pending after the run has started) nobody is, so findings-pending halts."
   },
   "states": ["never-reviewed", "findings-pending", "reviewed-clean", "stale-reviewed", "indeterminate"],
   "shapes": {
     "single": "Single interactive issue",
-    "batch": "Batch (--issues / --status), epic, branch tracker",
-    "nonstop": "--nonstop"
+    "batch": "Batch (--issues / --status), epic, branch tracker — classified once, before the run starts",
+    "midRun": "An issue the gate meets after the run has started"
   },
   "actions": {
     "never-reviewed": {
       "single":  { "action": "review" },
       "batch":   { "action": "review" },
-      "nonstop": { "action": "review" }
+      "midRun":  { "action": "review" }
     },
     "findings-pending": {
       "single":  { "action": "stop",         "offer": "/resolve-review #$ISSUE" },
       "batch":   { "action": "stop",         "offer": "/resolve-review #$ISSUE" },
-      "nonstop": { "action": "halt" }
+      "midRun":  { "action": "halt" }
     },
     "reviewed-clean": {
       "single":  { "action": "proceed" },
       "batch":   { "action": "proceed" },
-      "nonstop": { "action": "proceed" }
+      "midRun":  { "action": "proceed" }
     },
     "stale-reviewed": {
       "single":  { "action": "review" },
       "batch":   { "action": "review" },
-      "nonstop": { "action": "review" }
+      "midRun":  { "action": "review" }
     },
     "indeterminate": {
       "single":  { "action": "proceed" },
       "batch":   { "action": "proceed" },
-      "nonstop": { "action": "proceed" }
+      "midRun":  { "action": "proceed" }
     }
   },
   "neverPrompt": ["reviewed-clean", "indeterminate"],
@@ -47,9 +49,9 @@
     "waives": ["never-reviewed", "stale-reviewed", "findings-pending"]
   },
   "actionMeanings": {
-    "review": "Review the issue before its first AC through one idpf-issue-reviewer agent (node .claude/scripts/shared/lib/issue-reviewer-brief.js --issue N, --stale for stale-reviewed; always --step-wise), with no status move. Its verdict decides: reviewed proceeds; pending is handled as findings-pending for the same shape; a failed review (labelAssigned null, or the reviewer failed) stops — never treated as clean.",
+    "review": "Review the issue before its first AC through one idpf-issue-reviewer agent (node .claude/scripts/shared/lib/issue-reviewer-brief.js --issue N, --stale for stale-reviewed; always --step-wise), with no status move. Its verdict decides: reviewed proceeds; pending is handled as findings-pending for the same shape; a failed review (labelAssigned null, or the reviewer failed) stops — never treated as clean. It runs again at rule 08 Step 4h, before the in_review move, on a fresh stale-reviewed verdict (never a recorded gate decision; report the verdict's signals.changed), still with no status move: reviewed continues to Step 5, pending or a failed review stops the issue before in_review; the waiver flag skips it, and the run report names the waived issue.",
     "stop": "STOP and offer the named command via AskUserQuestion; accepting hands off to it and STOPs with the issue's status unchanged; declining also STOPs unless the waiver flag (--unreviewed) was passed.",
-    "halt": "Halt the --nonstop run as a HALT-class failure (`findings-pending`) — Reference/work-execution-conditional.md § Step 6 failure classes.",
+    "halt": "Halt the run as a HALT-class failure (`findings-pending`) — Reference/work-execution-conditional.md § Step 6 failure classes.",
     "proceed": "Proceed without prompting."
   }
 }

@@ -2,7 +2,8 @@
 name: idpf-implementer
 description: "IDPF framework implementer. Implements one issue's acceptance criteria in its own worktree under TDD, committing per AC, and returns a JSON result. Spawned by /work on its default path, once per issue or once per group member under --concurrent; not under --inline, where the main session implements. Not for general use."
 tools: Read, Write, Edit, Glob, Grep, Bash
-model: inherit
+model: sonnet
+effort: high
 omitClaudeMd: true
 ---
 

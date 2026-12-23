@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * workflow-trigger.js
  *
  * UserPromptSubmit hook that:
@@ -13,6 +13,7 @@
  * 6. Detects 'done' trigger and routes to /done command (#1200)
  * 7. Detects 'review #N' and routes to /review-issue command (#1210)
  * 8. Appends the fired route's routing notes from trigger-patterns.json (#2999)
+ * 9. Detects 'add #N to work' and routes it to the /work run in progress (#4531)
  *
  * Trigger prefixes: bug:, enhancement:, idea:, proposal:
  * Work command: work #N (validates branch assignment, provides branch context)
@@ -194,7 +195,7 @@ function readTriggerPatterns() {
  * note id that resolves to nothing — contributes nothing, and the caller's
  * [INVOKE: …] payload is then byte-identical to what it was before #2999.
  *
- * @param {string} route - 'workflowTrigger' | 'review' | 'work' | 'done'
+ * @param {string} route - 'workflowTrigger' | 'review' | 'work' | 'addToWork' | 'done'
  * @returns {string}
  */
 function routingNoteFor(route) {
@@ -245,6 +246,8 @@ const TRIGGER_DATA = readTriggerPatterns();
 const TRIGGER_RE = {
     workflowTriggerPrefix: compilePattern(TRIGGER_DATA.patterns, 'workflowTriggerPrefix'),
     workTrigger: compilePattern(TRIGGER_DATA.patterns, 'workTrigger'),
+    addToWork: compilePattern(TRIGGER_DATA.patterns, 'addToWork'),
+    addToWorkUsage: compilePattern(TRIGGER_DATA.patterns, 'addToWorkUsage'),
     doneTrigger: compilePattern(TRIGGER_DATA.patterns, 'doneTrigger'),
     reviewAtStart: compilePattern(TRIGGER_DATA.patterns, 'reviewAtStart'),
     reviewAllInStatus: compilePattern(TRIGGER_DATA.patterns, 'reviewAllInStatus'),
@@ -298,6 +301,12 @@ function handlePrompt() {
         // Broad "work" trigger - matches any prompt starting with "work "
         // We'll opportunistically extract issue numbers or status later
         const workTrigger = matches(TRIGGER_RE.workTrigger, prompt);
+        // Add-to-work trigger (#4531) - "add #N [#N…] to work [flags]" adds
+        // issues to the /work run in progress. Anchored at both ends and
+        // disjoint from workTrigger, whose matches it never changes.
+        // "add to work" with no issue number is answered with the usage.
+        const addToWorkTrigger = matches(TRIGGER_RE.addToWork, prompt)
+            || matches(TRIGGER_RE.addToWorkUsage, prompt);
         // Done trigger - matches standalone "done" or "done #N" at message start
         // Contextual detection happens later (queries active issues)
         const doneTrigger = matches(TRIGGER_RE.doneTrigger, promptLower);
@@ -335,7 +344,7 @@ function handlePrompt() {
         const isHarnessFrame = matches(TRIGGER_RE.harnessFrame, prompt);
         const testPlanApprovalTrigger =
             hasApprovalVerb && hasTestPlanRef && hasStrictIssueRef && !workTrigger && !reviewTrigger
-            && !isHarnessFrame;
+            && !isHarnessFrame && !addToWorkTrigger;
         // Analysis trigger - detect analysis keywords with issue references
         // This prevents "evaluate #123" from drifting into implementation
         // Analysis keeps loose matching (bare numbers) since it's non-mutating (read-only)
@@ -357,9 +366,10 @@ function handlePrompt() {
         // "bug: check #12 ..." printed the /bug invocation and ANALYSIS MODE.
         // The routed command creates an issue and STOPs, so nothing is lost.
         const analysisMatch = hasAnalysisKeyword && hasIssueRef && !workTrigger && !reviewTrigger
-            && !reviewStatusTrigger && !testPlanApprovalTrigger && !isHarnessFrame && !triggerMatch;
+            && !reviewStatusTrigger && !testPlanApprovalTrigger && !isHarnessFrame && !triggerMatch
+            && !addToWorkTrigger;
 
-        if (!isCommandRequest && !triggerMatch && !workTrigger && !doneTrigger && !reviewTrigger && !reviewStatusTrigger && !testPlanApprovalTrigger && !analysisMatch) {
+        if (!isCommandRequest && !triggerMatch && !workTrigger && !addToWorkTrigger && !doneTrigger && !reviewTrigger && !reviewStatusTrigger && !testPlanApprovalTrigger && !analysisMatch) {
             process.exit(0);
         }
 
@@ -385,6 +395,52 @@ function handlePrompt() {
                 hookSpecificOutput: {
                     hookEventName: "UserPromptSubmit",
                     additionalContext: `[LIST-COMMANDS: Display the following detailed command list to the user in a clean formatted way.]\n\n${detailedCommands}`
+                }
+            };
+            console.log(JSON.stringify(output));
+            process.exit(0);
+        }
+
+        // Handle 'add #N to work' (#4531), ahead of the work trigger. The hook
+        // names each issue and its flags for the run in progress; admitting or
+        // refusing each one is the running run's, through its run state.
+        if (addToWorkTrigger) {
+            const issues = [...new Set(
+                [...prompt.matchAll(/#(\d+)|\bissue\s+(\d+)/gi)].map((m) => m[1] || m[2])
+            )];
+            const { flags } = extractFlags(
+                prompt,
+                getRecognizedFlags('/work'),
+                getRestOfLineFlags('/work')
+            );
+            if (!issues.length) {
+                const output = {
+                    decision: 'block',
+                    reason: 'No issue number was given, so nothing was queued.\n\nUsage: add #N to work'
+                };
+                console.log(JSON.stringify(output));
+                process.exit(0);
+            }
+            const refs = issues.map((n) => `#${n}`).join(' ');
+            const runStates = findRunStateFiles(process.cwd());
+            if (!runStates.length) {
+                // No run to add to: a block, so nothing is queued and the
+                // reason reaches the user, with the command that starts one.
+                const output = {
+                    decision: 'block',
+                    reason: `There is no /work run in progress to add ${refs} to, so nothing was queued.\n\nTo start one: work ${flags ? `${refs} ${flags}` : refs}`
+                };
+                console.log(JSON.stringify(output));
+                process.exit(0);
+            }
+            const directive = `[ADD TO WORK: ${flags ? `${refs} ${flags}` : refs}]\n`
+                + `Add ${issues.length === 1 ? 'this issue' : 'these issues'} to the /work run in progress, through its run state (${runStates.join(', ')}). `
+                + `The running run admits or refuses each one; do not start a new /work run for ${issues.length === 1 ? 'it' : 'them'}.\n`;
+            const output = {
+                systemMessage: 'Success',
+                hookSpecificOutput: {
+                    hookEventName: 'UserPromptSubmit',
+                    additionalContext: withRoutingNote(directive, 'addToWork')
                 }
             };
             console.log(JSON.stringify(output));
@@ -985,6 +1041,54 @@ function parseWorkIssues(prompt) {
 }
 
 /**
+ * The rolling run state files of the /work runs in progress, by name (#4531).
+ *
+ * A multi-member run keeps its run state in `.tmp-rolling-<tracker>.json`, and
+ * a selection run in `.tmp-rolling-<tracker>-selection.json` (work-preamble.js
+ * writes it; the next-steps CLI in concurrent-orchestration-cli.js rewrites it
+ * after every call). Once the run ends or halts, nextSteps sets `ended: true`
+ * in it, and a gate halt, after which the parent calls next-steps no more,
+ * has merge-back-gate.js set it through `--state`: a merge-back halt (#4543),
+ * an `outcome` halt and a batch's `group-tier1` halt (#4545), so a state file
+ * still lacking `ended` is a run in progress. So is one that finished its other
+ * members and awaits its final STOP — `ended` with `awaitingStop` and no
+ * `halted` (#4537) — since an addition then reopens the run.
+ *
+ * The run ledger `.tmp-concurrent-<key>.json` is deliberately not read: it
+ * outlives a finished or halted run, so a later run can resume the worktrees
+ * it kept, and a leftover ledger would read as a run that is not there.
+ *
+ * An unreadable directory or file, or one that does not parse to an object,
+ * reads as no run, so `add #N to work` queues nothing.
+ *
+ * @param {string} root - the project root
+ * @returns {string[]} file names, sorted
+ */
+function findRunStateFiles(root) {
+    let names;
+    try {
+        names = fs.readdirSync(root);
+    } catch (_e) {
+        return [];
+    }
+    return (Array.isArray(names) ? names : [])
+        .filter((name) => /^\.tmp-rolling-[A-Za-z0-9_-]+\.json$/.test(String(name)))
+        .filter((name) => {
+            try {
+                const state = JSON.parse(fs.readFileSync(path.join(root, name), 'utf8'));
+                if (!state || typeof state !== 'object' || Array.isArray(state)) return false;
+                // #4537: a run that finished its other members and awaits its final
+                // STOP (`awaitingStop`, never halted) still takes an addition, as
+                // concurrent-orchestration.js admissionRefusal does: the add reopens it.
+                return state.ended !== true || (state.awaitingStop === true && state.halted !== true);
+            } catch (_e) {
+                return false;
+            }
+        })
+        .sort();
+}
+
+/**
  * The board's status aliases, from `.gh-pmu.json` `fields.status.values` (#2782).
  *
  * Returns the KEYS (`ready`, `in_review`, `parking_lot`, …), which are the
@@ -1400,6 +1504,7 @@ function getDetailedCommands(forceRefresh = false) {
 | \`idea: <title>\` | Alias for proposal: |
 | \`work #N\` | Start working on an issue |
 | \`work all in <status>\` | Batch work on issues by status (routes to \`/work --status <status>\`) |
+| \`add #N to work\` | Add issues to the /work run in progress (\`--assign\`, \`--reopen\` pass through) |
 | \`done [#N]\` | Complete issue (in_review → done) |
 | \`review #N\` | Route to /review-issue |
 | \`review all in <status>\` | Batch review of issues by status (routes to \`/review-issue --status <status>\`) |
@@ -1488,6 +1593,7 @@ function getAgileDetailedCommands() {
 | \`idea: <title>\` | Alias for proposal: |
 | \`work #N\` | Start working on an issue (validates branch, extracts auto-TASK) |
 | \`work all in <status>\` | Batch work on issues by status (routes to \`/work --status <status>\`) |
+| \`add #N to work\` | Add issues to the /work run in progress (\`--assign\`, \`--reopen\` pass through) |
 | \`done [#N]\` | Complete issue (in_review → done) |
 | \`review #N\` | Route to /review-issue |
 | \`review all in <status>\` | Batch review of issues by status (routes to \`/review-issue --status <status>\`) |

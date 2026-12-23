@@ -1,7 +1,7 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
- * @description Branch diff helpers. Exports BASE_REF_CANDIDATES, resolveBranchBase(), changedFilesSinceBase() and classifyFindingRange() and reviewRecordFreshness() — the one definition of "what this branch changed" shared by /code-review --diff and announce.js.
+ * @framework-script 0.132.0
+ * @description Branch diff helpers. Exports BASE_REF_CANDIDATES, resolveBranchBase(), resolveIssueStartSha(), changedFilesSinceBase() and classifyFindingRange() and reviewRecordFreshness() — the one definition of "what this branch changed" shared by /code-review --diff and announce.js.
  * @checksum sha256:placeholder
  *
  * This script is provided by the framework and may be updated.
@@ -19,6 +19,11 @@
  *
  * Node built-ins only — deployed helpers may not require undeclared externals.
  *
+ * CLI (#4503): node .claude/scripts/shared/lib/branch-diff.js --issue-start-sha <N>
+ * prints {"ok":true,"issue":N,"startSha":<sha|null>} — /work Step 6a audit (3)
+ * passes startSha to the coverage audit as --since-commit. Exit 0 done, 1 a
+ * git call failed, 2 bad arguments.
+ *
  * Refs #3114
  */
 
@@ -29,6 +34,8 @@ const path = require('path');
 const { execFileTimed } = require('./exec.js');
 // Undo git's C-style quoting of a path (#3170); shared since #3382.
 const { unquoteGitPath } = require('./git-path.js');
+// Boundary-anchored `Refs #N` grep (#2467): #12 never matches #120.
+const { issueRefGrepPattern } = require('./issue-ref-match.js');
 
 const GIT_TIMEOUT_MS = 10000;
 // A release branch's -U0 diff runs to megabytes; Node's 1 MB default failed it
@@ -120,6 +127,36 @@ function resolveBranchBase(options = {}) {
     };
   }
   return { ok: true, ref: nearest.ref, sha: nearest.sha, tried: refs };
+}
+
+/**
+ * The SHA an issue's work on this branch started from (#4503): the parent of
+ * its first boundary-anchored `Refs #N` commit since the branch's merge-base
+ * (resolveBranchBase), or null when the branch has none. Shared by /work Step
+ * 6a audit (3) and the dev-only Step 4d/4e triggers (sub-issue-triggers.js),
+ * so the two cannot derive different ranges.
+ *
+ * With no resolvable base the whole history is searched. When the first
+ * commit is the repository's root commit, which has no parent, the empty tree
+ * is returned: `git diff <empty-tree>..HEAD` then covers every file.
+ *
+ * @param {{issue: number, cwd?: string}} options
+ * @returns {string|null}
+ */
+function resolveIssueStartSha({ issue, cwd } = {}) {
+  const base = resolveBranchBase({ cwd });
+  const range = base.ok ? [`${base.sha}..HEAD`] : [];
+  const shas = git(['log', '--format=%H', `--grep=${issueRefGrepPattern(issue)}`, ...range], cwd)
+    .split('\n').map((l) => l.trim()).filter(Boolean);
+  if (shas.length === 0) return null;
+  // `<sha> <parent>...`: a root commit lists no parent. Asked, not caught, so
+  // a failed git call throws instead of reading as a root commit.
+  const parent = git(['rev-list', '--parents', '-n', '1', shas[shas.length - 1]], cwd).trim().split(/\s+/)[1];
+  if (parent) return parent;
+  // Hashed, not hard-coded, so a SHA-256 repository gets its own empty tree.
+  return execFileTimed('git', ['hash-object', '-t', 'tree', '--stdin'], {
+    cwd: cwd || process.cwd(), input: '', stdio: ['pipe', 'pipe', 'pipe'], timeout: GIT_TIMEOUT_MS,
+  }).trim();
 }
 
 /** `-c core.quotePath=false` keeps non-ASCII paths literal instead of octal-quoted. */
@@ -402,6 +439,7 @@ module.exports = {
   formatRecordLine,
   BASE_REF_CANDIDATES,
   resolveBranchBase,
+  resolveIssueStartSha,
   changedFilesSinceBase,
   classifyFindingRange,
   parseRanges,
@@ -409,3 +447,19 @@ module.exports = {
   isReviewOutputPath,
   reviewRecordFreshness,
 };
+
+if (require.main === module) {
+  const argv = process.argv.slice(2);
+  const i = argv.indexOf('--issue-start-sha');
+  const issue = i === -1 ? NaN : Number(argv[i + 1]);
+  if (!Number.isInteger(issue) || issue <= 0) {
+    process.stdout.write(JSON.stringify({ ok: false, error: 'Usage: branch-diff.js --issue-start-sha <issue-number>' }) + '\n');
+    process.exit(2);
+  }
+  try {
+    process.stdout.write(JSON.stringify({ ok: true, issue, startSha: resolveIssueStartSha({ issue }) }) + '\n');
+  } catch (err) {
+    process.stdout.write(JSON.stringify({ ok: false, error: err && err.message ? err.message : String(err) }) + '\n');
+    process.exit(1);
+  }
+}

@@ -2,7 +2,8 @@
 name: idpf-uml-verifier
 description: "IDPF framework UML verifier. Re-reads one stored diagram's source and checks each diagram element against it, replying with a per-element JSON result. Spawned by /uml --verify (#4310); read-only; not for general use."
 tools: Read, Glob, Grep, Bash
-model: inherit
+model: haiku
+effort: low
 omitClaudeMd: true
 ---
 

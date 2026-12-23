@@ -1,6 +1,6 @@
 ---
-version: "v0.131.0"
-description: Show or set this project's IDPF --nonstop fix-attempt limit and /work review fix-cycle limit.
+version: "v0.132.0"
+description: Show or set this project's IDPF /work fix-attempt limit and /work review fix-cycle limit.
 argument-hint: "[--attempts N] [--review-cycles N] [--reset] [--help]"
 copyright: "Rubrical Works (c) 2026"
 ---
@@ -8,8 +8,8 @@ copyright: "Rubrical Works (c) 2026"
 <!-- MANAGED -->
 # /nonstop-config
 Show or set `framework-config.json` → `nonstopFixes`:
-- `attempts`: automatic fix attempts `/work --nonstop` makes per failure (Step 4f sweep fixes) before halting. Integer 1–5; absent → 2.
-- top-level `reviewCycles`: review fix cycles a review asks for (Step 4g and the Merge-Back Review Gate) before a `fail` halts and a still-flagged correctness finding is filed or logged. Integer 1–5; absent → 2. **Applies in every `/work` mode alike** (neither flag, `--nonstop`, `--concurrent`, both). A retired `nonstopFixes.reviewCycles` is honored with a warning (top-level wins when both set); any write moves it out, never writes it.
+- `attempts`: automatic fix attempts a `/work` run makes per failure (Step 4f sweep fixes) before halting. Integer 1–5; absent → 2.
+- top-level `reviewCycles`: review fix cycles a review asks for (Step 4g and the Merge-Back Review Gate) before a `fail` halts and a still-flagged correctness finding is filed or logged. Integer 1–5; absent → 2. **Applies in every `/work` mode alike** (`/work` has one run shape, #4527: one issue or many, the same limit). A retired `nonstopFixes.reviewCycles` is honored with a warning (top-level wins when both set); any write moves it out, never writes it.
 MANAGED — no `USER-EXTENSION` blocks; a project changes the value, not the command.
 ## Arguments
 | Argument | Required | Description |

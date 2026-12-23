@@ -2,7 +2,8 @@
 name: idpf-diff-reviewer
 description: "IDPF framework diff reviewer. Reviews one issue's commit range against its acceptance criteria and the charter, following the diff-review skill, and writes one findings JSON file. Spawned by /work Step 4g and the Merge-Back Review Gate Tier 3; not for general use."
 tools: Read, Glob, Grep, Bash, Write
-model: inherit
+model: sonnet
+effort: high
 omitClaudeMd: true
 ---
 

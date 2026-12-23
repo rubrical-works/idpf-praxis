@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * concurrent-orchestration.js — The parent's step sequence for
  * `/work --concurrent` (#3129, PRD Concurrent-Work Story 1.12)
  *
@@ -11,38 +11,41 @@
  *   - each MEMBER agent owns Step 3 only: the TDD cycle, in its own worktree
  *     (`isolation: "worktree"`), committing per AC with `Refs #N`.
  * So every per-issue guarantee of sequential `/work` holds per member: the
- * gates fire once each, event 1 is matched by event 2, and — in default mode
- * — the Step 4f sweep precedes the `in_review` move. Under `--nonstop` one
- * end-of-run sweep follows every `in_review` move instead, and a halt names
- * the processed members it never covered (#3202).
+ * gates fire once each and event 1 is matched by event 2. A run of two or
+ * more members moves each to `in_review` on its scoped tests, and one
+ * end-of-run Step 4f sweep follows every `in_review` move; a halt names the
+ * processed members it never covered (#3202, #4536). A one-member run keeps
+ * its own Step 4f before its `in_review` move.
  *
- * `buildRun` turns a concurrency plan (`concurrency-plan.js` — groups by
- * dependency layer, then the sequential tail) into that sequence:
- *   group: gates + event 1 per member → spawn each member (one slot each) →
- *          the Merge-Back Review Gate per member (Tiers 1–3; the reviewer
- *          reuses its implementer's slot — #3130) → merge-back in Processing
- *          Order → worktree teardown → Steps 4–4f, 5, event 2 and the report
- *          per member → STOP (default mode only)
- *   tail:  each member as sequential `/work`, the parent working Step 3
- *          inline, with the default per-member STOP
- *   end:   one run-level Step 4f over every processed member, then the
- *          nonstop summary (`--nonstop` only)
- * `--nonstop` removes every STOP and reports each member as it reaches
- * `in_review`; it also drops the per-group and per-tail-member Step 4f for
- * that single end-of-run sweep (#3202).
+ * `nextSteps` is the rolling schedule (#3274), and every run of two or more
+ * issues runs it (#4528 — the fixed groups are gone). It turns a concurrency
+ * plan (`concurrency-plan.js` — layers, in-plan dependencies and the run-last
+ * tail) into that sequence, one call per recorded event:
+ *   start: a member starts when an agent slot frees and every member it
+ *          depends on has merged back — gates + event 1, then its spawn in its
+ *          own worktree; a lone runnable member is spawned too, never worked
+ *          inline, and `--agents 1` starts one member at a time
+ *   gate:  the Merge-Back Review Gate per member (Tiers 1–3; the reviewer
+ *          reuses its implementer's slot — #3130), then its merge-back
+ *   batch: every merged member not yet batched — teardown, reconcile, the
+ *          post-merge pass, then Steps 4–4c, 5, event 2 and the report each
+ *   tail:  once every other member has passed, each tail member alone, in its
+ *          own worktree through an agent, with a tail-start step naming why
+ *          the plan could not prove it safe beside the others
+ *   end:   one run-level Step 4f over every processed member, the Step 6a
+ *          post-run audit on an epic or branch tracker run (#4529), then the
+ *          run summary
+ * No run STOPs after a sub-issue or sweeps per sub-issue, flag or not
+ * (#4527, #4536, #4529).
  *
  * The helper returns spawn REQUESTS; the Agent call itself is a model tool
  * call it cannot make, and the Story 1.22 qa-required live run checks that
  * the session passes the request through unchanged.
  *
- * Under `--nonstop` the parent follows `nextSteps` instead — the rolling
- * schedule (#3274): a member starts when a slot frees, not when its group
- * drains. Default mode keeps the fixed groups and their per-group STOP.
- *
  * Pure over its inputs: no gh, no git, no disk — except the CLI runners,
  * which live in concurrent-orchestration-cli.js (#4434) and are re-exported
  * here. These touch disk:
- *   `next-steps`, `replan`, `record-regenerated` — read and write the run state;
+ *   `next-steps`, `record-regenerated` — read and write the run state;
  *   `record-spawn` — reads and writes the run ledger;
  *   `resume-brief` — reads and rewrites the member's brief;
  *   `scope-request` — reads the member result and the scope-drift protected
@@ -63,7 +66,7 @@
 const PARENT_STEPS = Object.freeze([
   '1', '1c', '2b', '2b-ii', '2c',
   'review-state-gate', 'pre-work-status-gate', 'event-1',
-  '4', '4a', '4b', '4c', '4d', '4e', '4f',
+  '4', '4a', '4b', '4c', '4d', '4e', '4f', '4h',
   'merge-back', '5', 'event-2', '6',
 ]);
 
@@ -72,30 +75,20 @@ const MEMBER_STEPS = Object.freeze(['3']);
 
 const PRE_WORK = ['review-state-gate', 'pre-work-status-gate', 'event-1'];
 // Rule 08's order (#3261): Step 4c after 4d/4e, so their commits are logged
-// and gated in the same pass.
-const POST_WORK = ['4', '4a', '4b', '4d', '4e', '4c', '4f', '5', 'event-2'];
+// and gated in the same pass; Step 4h's review re-check right before Step 5 (#4549).
+const POST_WORK = ['4', '4a', '4b', '4d', '4e', '4c', '4f', '4h', '5', 'event-2'];
 
 /** The entry points the gate and teardown steps name (#3158). */
 const GATE_CLI = 'node .claude/scripts/shared/lib/merge-back-gate.js';
 const TEARDOWN_CLI = 'node .claude/scripts/shared/lib/worktree-teardown.js';
 
-/**
- * group-tier1's suite-reuse flags (#3774): each member's Tier 1 sha (its
- * document is .tmp-gate-<N>-tier1.json) and --clean-merge, so a pass over the
- * very tree Tier 1 tested reuses its suite results instead of repeating them.
- */
-const SUITE_REUSE_FLAGS = ' --member-tier1-sha <N>=<its tier1 --out sha256> per member [--clean-merge if no merge conflicted]';
-
-/** How a post-merge step reports the suite reuse (#3774). */
 // #4315: the run-level Step 4f sweep tests the merged tree after the last
 // batch, so a rolling batch's post-merge pass defers its suite runs to it.
 const DEFER_SUITES_NOTE = 'Report outcome.suitesDeferred: under --defer-suites the pass runs no suite — the suites deferred to Step 4f, which tests the merged tree after the last batch — except one whose testing.suites[] entry or named runner configuration this batch changed, which runs here; every mechanical check still runs, and the exclusive and cannot-narrow suites stay with the run-end deferred-suites step.';
-const SUITE_REUSE_NOTE = 'Report outcome.suiteReuse when present: the suites Tier 1 ran were reused, not re-run, over the tree it names; a conflict, a regenerated path or a different tree re-runs them (tier1.suiteReuse.reason), and deferred suites always run.';
 /**
  * A post-merge failure that belongs to a member's worktree (#4094, #4177):
- * group-tier1's report-group outcome carries worktreeReport under both
- * schedules: a kept worktree under fixed groups, a running sibling's under the
- * rolling schedule. One sentence for both steps, so they cannot drift.
+ * group-tier1's report-group outcome carries worktreeReport: a kept worktree,
+ * or a running sibling's under the rolling schedule.
  */
 const WORKTREE_REPORT_NOTE = "A failure only under a member's kept or running .tmp-wt-* worktree is that member's, not this pass's: report outcome.worktreeReport and continue (#4094).";
 const ORCH_CLI = 'node .claude/scripts/shared/lib/concurrent-orchestration.js';
@@ -111,7 +104,25 @@ const { DEFAULT_MAX_AGENTS: DEFAULT_FIX_SLOTS } = require('./concurrency-plan.js
  * outcome reads for scope (#3263); the scratch-clear steps remove it later.
  */
 const holdTier1 = (nums) => nums.map((n) => ` --hold-tier1 ${n}`).join('');
+/**
+ * The merge-back CLI's agent options (#4542): the run's count, source and
+ * other sessions ride in as flags and its halt report prints the
+ * agentCountLine. '' when no count is known. The single-issue path has no run
+ * state; a rolling run's merge-back also gets --state, which a halt marks
+ * ended (#4543).
+ */
+function agentFlags({ maxAgents, source, otherSessions } = {}) {
+  if (!Number.isInteger(maxAgents)) return '';
+  return ` --max-agents ${maxAgents} --agent-source ${source || 'unrecorded'}${Number.isInteger(otherSessions) ? ` --other-sessions ${otherSessions}` : ''}`;
+}
 const RECLAIM_NOTE = 'Exit 0 → merge-back has reclaimed each merged member (its envelope\'s reclaimed and kept); the teardown step reports them.';
+/**
+ * #4530: a merge onto another session's commit is reported, not halted on —
+ * the commits (external), each file both sides changed and the members whose
+ * suites the post-merge pass re-runs (conditional § Step 3 names the rest).
+ * Short: every batch's merge-back repeats it (#3280 size bound).
+ */
+const EXTERNAL_NOTE = 'Report its externalReport when present (#4530).';
 
 /**
  * Parent step kinds that carry no `instruction`, each with the reason (#3158).
@@ -122,7 +133,7 @@ const RECLAIM_NOTE = 'Exit 0 → merge-back has reclaimed each merged member (it
  * any other id carries an instruction.
  */
 const STEP_INSTRUCTION_EXEMPT = Object.freeze({
-  spawn: 'Carries its own Agent request (description, isolation, prompt); the parent passes it to the Agent tool unchanged, so there is nothing else to run.',
+  spawn: 'Carries its own Agent request (description, isolation, prompt, and model and effort when the project overrides them, #4553); the parent passes it to the Agent tool unchanged, so there is nothing else to run.',
   'review-skip': 'Carries its reason (--no-review); the parent reports the skip, and Tier 3 is not run, so there is nothing to invoke.',
   'gate-stop': 'Records that the Review-State Gate stopped this member; nothing runs for it, which is the point of the step.',
   excluded: 'Records a member the selection review gate excluded before any spawn (#3846); nothing runs for it, and the run report names it.',
@@ -130,14 +141,14 @@ const STEP_INSTRUCTION_EXEMPT = Object.freeze({
   halt: 'Carries its own report, the --nonstop halt text; the parent prints it and stops.',
   report: 'Carries its own text, the Sub-issue → In Review line the parent prints.',
   stop: 'Rule 08 Step 6 defines the STOP sequence: prune, report, event 2, STOP.',
-  summary: 'Rule 08 Steps 6 and 6a define the run summary — the nonstop summary, or under the groups schedule the run report in `text` (#3846); `repeats` names what it repeats.',
+  summary: 'Rule 08 Steps 6 and 6a define the run summary — the nonstop summary; `repeats` names what it repeats.',
 });
 
 /**
  * What `/work --nonstop` does with each failure (#4035): FIX it (bounded by
  * `nonstopFixes.attempts`, counted by announce-ledger.js `fix-attempt`),
- * RETRY it ONCE, or HALT. Default mode is unchanged: a human steps in at every
- * STOP. The conditional spec's § Step 6 table is this list in prose, and a
+ * RETRY it ONCE, or HALT. Without --nonstop the end-of-run sweep is FIX class
+ * too (#4536); every other failure stops the run. The conditional spec's § Step 6 table is this list in prose, and a
  * contract test keeps the two in step.
  */
 const NONSTOP_FAILURE_CLASSES = Object.freeze({
@@ -178,11 +189,56 @@ function sweepFixOnFailure({ slots = null } = {}) {
 }
 
 /**
+ * The Step 6a post-run audit (#4529): every epic and branch tracker run ends
+ * with it, flag or not, after the run-level Step 4f and before the run
+ * report. A selection has no tree root, so it has none. `finishOnly` and
+ * `carried` name the members whose Review-State Gate decision an earlier
+ * invocation recorded (audit 6). The conditional file § Step 6a carries the
+ * rest: audit (3)'s per-member coverage skill and the blocking rules.
+ *
+ * @param {{members: number[], finishOnly?: number[], carried?: number[]}} input
+ * @returns {object} A parent step
+ */
+function auditStep({ members, finishOnly = [], carried = [] }) {
+  const ids = (list) => list.join(',');
+  const flags = `${finishOnly.length ? ` --finish-only ${ids(finishOnly)}` : ''}${carried.length ? ` --carried ${ids(carried)}` : ''}`;
+  return {
+    kind: 'audit', step: '6a', owner: 'parent', scope: 'run', members: [...members],
+    // Short: the conditional § Step 6a carries the rest (#3280 size bound).
+    instruction: `Post-run audit (conditional § Step 6a): \`node .claude/scripts/shared/nonstop-audit.js --issue <root> --processed ${ids(members)}${flags}\`.`,
+  };
+}
+
+/**
+ * The run-level Step 4f (#3202), on every run of two or more members
+ * (#4536): one full sweep over every processed member after the last one,
+ * FIX class (#4035). It records its verdict on the tracker, pass or fail, as
+ * work-preamble.js buildSweepVerdictMarker, the record /done reads before it
+ * pushes. A halt from its fix loop leaves every processed member in_review
+ * and unswept: `onHalt` carries those members, the tracker marker to post and
+ * the resume command, which `onFailure` names rather than repeats (#3280 size
+ * bound).
+ *
+ * @param {{members: number[], slots?: number|null, resume: string}} input
+ * @returns {object} A parent step
+ */
+function runSweepStep({ members, slots = null, resume, stateFile = null }) {
+  const marker = buildUnsweptMarker(members);
+  return {
+    kind: 'step', step: '4f', owner: 'parent', scope: 'run', cwd: 'tracker', members: [...members],
+    failureClass: 'fix', ...(slots ? { fixSlots: slots } : {}),
+    instruction: `One full sweep over the changed files of these members and any context.unswept one, on the tracker. Pass or fail, post on the tracker buildSweepVerdictMarker({ verdict, issues: [${members.join(', ')}], failing, tree, suites }) (work-preamble.js); once it passes, also post \`${buildUnsweptMarker([])}\` if an earlier halt left an unswept marker.`,
+    onFailure: `${sweepFixOnFailure({ slots })} A halt from this loop (unattributable, or its attempts exhausted) leaves these members in_review and unswept: report Not swept, post onHalt.marker on the tracker, and resume with onHalt.resume once a Refs #N fix makes the sweep pass.${stateFile ? ` Record the halt first: run \`${ORCH_CLI} next-steps --state ${stateFile} --halted\`, so add #N to work does not read the halted run as finished (#4537).` : ''}`,
+    onHalt: { unswept: [...members], marker, resume },
+  };
+}
+
+/**
  * The per-member gate instructions, emitted once per run (#3280). A step
  * carrying `template` and `params` is read through instructionOf(); repeating
  * this text for every member made it half the preamble envelope. `{{n}}` is
- * the member; `{{tip}}` the tracker tip its range starts at (the group's, or
- * under the rolling schedule its own worktree's — #3274); `{{siblings}}` and
+ * the member; `{{tip}}` the tracker tip its range starts at (its own
+ * worktree's — #3274); `{{siblings}}` and
  * `{{unswept}}` are pre-rendered flag lists.
  */
 const MEMBER_TEMPLATES = Object.freeze({
@@ -207,18 +263,19 @@ const MEMBER_TEMPLATES = Object.freeze({
   'spawn-not-found': require('./subagent-fallback.js').withFallback({ subagent_type: 'idpf-implementer' }).onNotFound,
   'gate-tier1': `Run \`${GATE_CLI} tier1 --issue {{n}} --branch <#{{n}}'s wt/* branch> --worktree <#{{n}}'s worktree path> --tracker-tip {{tip}} --out .tmp-gate-{{n}}-tier1.json\` — it writes the Tier 1 document itself (#3225); record the sha256 its envelope's out reports, and do not redirect stdout into that file. Exit 1 is a Tier 1 failure: carry it to the outcome step, never merge past it.`,
   'gate-tier2': 'Read every file in .tmp-gate-{{n}}-tier1.json tier2.files, file by file, against #{{n}}\'s acceptance criteria, as tier2.instruction says. Record the read as pass or fail with the file and line of anything no AC asks for; the direct-work exemption never applies. Then, before the Tier 3 snapshot: node .claude/scripts/shared/lib/merge-back-gate.js record-layer --issue {{n}} --work-root <root> --layer sub-agent-review, one --finding "<file:line — what>" per mismatch, else --none (#4406); the snapshot and outcome refuse until it is recorded, and --none is never assumed (#4410).',
-  'gate-tier3': `Run \`${GATE_CLI} tier3-plan --issue {{n}} --tracker-tip {{tip}} --branch <#{{n}}'s wt/* branch>\`. tier3.skipped → report tier3.message (Tiers 1–2 still decide). tier3.restamp → record its note and run it after merge-back, before the post-merge pass (#4233): the member's minimize record is the parent's to stamp. Otherwise run \`${GATE_CLI} tree-snapshot --out .tmp-gate-{{n}}-tree-before.txt --clear .tmp-gate-{{n}}-tier3.json --member {{n}} --work-root <root>\` (it clears an earlier review) and record its sha256, then spawn the reviewer Agent in slot {{slot}} as tier3.request.subagent_type with tier3.request.prompt exactly (not found → tier3.request.onNotFound) — never the implementer's summary. The reviewer writes its own review to .tmp-gate-{{n}}-tier3.json (#3204); never re-word it. \`outcome --post-comment\` posts the comment; write no root file. A change in the running members' \`runPaths\` but this member's review, snapshot or a sibling's gate files fails Tier 3 (#3220); one outside is reported as \`external\`, not failed.`,
-  // #4250: --work-root is fixed template text, so the groups and the rolling
-  // step both carry it — outcome counts the member's fix record in the run
+  'gate-tier3': `Run \`${GATE_CLI} tier3-plan --issue {{n}} --tracker-tip {{tip}} --branch <#{{n}}'s wt/* branch>\`. tier3.skipped → report tier3.message (Tiers 1–2 still decide). tier3.restamp → record its note and run it after merge-back, before the post-merge pass (#4233): the member's minimize record is the parent's to stamp. Otherwise run \`${GATE_CLI} tree-snapshot --out .tmp-gate-{{n}}-tree-before.txt --clear .tmp-gate-{{n}}-tier3.json --member {{n}} --work-root <root>\` (it clears an earlier review) and record its sha256, then spawn the reviewer Agent in slot {{slot}} as tier3.request.subagent_type with tier3.request.prompt exactly, and tier3.request.model and tier3.request.effort when present (#4553) (not found → tier3.request.onNotFound) — never the implementer's summary. The reviewer writes its own review to .tmp-gate-{{n}}-tier3.json (#3204); never re-word it. \`outcome --post-comment\` posts the comment; write no root file. A change in the running members' \`runPaths\` but this member's review, snapshot or a sibling's gate files fails Tier 3 (#3220); one outside is reported as \`external\`, not failed.`,
+  // #4250: --work-root is fixed template text, so every outcome step carries
+  // it — outcome counts the member's fix record in the run
   // root's /work invocation, which is never recorded under a member issue.
-  'gate-outcome': `Run \`${GATE_CLI} outcome --issue {{n}} --work-root <root> --worktree <#{{n}}'s worktree path> --branch <#{{n}}'s wt/* branch> --tier1 .tmp-gate-{{n}}-tier1.json --tier1-sha <sha256 from #{{n}}'s tier1 --out envelope> --tier3 .tmp-gate-{{n}}-tier3.json --tree-before .tmp-gate-{{n}}-tree-before.txt --tree-before-sha <sha256 from #{{n}}'s tree-snapshot envelope> --classifications .tmp-gate-{{n}}-classifications.json --classifications-sha <sha256 from the hash --file .tmp-gate-{{n}}-classifications.json envelope>{{siblings}}{{ledger}}{{unswept}}{{selection}} --post-comment\` (decideOutcome; write the classifications first, as conditional § Step 4g directs (#4340): at or above the rubric's file threshold is filed, the rest logged; \`--no-review\` for the three Tier 3 flags if it was skipped; \`--fix-cycles <send-findings.fixCycle>\` on the re-run). <root>: the issue the run's work-invocation is recorded under — epic or tracker, a selection's tracker, never a member (#4250). A run ledger worktree spawned or torn down mid-review is tier3.runWorktrees, not a failure; an unledgered \`.tmp-wt-*\` still fails (#3729). action merge → it posted: report posted.url (postError → re-run; never a file); send-findings → SendMessage it to the same implementer (worktree intact), re-run every tier once — one fix cycle; re-review → a reviewer-process failure (#3222), not a fix cycle: when it carries outsideContract (#3226), first report and clear those paths — remove or restore this run's writes; another session's path clears when it settles, never by deleting or reverting it — and never re-snapshot over them; then run \`${GATE_CLI} tree-snapshot --out .tmp-gate-{{n}}-tree-before.txt --clear .tmp-gate-{{n}}-tier3.json\` again, re-spawn the reviewer in slot {{slot}} (same tier3.request.prompt) and re-run this outcome with the new sha and \`--review-retries 1\` (a second halts); scopeRecovery: tier3-plan first, no \`--review-retries\`; halt → print report: the --nonstop halt, worktree kept, never merged. After compaction add \`--resumed\`: the re-run IS the cycle.`,
+  'gate-outcome': `Run \`${GATE_CLI} outcome --issue {{n}} --work-root <root> --worktree <#{{n}}'s worktree path> --branch <#{{n}}'s wt/* branch> --tier1 .tmp-gate-{{n}}-tier1.json --tier1-sha <sha256 from #{{n}}'s tier1 --out envelope> --tier3 .tmp-gate-{{n}}-tier3.json --tree-before .tmp-gate-{{n}}-tree-before.txt --tree-before-sha <sha256 from #{{n}}'s tree-snapshot envelope> --classifications .tmp-gate-{{n}}-classifications.json --classifications-sha <sha256 from the hash --file .tmp-gate-{{n}}-classifications.json envelope>{{siblings}}{{ledger}}{{unswept}}{{selection}}{{state}} --post-comment\` (decideOutcome; write the classifications first, as conditional § Step 4g directs (#4340): at or above the rubric's file threshold is filed, the rest logged; \`--no-review\` for the three Tier 3 flags if it was skipped; \`--fix-cycles <send-findings.fixCycle>\` on the re-run). <root>: the issue the run's work-invocation is recorded under — epic or tracker, a selection's tracker, never a member (#4250). A run ledger worktree spawned or torn down mid-review is tier3.runWorktrees, not a failure; an unledgered \`.tmp-wt-*\` still fails (#3729). action merge → it posted: report posted.url (postError → re-run; never a file); send-findings → SendMessage it to the same implementer (worktree intact), re-run every tier once — one fix cycle; re-review → a reviewer-process failure (#3222), not a fix cycle: when it carries outsideContract (#3226), first report and clear those paths — remove or restore this run's writes; another session's path clears when it settles, never by deleting or reverting it — and never re-snapshot over them; then run \`${GATE_CLI} tree-snapshot --out .tmp-gate-{{n}}-tree-before.txt --clear .tmp-gate-{{n}}-tier3.json\` again, re-spawn the reviewer in slot {{slot}} (same tier3.request.prompt, and tier3.request.model and tier3.request.effort when present) and re-run this outcome with the new sha and \`--review-retries 1\` (a second halts); scopeRecovery: tier3-plan first, no \`--review-retries\`; halt → print report and any stateWarning (the run state was not marked ended, #4545): the --nonstop halt, worktree kept, never merged. After compaction add \`--resumed\`: the re-run IS the cycle.`,
   // #4410: a spawned member's Step 5 — the in_review move waits for the Step 4
   // re-read its posted merge comment shows. #4434: exit 2 is a usage error,
   // so the text names every non-zero exit as a refusal.
+  // #4549: rule 08 Step 4h for a member, once the run is under way (midRun).
+  // Its reviewer takes {{slot}}, the slot the member freed at merge-back: the
+  // batch's steps come before this call's spawns, so the run stays in --agents.
+  'review-recheck': `Rule 08 Step 4h at the midRun shape: run \`node .claude/scripts/shared/review-state.js --issue {{n}}\` and report its signals.changed. stale-reviewed, unless the run's --unreviewed waives it (the summary names #{{n}} as waived) → spawn one idpf-issue-reviewer from \`node .claude/scripts/shared/lib/issue-reviewer-brief.js --issue {{n}} --stale\` in slot {{slot}}, the slot #{{n}} freed, and wait for it before any later step of this call: no status move; reviewed → Step 5; pending (findings-pending, /resolve-review #{{n}}) or a failed review → halt before #{{n}}'s Step 5: print the halt, then run \`${ORCH_CLI} next-steps --state <stateFile> --halted\`.`,
   'in-review-check': `First run \`${ORCH_CLI} layer-check --issue {{n}} --work-root <root>\`: any non-zero exit refuses the in_review move: exit 1 until you run the record-layer command it names (--none only if your re-read found nothing) and re-check; exit 2 is a malformed call.`,
-  // #3774: a group's post-merge pass (#3141), one template for every group.
-  // {{state}} and {{unswept}} are pre-rendered flags; {{members}} the --member list.
-  'post-merge-pass': `Run \`${GATE_CLI} group-tier1{{state}} --base <tip recorded at group {{group}} start> {{members}} --group {{group}}{{unswept}}{{selection}} --epic <root>{{ledger}} [--own <the regenerated-commit sha> --regenerated <path> for each path it committed: the reconcile, deferred-skills and regenerateAfterSkills paths] [--own <sha>=<N> per 4d/4e commit]${SUITE_REUSE_FLAGS}\` — Tiers 1–2 once more, in the parent: Tier 1 over the tracker range, skipping the merge-back merges. Then read every path in postMergeSet({memberDiffs, regenerated}) yourself (Tier 2, every regenerated path too). outcome.action halt, or a failed read, halts on the second-review-fail terms; add --kept-worktree <path> for each worktree the teardown step kept, so the report names only those. Then, per member, record your Step 4 re-read of its changed files in its posted merge comment: \`${GATE_CLI} record-layer --issue <N> --work-root <root> --layer step-4-reread\`, one --finding per mismatch, else --none, with --post-comment (#4406). ${WORKTREE_REPORT_NOTE} ${SUITE_REUSE_NOTE}`,
 });
 
 /**
@@ -584,9 +641,9 @@ function buildMemberBrief({ issue, title, acceptanceCriteria = [], tddChecklist,
     const conditional = byproducts.filter((p) => derived.has(p) && !tier1.includes(p));
     const sidecars = byproducts.filter((p) => !derived.has(p));
     const list = (ps) => ps.map((p) => `\`${p}\``).join(', ');
-    // #4403: the brief is shared with a single-issue run, which has no Tier 1
-    // (implementerOnReturn), so each Tier 1 claim names the --concurrent case.
-    if (tier1.length > 0) lines.push(`Under \`--concurrent\`, Tier 1 fails a member whose commits touch a derived command output: ${list(tier1)}; a single-issue run has no Tier 1, and the parent's Step 4d regeneration overwrites it.`);
+    // #4403: the brief is shared with a single-issue run, so each Tier 1 claim
+    // names the --concurrent case; since #4530 a single issue passes Tier 1 too.
+    if (tier1.length > 0) lines.push(`Under \`--concurrent\`, Tier 1 fails a member whose commits touch a derived command output: ${list(tier1)}; a single-issue run's Tier 1 fails it too, and the parent's Step 4d regeneration overwrites it.`);
     if (conditional.length > 0) lines.push(`Under \`--concurrent\`, Tier 1 fails a member whose commits touch ${list(conditional)} only when the same commits also touch a \`CommandsSrc/\`, \`.claude/commands/\` or \`.min-mirror/Templates/commands/\` path — leave it untouched either way: the parent's Step 4d regeneration writes it.`);
     if (sidecars.length > 0) lines.push(`Under \`--concurrent\`, Tier 1 does not check ${list(sidecars)} — nothing at merge-back fails an edit to them, so leave them untouched yourself: the parent's Step 4d regeneration rewrites them.`);
   } else if (declaredScope.length > 0) {
@@ -595,9 +652,10 @@ function buildMemberBrief({ issue, title, acceptanceCriteria = [], tddChecklist,
   if (declaredScope.length > 0) {
     // #3272: a path outside this list is reported, not refused — except one
     // another member of the group also changed, which halts its merge-back.
-    // #4403: a single-issue run has no group and no merge comment.
+    // #4530, #4539: a single-issue run has no group, but it passes the
+    // Merge-Back Review Gate, whose merge comment reports the path.
     lines.push('Change only these paths. Under `--concurrent`, a path outside them is reported in the merge comment, and if another member of your group also changes it, the merge-back halts; '
-      + 'on a single-issue run, Step 4g\'s diff review reports it.');
+      + 'on a single-issue run, the Merge-Back Review Gate\'s merge comment reports it too.');
     // #4137: a needed undeclared path is reported before it is committed to,
     // not left for Tier 3's scope-declared criterion to fail after the fact.
     lines.push('If an AC needs a path outside this list, do not commit a change to it: write your result and return before the first commit touching it, '
@@ -657,7 +715,7 @@ function buildMemberBrief({ issue, title, acceptanceCriteria = [], tddChecklist,
   // the gate's fix cycle. One named command, never a restatement of Tier 1.
   lines.push('### Tier 1 tests before return');
   lines.push(`Once every AC is committed, from your worktree root run \`node ${testRunner} tier1 --files <every file your branch changed>\` — `
-    + 'the test selection the merge-back gate\'s Tier 1 runs on your branch under `--concurrent`, and on a single-issue run the check before the parent\'s Step 4f sweep. It must pass before you write your result: fix a failure in a `Refs` commit and run it again. '
+    + 'the test selection the merge-back gate\'s Tier 1 runs on your branch under `--concurrent` and on a single-issue run alike. It must pass before you write your result: fix a failure in a `Refs` commit and run it again. '
     + 'A failure you cannot fix goes in `unfinished`, with the command and its failing run; never return as if it passed.');
   lines.push('');
 
@@ -675,7 +733,7 @@ function buildMemberBrief({ issue, title, acceptanceCriteria = [], tddChecklist,
   lines.push(`Before writing your result, review your branch diff against every \`criteria[]\` entry in \`${rootPrefix}.claude/skills/diff-review/review-criteria.json\` `
     + '(read it now; do not work from a remembered list), and fix what it finds, committed per your commit contract. '
     + 'Record the pass in the result as `selfCheck`, one entry per criterion id: `{ criterion, status }`. '
-    + 'The parent\'s Tier 3 diff review under `--concurrent`, or its Step 4g diff review on a single-issue run, still runs unchanged: this self-check is cheaper, not a replacement.');
+    + 'The parent\'s Tier 3 diff review, under `--concurrent` and on a single-issue run alike (where Step 4g reviews only the commits outside its range: added after merge-back, or already on the branch before your worktree was cut), still runs unchanged: this self-check is cheaper, not a replacement.');
   lines.push('');
 
   lines.push('### Role and result');
@@ -716,34 +774,40 @@ function briefPathOf(root, issue) {
  * @param {string} [input.briefPath] - The brief file, absolute; when set the prompt only points at it.
  * @returns {{description: string, subagent_type: 'idpf-implementer', isolation: 'worktree', prompt: string,
  *   briefPath?: string, onNotFound: string}} `onNotFound` is the parent's fallback step that
- *   subagent-fallback.js `withFallback` adds (#3500); buildRun strips it into a run template.
+ *   subagent-fallback.js `withFallback` adds (#3500); nextSteps strips it into a run template.
  */
 function buildSpawnRequest({ issue, title, acceptanceCriteria, tddChecklist, root, description, proposedSolution, declaredScope, briefPath, briefContext, verificationMode, resume } = {}) {
-  const base = { description: `Work #${issue}: ${title || `#${issue}`}`, subagent_type: 'idpf-implementer', isolation: 'worktree' };
-  // A typed request carries the parent's fallback step (#3500).
+  // A typed request carries the parent's fallback step (#3500), and the
+  // project's framework-config.json agents override when one is set (#4553);
+  // the description names the resolved model and effort (#4560).
   const { withFallback } = require('./subagent-fallback.js');
+  const { withAgentOverride, spawnLabel } = require('./agent-override.js');
+  const rootPath = normalizeRoot(root);
+  const base = { description: `Work #${issue}: ${title || `#${issue}`} ${spawnLabel('idpf-implementer', rootPath)}`, subagent_type: 'idpf-implementer', isolation: 'worktree' };
   if (briefPath) {
-    return withFallback({
+    return withAgentOverride(withFallback({
       ...base,
       // Short on purpose: it is repeated per spawn in the run envelope (#3280).
       prompt: `Implement #${issue} in this worktree: read your brief at ${briefPath} first and follow it.`,
       briefPath,
-    });
+    }), rootPath);
   }
-  return withFallback({ ...base, prompt: buildMemberBrief({ issue, title, acceptanceCriteria, tddChecklist, root, description, proposedSolution, declaredScope, briefContext, verificationMode, resume }) });
+  return withAgentOverride(withFallback({ ...base, prompt: buildMemberBrief({ issue, title, acceptanceCriteria, tddChecklist, root, description, proposedSolution, declaredScope, briefContext, verificationMode, resume }) }), rootPath);
 }
 
 /**
- * Every group member's brief, for the preamble to write (#3280). `buildRun`
- * stays pure; the caller owns the disk. A missing root throws (#3576), as
+ * Every spawned member's brief, for the preamble to write (#3280): each
+ * layer member and, since #4528, each run-last tail member. `nextSteps` stays
+ * pure; the caller owns the disk. A missing root throws (#3576), as
  * briefPathOf does: a brief file needs a root to live under.
  *
  * @returns {Array<{issue: number, path: string, text: string}>}
  */
 function memberBriefs({ plan = {}, members = {}, tddChecklist = null, root, briefContext = null, verificationMode = null } = {}) {
   if (normalizeRoot(root) === null) throw new Error('memberBriefs: a project root is required to place the brief files');
-  const groups = Array.isArray(plan.groups) ? plan.groups : [];
-  return groups.flat().map((n) => ({
+  const layers = Array.isArray(plan.layers) ? plan.layers : [];
+  const tail = (Array.isArray(plan.tail) ? plan.tail : []).map((t) => t.number);
+  return [...layers.flat(), ...tail].map((n) => ({
     issue: n,
     path: briefPathOf(root, n),
     // #3882: the parent-resolved verification mode, as on a non-concurrent run.
@@ -759,64 +823,97 @@ const NO_AGENT_NOTICE = 'No Agent tool is available in this session, so /work im
 
 /**
  * Whether one /work issue is implemented by a spawned `idpf-implementer` or
- * inline in the main session (#3882). Spawning is the default on every run —
- * a single issue, and each sub-issue of an epic or branch tracker in default
- * and `--nonstop` mode. `--inline` opts the run out; a session with no Agent
- * tool is inline too and says so (`notice`). No config key decides it.
+ * inline in the main session (#3882, #4527). With an Agent tool every run
+ * spawns — a single issue and every member of a multi-issue run; nothing
+ * opts a run out, so an `inline` input (the removed `--inline` flag, #4526)
+ * changes nothing. Only a session with no Agent tool is inline, and says so
+ * (`notice`). No config key decides it.
  *
  * @param {{inline?: boolean, agentAvailable?: boolean}} [input]
- * @returns {{path: 'spawn'|'inline', reason: 'default'|'inline-flag'|'no-agent-tool', notice: string|null}}
+ * @returns {{path: 'spawn'|'inline', reason: 'default'|'no-agent-tool', notice: string|null}}
  */
-function decideImplementationPath({ inline = false, agentAvailable = true } = {}) {
-  if (inline) return { path: 'inline', reason: 'inline-flag', notice: null };
+function decideImplementationPath({ agentAvailable = true } = {}) {
   if (agentAvailable === false) return { path: 'inline', reason: 'no-agent-tool', notice: NO_AGENT_NOTICE };
   return { path: 'spawn', reason: 'default', notice: null };
 }
 
 /**
- * The issues a non-concurrent /work run hands to idpf-implementer (#3882): a
- * standard issue is its own target; an epic or branch tracker works one
- * sub-issue per invocation in default mode (the first in processing order)
- * and every remaining one under `--nonstop`.
+ * The issues a /work run with no concurrent plan hands to idpf-implementer
+ * (#3882): a standard issue is its own target; an epic or branch tracker
+ * works every remaining sub-issue (#4527 — no one-per-invocation STOP), so a
+ * one-member tree yields one target. `nonstop` no longer changes the set.
  */
-function implementerTargets({ type = 'standard', issue, order = [], nonstop = false } = {}) {
+function implementerTargets({ type = 'standard', issue, order = [] } = {}) {
   if (type === 'epic' || type === 'branch') {
-    const remaining = Array.isArray(order) ? order : [];
-    return nonstop ? [...remaining] : remaining.slice(0, 1);
+    return Array.isArray(order) ? [...order] : [];
   }
   return [issue];
 }
 
 /**
- * What the parent does when a non-concurrent implementer returns (#3882). With
- * no sibling members, merge-back is a fast-forward of the worktree branch and
- * Tiers 1 and 3 of the Merge-Back Review Gate do not run: Step 4f and Step 4g
- * already cover the issue. The result is copied and validated as a
- * `--concurrent` member's is (`member-result`). `workRoot` is the issue /work
- * was given (#4429): rule 08 Step 1 records the run's work-invocation under
- * it, so an epic or branch sub-issue's layer record is stamped with that
- * invocation, and its Step 4 re-read and Step 4g check name the same root.
+ * The Merge-Back Review Gate's tiers for a single issue's implementer (#4530):
+ * the run templates a member of a run of two or more issues follows, rendered
+ * for issue `n` with no siblings, slot 1 and the run root in place of
+ * `<root>`. The tracker tip is the branch's current tip: Tier 1's range starts
+ * at the member branch's merge base (memberBase), so another session's commit
+ * on the branch is never counted as the member's.
  */
-function implementerOnReturn(n, workRoot = n) {
+function singleIssueGateText(n, workRoot) {
+  const tip = '<the current tip: git rev-parse HEAD>';
+  const render = (template, params) => instructionOf({ template, params }).split('--work-root <root>').join(`--work-root ${workRoot}`);
+  return `Tier 1: ${render('gate-tier1', { n, tip })} `
+    + `Tier 2: ${render('gate-tier2', { n })} `
+    + `Tier 3 (--no-review → skipped and reported, as a member's is; workReview off → tier3-plan's skip): ${render('gate-tier3', { n, tip, slot: 1 })} `
+    + `Outcome: ${render('gate-outcome', { n, slot: 1, siblings: '', unswept: '' })}`;
+}
+
+/**
+ * What the parent does when a non-concurrent implementer returns (#3882). The
+ * result is copied and validated as a member's is (`member-result`). Since
+ * #4530 the issue then passes the Merge-Back Review Gate's three tiers and
+ * merges back through the same `merge-back` step a member of a run of two or
+ * more issues takes (`mergeBack`: `git merge --no-ff` onto the branch's
+ * current tip, its conflict, refusal and external-commit handling, then its
+ * reclaim) — never a fast-forward-only merge or a rebase. `workRoot` is the
+ * issue /work was given (#4429): rule 08 Step 1 records the run's
+ * work-invocation under it, so an epic or branch sub-issue's layer record is
+ * stamped with that invocation, and its Step 4 re-read and Step 4g check name
+ * the same root. Since #4539 Tier 3 is the issue's one diff review: Step 4g's
+ * review-plan reports the tier3-reviewed skip, or reviews only the commits
+ * outside Tier 3's range (added after merge-back, or on the branch before the
+ * worktree was cut).
+ */
+function implementerOnReturn(n, workRoot = n, agents = null) {
   return `On #${n}'s return: rm -f .tmp-gate-${n}-member.json, then cp "<#${n}'s worktree path>/.tmp-gate-${n}-member.json" .tmp-gate-${n}-member.json and run node .claude/scripts/shared/lib/subagent-result.js validate --role idpf-implementer --file .tmp-gate-${n}-member.json --work-root ${workRoot} `
     + `— a failed copy or ok: false is #${n}'s error: no merge-back, the worktree and brief kept for a re-spawn unless respawnable false (fix setup). Report warnings. Report a layerRecordWarning. `
     // #4406, #4410: the result file, removed below, is the only place selfCheck
     // exists; validating it stages the layer, so no separate step records it.
     + `A valid result stages its self-check layer (#4410), stamped with #${workRoot}'s /work invocation; Step 4's re-read records as record-layer --issue ${n} --work-root ${workRoot} --layer step-4-reread before Step 4g, whose review-outcome --work-root ${workRoot} refuses without it (conditional file § Step 4g). `
     // #4403: no per-commit read here — Step 4 re-reads every changed file and
-    // Step 4g reviews the branch diff, so a read on return repeated both.
-    + `The Sub-Agent Review Gate on this path is Step 4's re-read of every changed file and Step 4g's diff review of the branch, both against #${n}'s acceptance criteria — no per-commit read on return. `
+    // Tier 3 reviews the branch diff, so a read on return repeated both.
+    + `The Sub-Agent Review Gate on this path is Tier 2's file-by-file read below, Step 4's re-read of every changed file and Tier 3's diff review of the branch, each against #${n}'s acceptance criteria — no per-commit read on return. `
     + 'A non-empty unfinished is acted on before merge-back (a scope concern: STOP → REPORT → ASK). '
-    + `Merge back with git merge --ff-only <#${n}'s wt/* branch> on the current branch — no siblings, so Tiers 1 and 3 of the Merge-Back Review Gate do not run; Steps 4f and 4g cover the issue. `
-    + `A fast-forward fails → halt with the worktree kept and git's error reported, never a merge commit or a rebase. `
-    + `Otherwise tear it down with \`${TEARDOWN_CLI} --root <project-root> --worktree <#${n}'s worktree path>\` (never git worktree remove), then rm -f .tmp-gate-${n}-member.json and the brief.`;
+    // #4530: the single issue passes every tier a member of a run of two or
+    // more issues passes, through the same templates, before it merges back.
+    + `Then the Merge-Back Review Gate, all three tiers, exactly as a member of a run of two or more issues passes it (#4530). ${singleIssueGateText(n, workRoot)} `
+    // #4530: the same merge-back step as a member (mergeBack), never --ff-only.
+    // #4479: worktree-teardown.js never deletes the branch, so merge-back's
+    // reclaim, which tears down through it and runs git branch -d, does.
+    + `Outcome merge → merge back on the current branch: \`${GATE_CLI} merge-back --tracker <the current branch> --epic ${workRoot} --member ${n}:<#${n}'s wt/* branch>:<#${n}'s worktree path>${agentFlags(agents || {})}\` — git merge --no-ff onto the branch's current tip with a merge commit, never a fast-forward-only merge and never a rebase. `
+    + `Exit 0 → it has reclaimed the worktree: torn down through worktree-teardown.js (never git worktree remove), the now-merged branch deleted with git branch -d (never -D, so an unmerged branch is refused, not lost) and its scratch cleared; a reclaim that refuses or fails is listed in kept — the worktree and branch kept, its reason reported, nothing forced. `
+    + 'Report its externalReport when present: another session\'s commits on the branch, named as external, never a failure, each file both sides changed with that commit, and that Step 4f re-runs the suites on the merged tree, reusing no earlier result. '
+    + `Exit 1 → print its report and halt: a conflict git cannot complete is aborted, and a merge that would overwrite uncommitted changes at the root is refused — nothing merged for #${n}, the worktree and branch kept, the files named. `
+    // #4539: Tier 3 is #n's diff review; Step 4g reviews only what came after.
+    + `Tier 3 is #${n}'s one diff review (#4539): once outcome admits the merge it records the reviewed tip (tier3Reviewed), and Step 4g's review-plan --issue ${n} --work-root ${workRoot} reports the skip tier3-reviewed, naming Tier 3 — then record Step 4's re-read with --post-comment — or reviews only the Refs #${n} commits outside Tier 3's range — added after merge-back (a Step 4c/4f fix) or already on the branch before the worktree was cut; a skipped Tier 3 leaves no record, so Step 4g reviews in full. `
+    + `Then rm -f .tmp-gate-${n}-member.json and the brief.`;
 }
 
 /**
- * One `idpf-implementer` spawn per worked issue for a non-concurrent /work
- * run (#3882), reusing the `--concurrent` brief and request builders. The
- * request carries no `model`: the agent definition's `model:` frontmatter
- * decides it. Each entry is `{ issue, request, brief, onReturn }`; `brief` is
+ * One `idpf-implementer` spawn per worked issue for a /work run with no
+ * concurrent plan — a single issue or a one-member tree (#3882, #4527), reusing the `--concurrent` brief and request builders. The
+ * request carries `model` and `effort` only when the project's
+ * framework-config.json `agents` override sets them (#4553); otherwise the
+ * agent definition's frontmatter decides. Each entry is `{ issue, request, brief, onReturn }`; `brief` is
  * the `{ path, text }` the caller writes (null without a root — the brief is
  * then inline in the prompt). Pure: the caller owns the disk.
  *
@@ -824,18 +921,18 @@ function implementerOnReturn(n, workRoot = n) {
  * @param {'standard'|'epic'|'branch'} [input.type]
  * @param {number} [input.issue] - The issue /work was given.
  * @param {number[]} [input.order] - The remaining sub-issues, in processing order (epic/branch).
- * @param {boolean} [input.nonstop]
  * @param {object} [input.members] - Per-issue brief data, keyed by number (title, acceptanceCriteria, description, proposedSolution, declaredScope, and on a re-spawn resume { coveredAcs, commits }).
  * @param {string|null} [input.verificationMode] - resolveVerificationModeDetail().mode, resolved once by the parent.
+ * @param {{maxAgents?: number, source?: string, otherSessions?: number|null}|null} [input.agents] - The run's agent count (#4542): each onReturn's merge-back command passes it, so a halt report prints the Agents line.
  * @returns {Array<{issue: number, request: object, brief: {path: string, text: string}|null, onReturn: string}>}
  */
-function buildImplementerRequests({ type = 'standard', issue, order = [], nonstop = false, members = {}, tddChecklist = null, root = null, briefContext = null, verificationMode = null } = {}) {
+function buildImplementerRequests({ type = 'standard', issue, order = [], members = {}, tddChecklist = null, root = null, briefContext = null, verificationMode = null, agents = null } = {}) {
   const rootPath = normalizeRoot(root);
-  return implementerTargets({ type, issue, order, nonstop }).map((n) => {
+  return implementerTargets({ type, issue, order }).map((n) => {
     const resume = (members[n] && members[n].resume) || null;
     const input = { issue: n, title: titleOf(members, n), acceptanceCriteria: acsOf(members, n), tddChecklist, root, ...briefDataOf(members, n), briefContext, verificationMode, resume };
     const brief = rootPath !== null ? { path: briefPathOf(root, n), text: buildMemberBrief(input) } : null;
-    return { issue: n, request: buildSpawnRequest({ ...input, ...(brief ? { briefPath: brief.path } : {}) }), brief, onReturn: implementerOnReturn(n, Number.isInteger(issue) ? issue : n) };
+    return { issue: n, request: buildSpawnRequest({ ...input, ...(brief ? { briefPath: brief.path } : {}) }), brief, onReturn: implementerOnReturn(n, Number.isInteger(issue) ? issue : n, agents) };
   });
 }
 
@@ -942,8 +1039,8 @@ function extractBriefSections(body) {
 }
 
 /**
- * A member's Merge-Back Review Gate steps (#3130, #3141), the same four under
- * both schedules (#4434): Tier 1, Tier 2, the Tier 3 reviewer spawn — or its
+ * A member's Merge-Back Review Gate steps (#3130, #3141), the same four for
+ * every member (#4434): Tier 1, Tier 2, the Tier 3 reviewer spawn — or its
  * reported skip under `--no-review` — and the outcome. Each step carries its
  * run-level template id and params (#3280), rendered by instructionOf(); the
  * per-member files are .tmp-gate-<n>-*, so the steps hand results on and the
@@ -952,17 +1049,18 @@ function extractBriefSections(body) {
  *
  * @param {number} n - the member
  * @param {object} opts
- * @param {object} [opts.where] - `{group}` under fixed groups; `{}` under the rolling schedule
+ * @param {object} [opts.where] - extra fields every step carries; `{}` under the rolling schedule
  * @param {number} opts.slot
  * @param {string} opts.tip - the tracker tip its Tier 1 range starts at
  * @param {boolean} [opts.noReview]
  * @param {string} opts.siblings - the pre-rendered ` --sibling` flags
  * @param {string|null} [opts.ledgerFile]
+ * @param {string|null} [opts.stateFile] - the run state, passed as outcome's --state (#4545)
  * @param {string} opts.unswept - the pre-rendered ` --unswept` flags
  * @param {string} opts.selectionFlags - the ` --selection` flag, or ''
  * @returns {object[]}
  */
-function memberGateSteps(n, { where = {}, slot, tip, noReview = false, siblings, ledgerFile = null, unswept, selectionFlags }) {
+function memberGateSteps(n, { where = {}, slot, tip, noReview = false, siblings, ledgerFile = null, stateFile = null, unswept, selectionFlags }) {
   const at = { owner: 'parent', issue: n, ...where };
   return [
     { kind: 'step', step: 'gate-tier1', ...at, template: 'gate-tier1', params: { n, tip } },
@@ -974,7 +1072,8 @@ function memberGateSteps(n, { where = {}, slot, tip, noReview = false, siblings,
     // cycle back to the same implementer, or a halt.
     {
       kind: 'gate-outcome', step: 'gate-outcome', ...at, template: 'gate-outcome',
-      params: { n, slot, siblings, ...ledgerParam(ledgerFile), unswept, ...selectionParam(selectionFlags) },
+      // #4545: --state, so an outcome halt marks the run state ended.
+      params: { n, slot, siblings, ...ledgerParam(ledgerFile), unswept, ...selectionParam(selectionFlags), ...(stateFile ? { state: ` --state ${stateFile}` } : {}) },
     },
   ];
 }
@@ -986,7 +1085,7 @@ function memberGateSteps(n, { where = {}, slot, tip, noReview = false, siblings,
 const keptWorktree = (n) => ({ issue: n, worktreePath: `<#${n}'s worktree path>`, branch: `<#${n}'s wt/* branch>` });
 
 /**
- * A halt step (#3140, #3846), one assembly for both schedules (#4434): the
+ * A halt step (#3140, #3846), one assembly for every halt (#4434): the
  * step's own `fields` and its haltReport. `moreFailed` (#3938) lists the
  * other members whose worktree creation failed, each read from
  * `failedCreation` for its half-made path; `keptMembers` the members whose
@@ -998,368 +1097,24 @@ const keptWorktree = (n) => ({ issue: n, worktreePath: `<#${n}'s worktree path>`
  * @returns {object} A parent step
  */
 function haltStep(fields, { failedCreation = new Map(), moreFailed = [], keptMembers = [], ...report } = {}) {
+  // #4536: a halt that leaves members unswept carries the tracker marker to post.
+  const unswept = Array.isArray(fields.unswept) ? fields.unswept : [];
   return {
     kind: 'halt', step: 'halt', owner: 'parent', failureClass: 'halt', ...fields,
+    ...(unswept.length ? { unsweptMarker: buildUnsweptMarker(unswept) } : {}),
     report: haltReport({
       ...report,
-      moreFailed: moreFailed.map((n) => ({ issue: n, worktreePath: failedCreation.get(n).path || null })),
+      moreFailed: moreFailed.map((n) => ({ issue: n, worktreePath: (failedCreation.get(n) || {}).path || null })),
       worktreesKept: keptMembers.map(keptWorktree),
     }),
   };
 }
 
 /**
- * The parent's step sequence for one run.
- *
- * @param {{plan?: {groups?: number[][], tail?: Array<{number: number}>},
- *   members?: Object<number, {title?: string, acceptanceCriteria?: string[]}>,
- *   nonstop?: boolean, tddChecklist?: object|null, noReview?: boolean, root?: string|null,
- *   inlineBriefs?: boolean, briefContext?: {lines: string[], notice: string|null}|null}} [input]
- *   `noReview` (`--no-review`) replaces each Tier 3 reviewer spawn with a
- *   reported skip; Tiers 1–2 still run. `root` is the parent checkout, passed
- *   into each member's brief so skill paths resolve outside the worktree (#3162);
- *   with a root each spawn request points at the member's brief file instead
- *   of carrying it (#3280), unless `inlineBriefs` says the files could not be
- *   written. `reviewStopped` and `notStarted` are the run-time decisions the
- *   `replan` CLI records; `stateFile` names that run-state file, so each
- *   review gate and spawn says how to re-plan after its decision (#3269).
- *   `selection` (#4100) is a selection run's members: its halts resume it with
- *   `/work --issues`, and its gate steps pass `--selection` to the gate CLI.
- *   `briefContext` is the run's resolved project context (#3561) —
- *   specialist-resolver.js `resolveBriefContext()` plus its rendered `lines`
- *   — which every member brief carries; absent, briefs carry no context block.
- * @returns {{steps: object[], total: number, templates: Object<string, string>, specialistNotice: string|null}}
- *   `specialistNotice` is `briefContext.notice` (#3501): set when no project
- *   specialist could be used, for the parent to report once for the run.
- *   Each step has `kind` and `owner`; per-issue steps carry `issue` and,
- *   inside a group, `group` (1-based). Implementer and reviewer spawns carry
- *   the member's `slot` (1-based within its group).
- */
-function buildRun({ plan = {}, members = {}, nonstop = false, tddChecklist = null, noReview = false, reviewStopped = [], notStarted = [], excluded = [], root = null, inlineBriefs = false, stateFile = null, ledgerFile = null, briefContext = null, verificationMode = null, selection = null } = {}) {
-  const groups = Array.isArray(plan.groups) ? plan.groups : [];
-  const tail = (Array.isArray(plan.tail) ? plan.tail : []).map((t) => t.number);
-  // #3264: members a resumed run found already merged on the tracker.
-  const finishOnly = Array.isArray(plan.finishOnly) ? plan.finishOnly : [];
-  // #3846: members the selection review gate excluded before any spawn are
-  // dropped from the run, not halted on; they are named in the run report.
-  const dropped = new Set(Array.isArray(excluded) ? excluded : []);
-  const total = [...groups.flat(), ...tail, ...finishOnly].filter((n) => !dropped.has(n)).length;
-  const stopped = new Set(Array.isArray(reviewStopped) ? reviewStopped : []);
-  const failedCreation = new Map((Array.isArray(notStarted) ? notStarted : []).map((n) => [n.issue, n]));
-  const steps = [];
-  // The per-member gate templates ride with any run that has a group (#3280).
-  const runTemplates = () => (groups.length > 0 ? { ...MEMBER_TEMPLATES } : {});
-  // A specialist that could not be used is reported once for the run (#3501),
-  // from the context the caller resolved (#3561) — never a disk read here.
-  const specialistNotice = briefContext && briefContext.notice ? briefContext.notice : null;
-  // Members that reached in_review, in order; its length is the processed count.
-  const swept = [];
-  // Under --nonstop every halt after an earlier group's in_review moves names
-  // those members as unswept (#3202 merge-back; #3223 outcome, reconcile,
-  // post-merge) — a resumed run skips in_review members.
-  const unsweptFlags = () => (nonstop && swept.length ? ` ${swept.map((n) => `--unswept ${n}`).join(' ')}` : '');
-  // #3846: with no STOP between groups, every hard stop halts the run on both
-  // schedules. Default mode sweeps each group before its in_review moves, so
-  // its halts leave nothing unswept; it resumes without --nonstop.
-  const haltUnswept = () => (nonstop ? [...swept] : []);
-  // #4100: a selection run resumes with --issues over the members it still
-  // holds — one the selection review gate excluded is not resumed.
-  const resumeSelection = Array.isArray(selection) ? selection.filter((n) => !dropped.has(n)) : [];
-  const selectionFlags = selectionFlag(resumeSelection);
-  const haltResume = { selection: resumeSelection, ...(nonstop ? {} : { epic: '<root>', resumeFlags: '--concurrent' }) };
-  const halt = (fields, reportArgs) => {
-    steps.push(haltStep(
-      { ...fields, unswept: haltUnswept() },
-      { ...reportArgs, ...haltResume, failedCreation, processed: swept.length, total, unswept: haltUnswept() },
-    ));
-    return { steps, total, templates: runTemplates(), specialistNotice };
-  };
-  const live = (list) => list.filter((n) => !dropped.has(n));
-
-  // The Review-State Gate runs for every member (#3139); a member it stops
-  // gets a `gate-stop` step and NOTHING after it — no Pre-Work gate, no event
-  // 1, no spawn — so the ledger never holds an opener for work that never
-  // began. Since #3846 that stop is a hard stop: the run halts there.
-  // Both decisions are made at run time, after this plan was built (#3269):
-  // with a run-state file each names the re-plan, and the parent continues
-  // from the steps it prints. Returns the members that proceed, and the
-  // member that halted the run (or null).
-  const replan = (flag) => `\`${ORCH_CLI} replan --state ${stateFile} ${flag}\``;
-  const reviewGate = (list, group) => {
-    const proceed = [];
-    for (const n of list) {
-      if (dropped.has(n)) {
-        steps.push({ kind: 'excluded', step: 'excluded', owner: 'parent', issue: n, ...(group ? { group } : {}), reason: 'selection-review-gate' });
-        continue;
-      }
-      step('review-state-gate', n, {
-        group,
-        ...(stateFile ? { instruction: `If this gate stops #${n}, run ${replan(`--stopped ${n}`)} — it halts the run — and execute the steps it prints.` } : {}),
-      });
-      if (!stopped.has(n)) { proceed.push(n); continue; }
-      steps.push({ kind: 'gate-stop', step: 'gate-stop', owner: 'parent', issue: n, ...(group ? { group } : {}), reason: 'review-state-gate' });
-      return { proceed, halted: n };
-    }
-    return { proceed, halted: null };
-  };
-
-  const step = (id, issue, extra = {}) => steps.push({
-    kind: 'step', step: id, owner: MEMBER_STEPS.includes(id) && extra.inGroup ? 'member' : 'parent',
-    issue, ...(extra.group ? { group: extra.group } : {}),
-    // Which suites Step 3 may run (#3132): inside a worktree only parallel
-    // suites, the exclusive ones deferred to the parent; the tail runs in
-    // the root as sequential /work and defers nothing.
-    ...(id === '3' ? { suiteScope: extra.inGroup ? 'worktree-parallel' : 'root' } : {}),
-    ...(extra.instruction ? { instruction: extra.instruction } : {}),
-    ...(extra.onFailure ? { onFailure: extra.onFailure } : {}),
-    ...(extra.template ? { template: extra.template, params: extra.params } : {}),
-  });
-  // A member's post-work steps, split at the sweep (#3262): `part` 'pre' is
-  // 4–4c (4d/4e commit, so they must precede the group's post-merge pass and
-  // its 4f — #3284), 'post' is Step 5 onward; no part emits both, for the tail.
-  const SWEEP_AT = POST_WORK.indexOf('4f');
-  const finish = (n, group, part) => {
-    // Inside a group Step 4f is the GROUP's, run once on the tracker after
-    // reconciliation (#3139); a tail member keeps its own, as sequential /work.
-    // Under --nonstop neither exists: one run-level sweep follows the last
-    // member (#3202).
-    const ids = part === 'pre' ? POST_WORK.slice(0, SWEEP_AT) : part === 'post' ? POST_WORK.slice(SWEEP_AT) : POST_WORK;
-    for (const id of ids) {
-      if (id === '4f' && (group || nonstop)) continue;
-      // #3846: a tail member's own sweep — no STOP follows it now, so a
-      // failure is a hard stop, as the group sweep's is.
-      // #4410: a group member was spawned, so its in_review move is checked.
-      if (id === '5' && group) { step(id, n, { group, template: 'in-review-check', params: { n } }); continue; }
-      step(id, n, { group, ...(id === '4f' ? { onFailure: `A failing sweep halts the run: #${n} does not move to in_review and no later member starts. Report each failing suite and resume with ${resumeCommand({ epic: '<root>', selection: resumeSelection, flags: '--concurrent' })} once a Refs #${n} fix commit makes the sweep pass.` } : {}) });
-    }
-    if (part === 'pre') return;
-    swept.push(n);
-    steps.push({
-      kind: 'report', step: 'report', owner: 'parent', issue: n, ...(group ? { group } : {}),
-      text: `Sub-issue #${n}: ${titleOf(members, n)} → In Review (${swept.length}/${total} processed)`,
-    });
-  };
-
-  // Finished before any group (#3264): no spawn, no gate, no merge-back —
-  // their commits are on the tracker; only their remaining steps run.
-  // No STOP after each one (#3846): the run STOPs once, after its report.
-  // An excluded member is skipped, as `total` skips it (#3861).
-  for (const n of live(finishOnly)) {
-    steps.push(resumeFinish(n));
-    finish(n);
-  }
-
-  for (let i = 0; i < groups.length; i++) {
-    const planned = groups[i];
-    const group = i + 1;
-    steps.push({
-      kind: 'group-start', owner: 'parent', group, members: [...planned],
-      instruction: `Record the tracker tip before group ${group}: \`git rev-parse HEAD\` on the tracker branch. Every member's Tier 1 range (<tip>..<its wt/* branch>) and the post-merge pass's --base start there. After compaction it is the first parent of the group's first merge-back merge.`,
-    });
-    const laterGroups = live(groups.slice(i + 1).flat());
-    const liveTail = live(tail);
-    // #3861: every earlier group merged and reached in_review before this one
-    // started (a halt returns), so a halt here names them as merged.
-    const mergedBefore = live(groups.slice(0, i).flat());
-    // A member the Review-State Gate stops halts the run (#3846): nothing
-    // after it starts — the rest of its group, later groups, the tail.
-    const gate = reviewGate(planned, group);
-    if (gate.halted !== null) {
-      // #3964: a member the gate let through whose worktree creation failed
-      // is named on its own Failed member line and carried as notStarted, as
-      // the creation halt does — never also listed as never started.
-      const failedBefore = gate.proceed.filter((n) => failedCreation.has(n));
-      const neverStarted = [...live(planned).filter((n) => n !== gate.halted && !failedBefore.includes(n)), ...laterGroups];
-      return halt(
-        { issue: gate.halted, group, reason: 'review-state-gate', ...(failedBefore.length ? { notStarted: failedBefore } : {}), neverStarted, tailNotStarted: liveTail },
-        {
-          reason: `#${gate.halted} stopped by the review-state-gate; never started: ${list(neverStarted)}`, failed: { issue: gate.halted, worktreePath: null, branch: null, files: [] },
-          moreFailed: failedBefore,
-          merged: mergedBefore, unmerged: [], tailNotStarted: liveTail,
-        },
-      );
-    }
-    // A member whose worktree could not be created is NOT STARTED (#3140):
-    // reported with the half-made path, no Pre-Work gate, no event 1, no
-    // spawn. The run halts here on both schedules (#3846) and names the
-    // tail that never started — the run's last step.
-    const groupMembers = gate.proceed.filter((n) => {
-      if (!failedCreation.has(n)) return true;
-      const f = failedCreation.get(n);
-      steps.push({ kind: 'not-started', step: 'not-started', owner: 'parent', issue: n, group, path: f.path || null, error: f.error || null });
-      return false;
-    });
-    const failedHere = gate.proceed.filter((n) => failedCreation.has(n));
-    if (failedHere.length > 0) {
-      return halt(
-        { group, reason: 'worktree-creation-failed', notStarted: failedHere, neverStarted: laterGroups, tailNotStarted: liveTail },
-        {
-          reason: `worktree creation failed for ${list(failedHere)}`,
-          failed: { issue: failedHere[0], worktreePath: failedCreation.get(failedHere[0]).path || null, branch: null, files: [] },
-          // #3938: every failed member is named, not only the first.
-          moreFailed: failedHere.slice(1),
-          // #3938: the group's created sibling worktrees — and any member
-          // already running in one — are kept, in the placeholder form the
-          // other steps use, so the Resume line's "kept worktree" names them.
-          merged: mergedBefore, unmerged: [...groupMembers, ...laterGroups], tailNotStarted: liveTail,
-          keptMembers: groupMembers,
-        },
-      );
-    }
-    for (const n of groupMembers) for (const id of PRE_WORK.slice(1)) step(id, n, { group });
-    groupMembers.forEach((n, j) => {
-      steps.push({
-        kind: 'spawn', step: 'spawn', owner: 'parent', issue: n, group, slot: j + 1,
-        request: stripFallback(buildSpawnRequest({ issue: n, title: titleOf(members, n), acceptanceCriteria: acsOf(members, n), tddChecklist, root, briefContext, verificationMode, ...briefDataOf(members, n), ...(root && !inlineBriefs ? { briefPath: briefPathOf(root, n) } : {}) })),
-        ...(stateFile ? { onFailure: `If #${n}'s worktree cannot be created, run ${replan(`--not-started ${n}[=<half-made worktree path>]`)} and continue from #${n}'s not-started step in the steps it prints.` } : {}),
-        ...(ledgerFile ? { onSpawned: spawnRecord(ledgerFile, n) } : {}),
-        onReturn: 'member-result',
-      });
-      step('3', n, { group, inGroup: true });
-    });
-    // Merge-Back Review Gate (#3130, merge-back-gate.js), per member before
-    // the group merges: memberGateSteps, shared with the rolling schedule.
-    groupMembers.forEach((n, j) => {
-      steps.push(...memberGateSteps(n, {
-        where: { group }, slot: j + 1, tip: `<tip recorded at group ${group} start>`, noReview,
-        siblings: groupMembers.filter((m) => m !== n).map((m) => ` --sibling ${m}`).join(''),
-        ledgerFile, unswept: unsweptFlags(), selectionFlags,
-      }));
-    });
-    steps.push({
-      kind: 'merge-back', step: 'merge-back', owner: 'parent', group, order: [...groupMembers],
-      instruction: `On the tracker branch, run \`${GATE_CLI} merge-back --tracker <tracker branch> ${groupMembers.map((n) => `--member ${n}:<#${n}'s wt/* branch>:<#${n}'s worktree path>`).join(' ')}${holdTier1(groupMembers)}${unsweptFlags()}${selectionFlags}\` — members merge --no-ff in that order (${groupMembers.map((n) => `#${n}`).join(', ')}), each onto the current tip. ${RECLAIM_NOTE} Exit 1 → print report: a residual conflict, or members sharing a path outside their declared scope (check undeclared-overlap, before any merge — #3272), halts the run, nothing later merges, every worktree is kept.`,
-    });
-    steps.push({
-      kind: 'teardown', step: 'teardown', owner: 'parent', group, members: [...groupMembers],
-      instruction: teardownReport(`group ${group}`),
-    });
-    // Exclusive suites and Step 4f run on the tracker branch only once no
-    // worktree of the group exists (#3132): worktrees sit under the project
-    // root, so a run from the root would collect their files. The framework
-    // names no runner flag itself: a suite declaring worktreeExclude carries
-    // its own (#4089); for the rest, sequencing is the mechanism. A directory
-    // still present is reported, never fatal.
-    steps.push({
-      kind: 'leftover-check', step: 'leftover-check', owner: 'parent', group,
-      instruction: 'Run leftoverWorktrees({root}) (test-runner.js). Report each .tmp-wt-* path as reported (excluded, or possibly collected: declare worktreeExclude) and continue; under --nonstop repeat the report in the final summary.',
-    });
-    // Reconciliation (#3139): after merge-back the parent regenerates the
-    // declared derived artifacts over the group's changed paths, invokes
-    // every generator the runner had to defer to the session, and only then
-    // runs Step 4f — once, on the tracker, never per worktree. The audits
-    // that follow read a concurrent run as they read a sequential one
-    // because this is where the group becomes one tree again.
-    steps.push({
-      kind: 'reconcile', step: 'reconcile', owner: 'parent', group, members: [...groupMembers],
-      instruction: `Run runRegeneration({cwd, changedPaths}) (regeneration-runner.js) with changedPaths = the union of every member's changed files; a failed generator or verification halts under the --nonstop contract${nonstop && swept.length ? `, and the halt report lists Not swept: ${list(swept)} (the end-of-run Step 4f never ran for them) — run the declared verification set over their changes before /done` : ''}. Carry its changedPaths into the deferred-suites union and the post-merge review range.`,
-    });
-    steps.push({
-      kind: 'deferred-skills', step: 'deferred-skills', owner: 'parent', group,
-      instruction: `For every deferred-to-session entry the runner returned (deferredSkillInvocations in regeneration-runner.js), invoke that generator through the Skill tool in the parent before the group continues — a script cannot run a Skill-invoked generator.${minimizeNote(commandSourcesOf(members, groupMembers))} Then run regenerateAfterSkills({cwd, changedPaths}) over the paths they rewrote (#3272): it rebuilds what reads them, e.g. the extension registry, without deferring the skill again. Carry both sets of paths forward.`,
-    });
-    steps.push(...minimizeSourceSteps(commandSourcesOf(members, groupMembers), { group }));
-    steps.push(regeneratedCommit({ group }, stateFile));
-    // After reconciliation (#3272): the exclusive suites test the reconciled
-    // tree, not one side's copy of a derived artifact.
-    steps.push({
-      kind: 'deferred-suites', step: 'deferred-suites', owner: 'parent', group, serial: true,
-      members: [...groupMembers], scope: 'group-union', deferredReasons: ['exclusive', 'cannot-narrow'],
-      instruction: 'Run deferredInvocations({suites, changedFiles, cannotNarrow}) (test-runner.js) with changedFiles = the union of every member\'s changed files plus the regenerated paths from the reconcile and deferred-skills steps, and cannotNarrow = every suiteId a member\'s Tier 1 deferredSuites lists with reason cannot-narrow (#3159 — this step is the only place those run). Run each returned run once, serially, on the tracker branch: the exclusive suites, then the cannot-narrow ones. Name manualOnly, invalid, unmatchedExclusive, unmatchedCannotNarrow and every warning.',
-    });
-    // Every member's 4–4c first (#3262, #3284): their 4d/4e commits land on
-    // the tracker before the post-merge pass, so the pass reviews them and the
-    // group 4f (default mode) sweeps them. Step 5 onward follows both.
-    for (const n of groupMembers) finish(n, group, 'pre');
-    // Post-merge pass (#3141): Tiers 1–2 once more, in the parent, over the
-    // members' diffs ∪ the runner's regenerated paths ∪ the members' 4d/4e
-    // commits — a regenerated file no member's diff named is reviewed here —
-    // before the group is reported.
-    // #3774: a run-level template, as the per-member gate steps are (#3280) —
-    // the suite-reuse flags would otherwise repeat once per group.
-    steps.push({
-      kind: 'post-merge-pass', step: 'post-merge-pass', owner: 'parent', group, members: [...groupMembers],
-      template: 'post-merge-pass',
-      params: {
-        group,
-        state: stateFile ? ` --state ${stateFile}` : '',
-        members: groupMembers.map((n) => `--member ${n}`).join(' '),
-        unswept: unsweptFlags(),
-        ...selectionParam(selectionFlags),
-        // #4094: the ledger names a kept worktree's member for group-tier1.
-        ...ledgerParam(ledgerFile),
-      },
-    });
-    if (!nonstop) {
-      steps.push({
-        kind: 'step', step: '4f', owner: 'parent', group, cwd: 'tracker', members: [...groupMembers],
-        // #3846: the next group starts right after this one, so a failing
-        // group sweep is a hard stop rather than something a STOP surfaces.
-        onFailure: `A failing sweep halts the run: no member of group ${group} moves to in_review, ${laterGroups.length ? `later groups (${list(laterGroups)})` : 'no later group'} and the tail (${list(liveTail)}) never start. Report each failing suite, keep every worktree, and resume with ${resumeCommand({ epic: '<root>', selection: resumeSelection, flags: '--concurrent' })} once a Refs #N fix commit makes the sweep pass.`,
-      });
-    }
-    for (const n of groupMembers) finish(n, group, 'post');
-    // #3360: every sibling outcome ran before the group's merge-back, so each
-    // member's five scratch files go once the group is reported. Default mode
-    // only: under --nonstop the preamble runs groups on the rolling schedule
-    // (nextSteps), which emits its own cleanup. No STOP follows (#3846): the
-    // next group's steps come straight after.
-    if (!nonstop) {
-      for (const n of groupMembers) steps.push(memberClear(n, { ledgerFile, where: { group } }));
-    }
-  }
-
-  // The sequential tail: standard /work per member, with no STOP between
-  // members (#3846); a gate stop halts the run as it does inside a group.
-  const tailGate = reviewGate(tail);
-  for (const n of tailGate.proceed) {
-    for (const id of PRE_WORK.slice(1)) step(id, n);
-    step('3', n);
-    finish(n);
-  }
-  if (tailGate.halted !== null) {
-    const rest = live(tail).slice(live(tail).indexOf(tailGate.halted) + 1);
-    return halt(
-      { issue: tailGate.halted, reason: 'review-state-gate', neverStarted: [], tailNotStarted: rest },
-      { reason: `#${tailGate.halted} stopped by the review-state-gate; never started: ${list(rest)}`, failed: { issue: tailGate.halted, worktreePath: null, branch: null, files: [] }, merged: live(groups.flat()), unmerged: [], tailNotStarted: rest },
-    );
-  }
-
-  // Default mode (#3846): one report naming every group, each member's
-  // status and the tail, then the run's only STOP. Reaching it means no hard
-  // stop fired, so every member not excluded is In Review.
-  if (!nonstop && groups.length + tail.length + finishOnly.length > 0) {
-    steps.push({
-      kind: 'summary', step: '6', owner: 'parent', schedule: 'groups',
-      groups: groups.map((g) => [...g]), tail: [...tail], excluded: [...dropped], processed: swept.length, total,
-      repeats: groups.length > 0 ? ['leftover-worktrees'] : [],
-      text: runReport({ groups, tail, finishOnly, excluded: [...dropped], members, processed: swept.length, total }),
-    });
-    steps.push({ kind: 'stop', step: '6', owner: 'parent', scope: 'run' });
-  }
-
-  // --nonstop: the run's only full sweep, over every processed member's
-  // changed files, after the last member and before the summary (#3202). A
-  // failure halts the run with every processed member left in_review.
-  // #4035: a failure there is fixed, bounded, before anything halts.
-  if (nonstop && swept.length > 0) {
-    const slots = groups.length > 0 ? (plan.maxAgents || DEFAULT_FIX_SLOTS) : null;
-    steps.push({
-      kind: 'step', step: '4f', owner: 'parent', scope: 'run', cwd: 'tracker', members: [...swept],
-      failureClass: 'fix', ...(slots ? { fixSlots: slots } : {}), onFailure: sweepFixOnFailure({ slots }),
-    });
-  }
-  if (nonstop && total > 0) {
-    steps.push({ kind: 'summary', step: '6', owner: 'parent', processed: swept.length, repeats: groups.length > 0 ? ['leftover-worktrees'] : [], fixes: FIX_LIST });
-  }
-  return { steps, total, templates: runTemplates(), specialistNotice };
-}
-
-/**
- * The --nonstop rolling schedule (#3274): which steps run next, given what
- * has happened so far. Fixed groups wait for their slowest member and the
- * whole gate tail before the next group starts; here a member starts as soon
- * as a slot frees and every member it depends on has merged back.
+ * The rolling schedule (#3274; every multi-issue run since #4528): which
+ * steps run next, given what has happened so far. A member starts as soon as
+ * a slot frees and every member it depends on has merged back; the run-last
+ * tail starts one member at a time once every other member has passed.
  *
  * The parent calls this after each recorded event and executes what it
  * returns. Run state (the parent records `merged` and `passed`; the rest is
@@ -1367,6 +1122,9 @@ function buildRun({ plan = {}, members = {}, nonstop = false, tddChecklist = nul
  *   layers, dependsOn  — the plan's layer queues and in-plan dependencies;
  *   maxAgents          — slots; a member holds its slot from spawn until its
  *                        merge-back (its reviewer and fix cycle reuse it);
+ *   agentSource, otherSessions — where maxAgents came from and the other
+ *                        live sessions it was sized against (#4535), named
+ *                        with it in the summary and this halt report;
  *   started, slotOf    — members whose start sequence was emitted, and slots;
  *   merged             — members whose merge-back the parent recorded;
  *   batched, batches   — merged members already handed a post-merge batch;
@@ -1375,8 +1133,12 @@ function buildRun({ plan = {}, members = {}, nonstop = false, tddChecklist = nul
  *                        whose worktree could not be created ({issue, path,
  *                        error}); either halts the run (#3269);
  *   stateFile          — where the CLI keeps this state; named in the stop
- *                        and failed-creation instructions;
- *   ended              — the end-of-run steps (or a halt) were emitted;
+ *                        and failed-creation instructions, and passed to
+ *                        each merge-back (#4543), outcome and group-tier1
+ *                        (#4545) command as --state;
+ *   ended              — the end-of-run steps (or a halt) were emitted, or
+ *                        merge-back (#4543), outcome or group-tier1 (#4545)
+ *                        halted and marked it;
  *   owedTier1          — an earlier run's tier1 cleanup the preamble issued
  *                        as this run's first steps (#4076); dropped here, as
  *                        the parent's next call comes after those steps ran.
@@ -1402,31 +1164,35 @@ function nextSteps(input = {}) {
   const slotOf = { ...(runState.slotOf || {}) };
   let batches = runState.batches || 0;
   // #3846: members a selection's review gate excluded before the first start
-  // are never started, never counted, and never block a dependent — as under
-  // the groups schedule, where `replan --excluded` drops them the same way.
+  // are never started, never counted, and never block a dependent.
   const excludedSet = new Set(Array.isArray(runState.excluded) ? runState.excluded : []);
   const order = layers.flat().filter((n) => !excludedSet.has(n));
   // #3301: finishOnly members are part of the run and count as passed once
-  // finished, so T counts them too — buildRun's total already does.
-  // #3937: an excluded one is neither finished nor counted, as in buildRun.
+  // finished, so T counts them too.
+  // #3937: an excluded one is neither finished nor counted.
   const finishOnlyAll = (Array.isArray(runState.finishOnly) ? runState.finishOnly : []).filter((n) => !excludedSet.has(n));
-  // #3888: the tail is counted from the first report, as buildRun's total
-  // counts it — one denominator for every report and halt in the run.
+  // #3888: the tail is counted from the first report — one denominator for
+  // every report and halt in the run.
   const tail = (Array.isArray(runState.tail) ? runState.tail : []).filter((n) => !excludedSet.has(n));
   // #4272: a member carried as passed from before a rebuild (`carried`) is
   // in neither, yet counts in every report's processed — so it counts here too.
   const total = new Set([...order, ...finishOnlyAll, ...tail, ...passed]).size;
   const mergedSet = new Set(merged);
   const steps = [];
-  const unswept = passed.length ? ` ${passed.map((n) => `--unswept ${n}`).join(' ')}` : '';
+  const unsweptFlagsOf = (list_) => (list_.length ? ` ${list_.map((n) => `--unswept ${n}`).join(' ')}` : '');
+  let unswept = unsweptFlagsOf(passed);
   // #4100: a selection run resumes with --issues over its members, never an excluded one.
   const resumeSelection = Array.isArray(runState.selection) ? runState.selection.filter((n) => !excludedSet.has(n)) : [];
   const selectionFlags = selectionFlag(resumeSelection);
+  // #4537: issues added to the running run — members like any other, marked in the roster.
+  const addedAll = (Array.isArray(runState.added) ? runState.added : []).filter((n) => !excludedSet.has(n));
+  // #4552: with the run state on disk, a resume restores every one of them (carryFinishedMembers).
+  const addedRestored = runState.stateFile ? addedAll : [];
 
   if (runState.ended) return { start: [], batch: null, steps, done: true, state: { ...runState } };
 
-  // #4216: the command that records a member as passed — one wording for the
-  // inline report, every batch report and a stalled run's unpassed step.
+  // #4216: the command that records a member as passed — one wording for every
+  // batch report and a stalled run's unpassed step.
   const report = (flag) => `\`${ORCH_CLI} next-steps --state ${runState.stateFile} ${flag}\``;
   const passedCommand = (n) => (runState.stateFile ? report(`--passed ${n}`) : `next-steps --passed ${n}`);
   const recordPassed = (n) => `Once this report is printed, run ${passedCommand(n)} and execute what it prints.`;
@@ -1455,9 +1221,9 @@ function nextSteps(input = {}) {
     const cause = failed
       ? `worktree creation failed for ${list(failedAll)}${gateStopped.length ? `; ${list(gateStopped)} stopped by the review-state-gate` : ''}`
       : `#${halting} stopped by the review-state-gate`;
-    // #3861: a tail member the selection review gate excluded never starts
-    // and is never reported as not started — as at the run's end.
-    const tailNotStarted = tail;
+    // #3861: a tail member the selection review gate excluded never starts,
+    // and is never reported as not started; #4528: nor is a started one.
+    const tailNotStarted = tail.filter((n) => !started.includes(n));
     steps.push(haltStep(
       {
         issue: halting, reason: failed ? 'worktree-creation-failed' : 'review-state-gate',
@@ -1468,7 +1234,8 @@ function nextSteps(input = {}) {
         failed: { issue: halting, worktreePath: (failed && failed.path) || null, branch: null, files: [] },
         failedCreation, moreFailed: failedAll.slice(1),
         merged: [...merged], unmerged: started.filter((n) => !mergedSet.has(n) && n !== halting),
-        tailNotStarted, keptMembers: kept,
+        tailNotStarted, keptMembers: kept, agents: agentsOf(runState),
+        added: addedAll, addedNotStarted: addedAll.filter((n) => !started.includes(n)), restored: addedRestored,
       },
     ));
     return { start: [], batch: null, steps, done: true, state: { ...runState, ended: true, halted: true } };
@@ -1477,12 +1244,17 @@ function nextSteps(input = {}) {
   // #3264: a resumed run's already-merged members are finished first, once —
   // never started, never spawned — and count as passed from then on.
   const finishing = !runState.resumeFinished ? finishOnlyAll : [];
+  // #4549: a finish-only member never held a slot; its Step 4h reviewer takes
+  // the lowest one no running member holds (the finish pass precedes any start).
+  const freeSlot = lowestFreeSlot(started.filter((n) => !mergedSet.has(n) && !recordedPassed.includes(n)).map((n) => slotOf[n]));
   for (const n of finishing) {
     steps.push(resumeFinish(n));
-    for (const sid of POST_WORK) if (sid !== '4f') steps.push({ kind: 'step', step: sid, owner: 'parent', issue: n });
+    for (const sid of POST_WORK) if (sid !== '4f') steps.push({ kind: 'step', step: sid, owner: 'parent', issue: n, ...recheckOf(sid, n, freeSlot) });
     steps.push({ kind: 'report', step: 'report', owner: 'parent', issue: n, text: `Sub-issue #${n}: ${titleOf(members, n)} → In Review (finished on resume)` });
   }
-  if (finishing.length) passed = [...passed, ...finishing];
+  // #4453: the flags follow the final `passed`, so every step this call issues
+  // names the members the reconcile instruction does.
+  if (finishing.length) { passed = [...passed, ...finishing]; unswept = unsweptFlagsOf(passed); }
 
   // #3360: a merged member's tier1 file held for the members running beside
   // it is removed once they have all merged — each ran its outcome first.
@@ -1503,7 +1275,12 @@ function nextSteps(input = {}) {
     batches += 1;
     batch = { id: batches, members: fresh };
     batched.push(...fresh);
+    // #4549: each member's Step 4h reviewer takes the slot it frees here; one
+    // with no recorded slot takes the lowest slot no running member holds.
+    const freed = Object.fromEntries(fresh.map((n) => [n, slotOf[n]]));
     for (const n of fresh) delete slotOf[n];
+    const spare = lowestFreeSlot(Object.values(slotOf).concat(Object.values(freed)));
+    for (const n of fresh) if (!Number.isInteger(freed[n])) freed[n] = spare;
     const id = batches;
     // Members an earlier batch already passed: inside this range, never this batch's to attribute.
     const priorFlags = (runState.batched || []).map((n) => ` --prior ${n}`).join('');
@@ -1532,11 +1309,11 @@ function nextSteps(input = {}) {
     for (const n of fresh) for (const sid of PRE) steps.push({ kind: 'step', step: sid, owner: 'parent', issue: n, batch: id });
     steps.push({
       kind: 'post-merge-pass', step: 'post-merge-pass', owner: 'parent', batch: id, members: [...fresh],
-      instruction: `Run \`${GATE_CLI} batch-range ${fresh.map((n) => `--member ${n}`).join(' ')} --head <batch ${id}'s last commit: its last merge-back, or the regenerated-commit commit after it>\` with \`--base-of <N>=<tip>\` for every member started so far, in the order the tips were recorded; its base is the earliest worktree-creation tip among ${list(fresh)}. Then run \`${GATE_CLI} group-tier1${runState.stateFile ? ` --state ${runState.stateFile}` : ''} --base <earliest worktree-creation tip among ${list(fresh)}> --head <batch ${id}'s last commit> ${fresh.map((n) => `--member ${n}`).join(' ')} --group ${id}${priorFlags}${unswept}${selectionFlags} --epic <root>${runState.ledgerFile ? ` --ledger ${runState.ledgerFile}` : ''} [--own <the regenerated-commit sha> --regenerated <path> for each path it committed: the reconcile, deferred-skills and regenerateAfterSkills paths] [--own <sha>=<N> per 4d/4e commit] --defer-suites\` — Tiers 1–2 over this batch's own range: a later commit is outside it, and an earlier batch's members (--prior) are skipped, never failed. Then read every path in postMergeSet({memberDiffs, regenerated}) yourself (Tier 2). outcome.action halt, or a failed read, halts on the second-review-fail terms; add --kept-worktree <path> for each worktree the teardown step kept, so the report names only those. Then, per member, record your Step 4 re-read in its posted merge comment: \`${GATE_CLI} record-layer --issue <N> --work-root <root> --layer step-4-reread\`, one --finding per mismatch, else --none, with --post-comment (#4406, #4410). ${WORKTREE_REPORT_NOTE} ${DEFER_SUITES_NOTE}`,
+      instruction: `Run \`${GATE_CLI} batch-range ${fresh.map((n) => `--member ${n}`).join(' ')} --head <batch ${id}'s last commit: its last merge-back, or the regenerated-commit commit after it>\` with \`--base-of <N>=<tip>\` for every member started so far, in the order the tips were recorded; its base is the earliest worktree-creation tip among ${list(fresh)}. Then run \`${GATE_CLI} group-tier1${runState.stateFile ? ` --state ${runState.stateFile}` : ''} --base <earliest worktree-creation tip among ${list(fresh)}> --head <batch ${id}'s last commit> ${fresh.map((n) => `--member ${n}`).join(' ')} --group ${id}${priorFlags}${unswept}${selectionFlags} --epic <root>${runState.ledgerFile ? ` --ledger ${runState.ledgerFile}` : ''} [--own <the regenerated-commit sha> --regenerated <path> for each path it committed: the reconcile, deferred-skills and regenerateAfterSkills paths] [--own <sha>=<N> per 4d/4e commit] --defer-suites\` — Tiers 1–2 over this batch's own range: a later commit is outside it, and an earlier batch's members (--prior) are skipped, never failed. Then read every path in postMergeSet({memberDiffs, regenerated}) yourself (Tier 2). outcome.action halt, or a failed read, halts on the second-review-fail terms${runState.stateFile ? ` — print outcome.report (or the error) and any stateWarning: group-tier1 marks ${runState.stateFile} ended on its halt (#4545), and a stateWarning says the mark failed, so add #N to work can still read the run as in progress` : ''}; add --kept-worktree <path> for each worktree the teardown step kept, so the report names only those. Then, per member, record your Step 4 re-read in its posted merge comment: \`${GATE_CLI} record-layer --issue <N> --work-root <root> --layer step-4-reread\`, one --finding per mismatch, else --none, with --post-comment (#4406, #4410). ${WORKTREE_REPORT_NOTE} ${DEFER_SUITES_NOTE}`,
     });
     fresh.forEach((n, i) => {
       // #4410: a batch member was spawned, so its in_review move is checked.
-      for (const sid of POST) steps.push({ kind: 'step', step: sid, owner: 'parent', issue: n, batch: id, ...(sid === '5' ? { template: 'in-review-check', params: { n } } : {}) });
+      for (const sid of POST) steps.push({ kind: 'step', step: sid, owner: 'parent', issue: n, batch: id, ...(sid === '5' ? { template: 'in-review-check', params: { n } } : recheckOf(sid, n, freed[n])) });
       steps.push({
         kind: 'report', step: 'report', owner: 'parent', issue: n, batch: id,
         text: `Sub-issue #${n}: ${titleOf(members, n)} → In Review (${passed.length + i + 1}/${total} processed)`,
@@ -1552,18 +1329,23 @@ function nextSteps(input = {}) {
     }
   }
 
-  // Start members while a slot is free and their dependencies are done: merged
-  // back, or — for a member worked inline (#3342) — passed.
+  // Start members while a slot is free and their dependencies are done:
+  // merged back, or passed (a finish-only or carried member never merges here).
   const passedSet = new Set(passed);
   const doneDep = (d) => mergedSet.has(d) || passedSet.has(d) || excludedSet.has(d);
   const running = started.filter((n) => !mergedSet.has(n) && !passedSet.has(n));
-  const runnable = order.filter((n) => !started.includes(n) && (dependsOn[n] || []).every(doneDep));
+  // #4528: the run-last tail — members the plan could not prove safe — starts
+  // one member at a time, and only once every other member and every tail
+  // member before it has passed, so nothing runs or waits unpassed beside it.
+  const nextTail = order.every((n) => passedSet.has(n)) ? tail.find((n) => !passedSet.has(n)) : undefined;
+  const tailStartable = nextTail !== undefined && !started.includes(nextTail) && running.length === 0;
+  const startable = (n) => !started.includes(n) && (dependsOn[n] || []).every(doneDep);
   const start = [];
   const used = new Set(running.map((n) => slotOf[n]));
   // #4117: a member spawned now branches from the current tip; while an
   // earlier batch's regenerated-commit is unrecorded, that tip may lack it.
   // The batch this call issues comes first in `steps`, so only earlier ones hold.
-  const wouldStart = running.length < maxAgents && order.some((n) => !started.includes(n) && (dependsOn[n] || []).every(doneDep));
+  const wouldStart = (running.length < maxAgents && order.some(startable)) || tailStartable;
   const unregenerated = wouldStart ? unrecordedBatches(runState) : [];
   if (unregenerated.length) {
     steps.push({
@@ -1574,47 +1356,37 @@ function nextSteps(input = {}) {
   for (const n of order) {
     if (unregenerated.length) break;
     if (running.length + start.length >= maxAgents) break;
-    if (started.includes(n)) continue;
-    if (!(dependsOn[n] || []).every(doneDep)) continue;
+    if (!startable(n)) continue;
     let slot = 1;
     while (used.has(slot)) slot += 1;
     used.add(slot);
     slotOf[n] = slot;
     start.push(n);
   }
-  // #3342: a member runnable alone, with nothing running, buys no parallelism
-  // from a worktree — it is worked inline in the tracker checkout instead, and
-  // recorded passed (never merged) once its report is printed.
-  const inline = [...(runState.inline || [])];
-  const lone = start.length === 1 && running.length === 0 && runnable.length === 1;
+  if (!unregenerated.length && tailStartable) {
+    slotOf[nextTail] = 1;
+    start.push(nextTail);
+  }
+  // #4528: every member — a lone runnable one and a tail member included — is
+  // spawned in its own worktree; the parent never works one inline (#3342's
+  // inline path is removed).
+  const tailCauses = runState.tailCauses || {};
   for (const n of start) {
     started.push(n);
     const slot = slotOf[n];
     const tip = `<tip recorded when #${n}'s worktree was created>`;
+    if (n === nextTail) {
+      const c = tailCauses[n] || {};
+      steps.push({
+        kind: 'tail-start', step: 'tail-start', owner: 'parent', issue: n, ...(c.cause ? { cause: c.cause } : {}),
+        instruction: `Report: #${n} is in the run-last tail${c.cause ? ` (${c.cause}: ${c.reason || 'no reason recorded'})` : ''} — the plan could not prove it safe beside the others, so it starts only now that every other member has passed, alone, in its own worktree through an agent.`,
+      });
+    }
     for (const sid of PRE_WORK) {
       steps.push({
         kind: 'step', step: sid, owner: 'parent', issue: n,
         ...(sid === 'review-state-gate' && runState.stateFile ? { instruction: `If this gate stops #${n}, run ${report(`--stopped ${n}`)} — it halts the run — and execute the steps it prints.` } : {}),
       });
-    }
-    if (lone) {
-      inline.push(n);
-      delete slotOf[n];
-      steps.push({
-        kind: 'inline', step: 'inline', owner: 'parent', issue: n,
-        instruction: `#${n} is the only runnable member and none is running: work it inline in the tracker checkout as standard /work Steps 3–5 — no worktree, no member agent, no merge-back, and so no Merge-Back Review Gate; the Sub-Agent Review Gate is N/A on this direct-work path. Every other gate applies unchanged.`,
-      });
-      steps.push({ kind: 'step', step: '3', owner: 'parent', issue: n, suiteScope: 'root' });
-      for (const sid of POST_WORK) if (sid !== '4f') steps.push({ kind: 'step', step: sid, owner: 'parent', issue: n });
-      // #3360: no gate files, but the preamble wrote its brief. Before the
-      // report, whose instruction moves the run on.
-      steps.push(memberClear(n, { ledgerFile }));
-      steps.push({
-        kind: 'report', step: 'report', owner: 'parent', issue: n,
-        text: `Sub-issue #${n}: ${titleOf(members, n)} → In Review (${passed.length + 1}/${total} processed)`,
-        instruction: recordPassed(n),
-      });
-      continue;
     }
     steps.push({
       kind: 'spawn', step: 'spawn', owner: 'parent', issue: n, slot,
@@ -1626,52 +1398,55 @@ function nextSteps(input = {}) {
     steps.push({ kind: 'step', step: '3', owner: 'member', issue: n, suiteScope: 'worktree-parallel' });
     steps.push(...memberGateSteps(n, {
       slot, tip, noReview, siblings: ' --sibling <each other member running when the snapshot was taken>',
-      ledgerFile: runState.ledgerFile, unswept, selectionFlags,
+      ledgerFile: runState.ledgerFile, stateFile: runState.stateFile || null, unswept, selectionFlags,
     }));
     steps.push({
       kind: 'merge-back', step: 'merge-back', owner: 'parent', issue: n, order: [n],
-      instruction: `When #${n}'s outcome is merge: on the tracker branch, run \`${GATE_CLI} merge-back --tracker <tracker branch> --member ${n}:<#${n}'s wt/* branch>:<#${n}'s worktree path>${holdTier1([n])}${unswept}${selectionFlags}\` onto the current tip. ${RECLAIM_NOTE} Exit 1 → print report: a residual conflict halts the run, nothing later merges, every worktree is kept. Otherwise record #${n} as merged — with \`--touched ${n}=<path>\` for each CommandsSrc/ path in its Tier 1 scope.touched (#3998) — and call nextSteps again — its slot is free.`,
+      instruction: `When #${n}'s outcome is merge: on the tracker branch, run \`${GATE_CLI} merge-back --tracker <tracker branch> --member ${n}:<#${n}'s wt/* branch>:<#${n}'s worktree path>${holdTier1([n])}${unswept}${selectionFlags}${agentFlags(agentsOf(runState))}${runState.stateFile ? ` --state ${runState.stateFile}` : ''} --epic <root>${[...finishOnlyAll, ...order, ...tail].filter((k) => k !== n).map((k) => ` --run-issue ${k}`).join('')}\` onto the current tip. ${RECLAIM_NOTE} ${EXTERNAL_NOTE} Exit 1 → print report${runState.stateFile ? ' and any stateWarning' : ''}: a residual conflict halts the run, nothing later merges, every worktree is kept${runState.stateFile ? ` — merge-back marks ${runState.stateFile} ended (#4543), and a stateWarning says the mark failed, so add #N to work can still read the run as in progress` : ''}. Otherwise record #${n} as merged — with \`--touched ${n}=<path>\` for each CommandsSrc/ path in its Tier 1 scope.touched (#3998) — and call nextSteps again — its slot is free.`,
     });
   }
 
-  // The run ends once every member has passed its batch: the sequential tail,
-  // worked in the root as standard /work, then the end-of-run steps.
+  // The run ends once every member, the run-last tail included, has passed
+  // its batch: then the end-of-run steps.
   let ended = false;
   // #3888: a run that had members but nothing left to work once the excluded
-  // ones were dropped is done too, as buildRun's is: it still prints its
+  // ones were dropped is done too: it still prints its
   // summary and clears its run files. Only a run with no members never ends.
   const planned = layers.flat().length + (Array.isArray(runState.tail) ? runState.tail.length : 0) + (Array.isArray(runState.finishOnly) ? runState.finishOnly.length : 0);
-  const done = planned > 0 && order.every((n) => passed.includes(n));
+  const done = planned > 0 && [...order, ...tail].every((n) => passed.includes(n));
   if (done && !batch && start.length === 0) {
     ended = true;
-    tail.forEach((n, i) => {
-      for (const sid of PRE_WORK) steps.push({ kind: 'step', step: sid, owner: 'parent', issue: n });
-      steps.push({ kind: 'step', step: '3', owner: 'parent', issue: n, suiteScope: 'root' });
-      for (const sid of POST_WORK) if (sid !== '4f') steps.push({ kind: 'step', step: sid, owner: 'parent', issue: n });
-      steps.push({
-        kind: 'report', step: 'report', owner: 'parent', issue: n,
-        text: `Sub-issue #${n}: ${titleOf(members, n)} → In Review (${passed.length + i + 1}/${total} processed)`,
-      });
-    });
     // Nothing was worked when every member was excluded: no suite to run.
     if (total > 0) {
       steps.push({
         kind: 'deferred-suites', step: 'deferred-suites', owner: 'parent', serial: true,
-        members: [...order], scope: 'run-union', deferredReasons: ['exclusive', 'cannot-narrow'],
+        members: [...order, ...tail], scope: 'run-union', deferredReasons: ['exclusive', 'cannot-narrow'],
         instruction: 'Now that no member worktree exists, run deferredInvocations({suites, changedFiles, cannotNarrow}) (test-runner.js) with changedFiles = the union of every member\'s changed files plus every reconcile step\'s regenerated paths, and cannotNarrow = every suiteId a member\'s Tier 1 deferredSuites lists with reason cannot-narrow (#3159). Run each returned run once, serially, on the tracker branch: the exclusive suites, then the cannot-narrow ones. Name manualOnly, invalid, unmatchedExclusive, unmatchedCannotNarrow and every warning.',
       });
-      const slots = maxAgents;
-      steps.push({
-        kind: 'step', step: '4f', owner: 'parent', scope: 'run', cwd: 'tracker', members: [...passed, ...tail],
-        failureClass: 'fix', fixSlots: slots, onFailure: sweepFixOnFailure({ slots }),
-      });
+      steps.push(runSweepStep({ members: [...passed], slots: maxAgents, stateFile: runState.stateFile || null, resume: resumeCommand({ selection: resumeSelection, added: addedAll, restored: addedRestored }) }));
     }
     // #4272: members carried from before a rebuild of this state were gated
     // by an earlier invocation, so Step 6a's audit (6) is told which they are.
     const carried = (Array.isArray(runState.carried) ? runState.carried : []).filter((n) => passed.includes(n));
+    const agentLine = agentCountLine(agentsOf(runState));
+    // #4529: a tree run ends with the Step 6a post-run audit.
+    const processedAll = [...passed];
+    if (!Array.isArray(runState.selection) && processedAll.length > 0) {
+      const finishOnlyHere = (Array.isArray(runState.finishOnly) ? runState.finishOnly : []).filter((n) => passed.includes(n));
+      steps.push(auditStep({ members: processedAll, finishOnly: finishOnlyHere, carried }));
+    }
+    // #4537: the run report's roster marks each added issue; the end-of-run sweep above covered it as a member.
+    const addedHere = addedAll.filter((n) => passed.includes(n));
+    const addedNote = addedHere.length ? `${list(addedHere)} ${addedHere.length === 1 ? 'was' : 'were'} added mid-run: list ${addedHere.length === 1 ? 'it' : 'each'} in the roster marked "added mid-run" — the end-of-run sweep covered ${addedHere.length === 1 ? 'it' : 'them'} with every other member.` : '';
+    const carriedNote = carried.length ? `${list(carried)} ${carried.length === 1 ? 'was' : 'were'} processed before this run state was rebuilt: keep ${carried.length === 1 ? 'it' : 'them'} in Step 6a's --processed and add \`--carried ${carried.join(',')}\` to nonstop-audit.js, so audit (6) reads ${carried.length === 1 ? 'its' : 'their'} Review-State Gate decision from the earlier invocation.` : '';
+    const summaryNote = [carriedNote, addedNote].filter(Boolean).join(' ');
     steps.push({
-      kind: 'summary', step: '6', owner: 'parent', processed: passed.length + tail.length, repeats: ['leftover-worktrees'], fixes: FIX_LIST,
-      ...(carried.length ? { carried, instruction: `${list(carried)} ${carried.length === 1 ? 'was' : 'were'} processed before this run state was rebuilt: keep ${carried.length === 1 ? 'it' : 'them'} in Step 6a's --processed and add \`--carried ${carried.join(',')}\` to nonstop-audit.js, so audit (6) reads ${carried.length === 1 ? 'its' : 'their'} Review-State Gate decision from the earlier invocation.` } : {}),
+      kind: 'summary', step: '6', owner: 'parent', processed: passed.length, repeats: ['leftover-worktrees'], fixes: FIX_LIST,
+      // #4535: the run report names the agent count, its source and the other sessions.
+      ...(agentLine ? { agentCount: agentLine } : {}),
+      ...(carried.length ? { carried } : {}),
+      ...(addedHere.length ? { added: addedHere } : {}),
+      ...(summaryNote ? { instruction: summaryNote } : {}),
     });
     const runFiles = [runState.stateFile, ledgerFile].filter(Boolean);
     if (runFiles.length) steps.push(runClear(runFiles));
@@ -1697,11 +1472,24 @@ function nextSteps(input = {}) {
 
   return {
     start, batch, steps, done: ended,
-    state: { ...runState, started, slotOf, batched, batches, passed, issued, inline, pendingTier1, ...(finishing.length ? { resumeFinished: true } : {}), ...(ended ? { ended: true } : {}) },
+    state: { ...runState, started, slotOf, batched, batches, passed, issued, pendingTier1, ...(finishing.length ? { resumeFinished: true } : {}), ...(ended ? { ended: true, awaitingStop: true } : {}) },
   };
 }
 
 const list = (nums) => (nums.length ? nums.map((n) => `#${n}`).join(', ') : 'none');
+
+/** Step 4h's template and params for member `n` in `slot` (#4549); nothing for any other step. */
+function recheckOf(sid, n, slot) {
+  return sid === '4h' ? { template: 'review-recheck', params: { n, slot } } : {};
+}
+
+/** The lowest slot number (from 1) not in `held` (#4549). */
+function lowestFreeSlot(held) {
+  const taken = new Set(held);
+  let slot = 1;
+  while (taken.has(slot)) slot += 1;
+  return slot;
+}
 
 /**
  * The batches an earlier next-steps call issued whose regenerated-commit is
@@ -1726,7 +1514,7 @@ function unrecordedBatches(runState = {}) {
  * merged member itself (merge-back-gate.js reclaimMerged — the re-check,
  * worktree-teardown.js, the branch deletion and the member's scratch), and a
  * halted merge-back reclaims nothing, so its worktrees stay for KEPT_WORKTREE.
- * @param {string} label  'group N' or 'batch N'
+ * @param {string} label  'batch N'
  */
 function teardownReport(label) {
   return `Report ${label}'s teardown from its merge-back envelope — merge-back already did it; run nothing for a reclaimed member. Each entry in reclaimed: worktree torn down through worktree-teardown.js, its wt/* branch deleted (branchDeleted; a branchError is reported, never forced), its scratch cleared (cleared). Each entry in kept: report its worktreePath and reason — dirty, off the tracker, or a teardown that kept or halted — and leave it as it is; once resolved it is torn down with its command, \`${TEARDOWN_CLI} --root <project-root> --worktree <its worktree path>\` — never \`git worktree remove\` or rm -rf, which delete through the worktree's links. merge-back leaves a kept member's scratch in place.`;
@@ -1863,33 +1651,67 @@ function recordRegenerated(state, { sha, paths = [], group, batch, none = false 
   return { ...(state || {}), regeneratedCommits: list };
 }
 
-/** The halt report's "Not swept" line naming the in_review members the end-of-run sweep never reached. */
-function unsweptLine(unswept) {
-  // --nonstop sweeps once after the last member (#3202), so a halt leaves the
-  // processed members in_review and unswept; a resumed run skips them. One
-  // wording for every halt that can follow them (#3223).
-  return `  Not swept (the end-of-run Step 4f never ran): ${list(unswept)} — run the declared verification set over their changes before /done; a resumed run skips in_review members.`;
+/**
+ * The durable not-swept record a halt leaves on its tracker (#3270), as an
+ * HTML comment line so it renders invisibly. Empty list → the clearing
+ * marker. A halt report alone is a report, not a store. Every halt that
+ * follows an in_review move posts it, on every run (#4536); work-preamble.js
+ * re-exports it beside parseLatestUnswept.
+ * @param {number[]} nums
+ * @returns {string}
+ */
+function buildUnsweptMarker(nums) {
+  const sorted = [...new Set(nums)].sort((a, b) => a - b);
+  return `<!-- unswept: ${sorted.length ? sorted.map((n) => `#${n}`).join(', ') : 'none'} -->`;
 }
 
 /**
- * The one report a default `--concurrent` run ends with (#3846): every group,
- * each member's resulting status, and the tail — printed before the run's
- * only STOP. The run reaches it only when no hard stop fired, so every member
- * not excluded by the selection review gate is In Review. Pure.
- *
- * @param {{groups?: number[][], tail?: number[], finishOnly?: number[], excluded?: number[],
- *   members?: object, processed?: number, total?: number}} input
- * @returns {string}
+ * The halt report's lines for issues added to the run (#4537): each is marked
+ * "added mid-run", and one the run never started is listed as not started.
+ * One wording for every halt report — nextSteps', mergeBack's and the gates'.
  */
-function runReport({ groups = [], tail = [], finishOnly = [], excluded = [], members = {}, processed = 0, total = 0 } = {}) {
-  const out = new Set(excluded);
-  const status = (n) => `#${n} ${titleOf(members, n)} → ${out.has(n) ? 'excluded by the selection review gate (not worked)' : 'In Review'}`;
-  const lines = [`Concurrent run complete: ${processed} of ${total} processed`];
-  // #3888: an excluded finish-only member ran no steps, so it is labeled as excluded.
-  if (finishOnly.length) lines.push(`  Finished on resume: ${finishOnly.map(status).join(' · ')}`);
-  groups.forEach((g, i) => lines.push(`  Group ${i + 1}: ${g.map(status).join(' · ')}`));
-  lines.push(`  Tail: ${tail.length ? tail.map(status).join(' · ') : 'none'}`);
-  return lines.join('\n');
+function addedLines(added = [], addedNotStarted = []) {
+  return [
+    ...(added.length ? [`  Added mid-run: ${list(added)}`] : []),
+    ...(addedNotStarted.length ? [`  Not started (added mid-run): ${list(addedNotStarted)}`] : []),
+  ];
+}
+
+/** The halt report's "Not swept" line naming the in_review members the end-of-run sweep never reached. */
+function unsweptLine(unswept) {
+  // Every multi-issue run sweeps once after the last member (#3202, #4536),
+  // so a halt leaves the processed members in_review and unswept; a resumed
+  // run skips them. One wording for every halt that can follow them (#3223),
+  // and the tracker marker a resumed run reads back as context.unswept.
+  return `  Not swept (the end-of-run Step 4f never ran): ${list(unswept)} — run the declared verification set over their changes before /done; a resumed run skips in_review members. Post \`${buildUnsweptMarker(unswept)}\` on the tracker as a comment, so a resumed run sweeps them.`;
+}
+
+const AGENT_SOURCE_NOTE = Object.freeze({ flag: '--agents', probe: 'sized from this machine', default: 'the machine could not be read' });
+
+/**
+ * The run report's agent-count line (#4535): the run's agent count, its
+ * source (`flag`, `probe` or `default`) and the other live sessions it was
+ * sized against — null in `otherSessions` when they were not counted. One
+ * wording for the end-of-run summary, nextSteps' halt report, a single-issue
+ * run's Step 6 report (the preamble's `implementation.agentCount`) and a halt
+ * mergeBack or createWorktrees reports — those carry no run state, so their
+ * callers pass `agents`: the merge-back CLI takes it as options (#4542). A run state with
+ * no recorded count (one written before #4535) gives no line.
+ *
+ * @param {{maxAgents?: number, source?: string, otherSessions?: number|null}} input
+ * @returns {string|null}
+ */
+function agentCountLine({ maxAgents, source, otherSessions } = {}) {
+  if (!Number.isInteger(maxAgents)) return null;
+  const src = source || 'unrecorded';
+  const note = AGENT_SOURCE_NOTE[src] ? ` (${AGENT_SOURCE_NOTE[src]})` : '';
+  const others = Number.isInteger(otherSessions) ? `${otherSessions} counted` : 'not counted';
+  return `Agents: ${maxAgents} at once — source ${src}${note}; other sessions: ${others}. The cap on agents of any kind: implementers, their reviewers and fix cycles share this cap.`;
+}
+
+/** The agent count a run state records, as agentCountLine reads it (#4535). */
+function agentsOf(runState = {}) {
+  return { maxAgents: runState.maxAgents, source: runState.agentSource, otherSessions: runState.otherSessions };
 }
 
 /**
@@ -1899,8 +1721,10 @@ function runReport({ groups = [], tail = [], finishOnly = [], excluded = [], mem
  * instructions — with the worktrees added, because they are the state.
  * `moreFailed` names members that failed alongside `failed` (#3938) — each
  * on its own Failed member line, so none is reported only in a step field.
+ * `agents` (#4535), when given, adds the agentCountLine. `restored` (#4552)
+ * names the added issues the resume restores from the surviving run state.
  */
-function haltReport({ epic, selection, reason, failed, moreFailed = [], merged = [], unmerged = [], tailNotStarted = [], processed = 0, total = 0, worktreesKept = [], unswept = [], resumeFlags = '--nonstop --concurrent' } = {}) {
+function haltReport({ epic, selection, reason, failed, moreFailed = [], merged = [], unmerged = [], tailNotStarted = [], processed = 0, total = 0, worktreesKept = [], unswept = [], resumeFlags = '', agents = null, added = [], addedNotStarted = [], restored = [] } = {}) {
   const lines = [`Halted: ${reason}`];
   if (failed) {
     const where = failed.worktreePath ? ` — worktree kept: ${failed.worktreePath}${failed.branch ? ` (${failed.branch})` : ''}` : '';
@@ -1922,14 +1746,18 @@ function haltReport({ epic, selection, reason, failed, moreFailed = [], merged =
   lines.push(`  Merged before the halt: ${list(merged)}`);
   lines.push(`  Not merged: ${list(unmerged)}`);
   lines.push(`  Never started (tail): ${list(tailNotStarted)}`);
+  // #4537: an issue added mid-run is marked; one still waiting is not started (added mid-run).
+  lines.push(...addedLines(added, addedNotStarted));
   if (worktreesKept.length) {
     lines.push('  Worktrees kept for inspection:');
     for (const w of worktreesKept) lines.push(`    - ${w.worktreePath}${w.branch ? ` (${w.branch})` : ''}`);
   }
   if (unswept.length) lines.push(unsweptLine(unswept));
   lines.push(`  ${processed} of ${total} processed.`);
-  // #3846: a default --concurrent run halts too now; it resumes without --nonstop.
-  lines.push(`  Resume: inspect with git worktree list, resolve in the kept worktree, then ${resumeCommand({ epic, selection, flags: resumeFlags })}; nothing was merged past the halt.`);
+  const agentLine = agents ? agentCountLine(agents) : null;
+  if (agentLine) lines.push(`  ${agentLine}`);
+  // #4540: the run-shape flags are removed (#4527), so the resume is a plain /work.
+  lines.push(`  Resume: inspect with git worktree list, resolve in the kept worktree, then ${resumeCommand({ epic, selection, flags: resumeFlags, added, restored })}; nothing was merged past the halt.`);
   return lines.join('\n');
 }
 
@@ -1938,14 +1766,23 @@ function haltReport({ epic, selection, reason, failed, moreFailed = [], merged =
  * selection's state files are keyed `<tracker>-selection`, which a
  * tracker-rooted `/work <tracker>` never reads, so a selection resumes with
  * `--issues` over its members — its ledger is read and a kept member is held.
- * Any other run resumes with its root (`<epic>` when unknown).
+ * Any other run resumes with its root (`<epic>` when unknown). No run-shape
+ * flag is added (#4540): `--nonstop`, `--concurrent` and `--inline` are removed.
  *
- * @param {{epic?: number|string, selection?: number[], flags: string}} input
+ * @param {{epic?: number|string, selection?: number[], flags?: string, added?: number[], restored?: number[]}} input
  * @returns {string}
  */
-function resumeCommand({ epic, selection, flags } = {}) {
-  const target = Array.isArray(selection) && selection.length ? `--issues "${selection.join(',')}"` : (epic || '<epic>');
-  return `/work ${target} ${flags}`;
+function resumeCommand({ epic, selection, flags, added, restored } = {}) {
+  const hasSelection = Array.isArray(selection) && selection.length;
+  const target = hasSelection ? `--issues "${selection.join(',')}"` : (epic || '<epic>');
+  const base = flags ? `/work ${target} ${flags}` : `/work ${target}`;
+  // #4537: a selection run's list already holds each added issue (admitMember extends it);
+  // a tracker-rooted run's resume reads only the tracker's sub-issues, so it names them.
+  // #4552: except those in `restored` — the resumed run's preamble restores them from the
+  // surviving run state (work-preamble.js carryFinishedMembers), so they need no add.
+  const kept = new Set(Array.isArray(restored) ? restored : []);
+  const extra = !hasSelection && Array.isArray(added) ? added.filter((n) => !kept.has(n)) : [];
+  return extra.length ? `${base} (add ${extra.map((n) => `#${n}`).join(', ')} to work once it starts; not among the tracker's sub-issues)` : base;
 }
 
 /** The ` --selection N,N` flag a gate step passes on a selection run (#4100); '' otherwise. */
@@ -1973,18 +1810,26 @@ function selectionParam(flag) {
  *   tracker: string, epic?: number, selection?: number[], members: Array<{issue: number, branch: string, worktreePath: string}>,
  *   order: number[], tail?: number[], processed?: number, total?: number, unswept?: number[]}} input
  *   `unswept` names members a `--nonstop` run already moved to in_review with
- *   no sweep yet (#3202); the halt report lists them.
+ *   no sweep yet (#3202); the halt report lists them. `agents` (#4542) — the
+ *   run's `{ maxAgents, source, otherSessions }`, which the merge-back CLI
+ *   takes as options — adds the agentCountLine to the halt report. `added`,
+ *   `addedNotStarted` and `restored` (#4537, #4552) are the run state's added
+ *   issues, as merge-back-gate.js runStateAdded reads them.
  */
-function mergeBack({ git, tracker, epic, selection, members = [], order = [], tail = [], processed = 0, total = 0, unswept = [] } = {}) {
+function mergeBack({ git, tracker, epic, selection, members = [], order = [], tail = [], processed = 0, total = 0, unswept = [], runIssues = [], agents = null, added = [], addedNotStarted = [], restored = [] } = {}) {
   const byIssue = new Map(members.map((m) => [m.issue, m]));
   const sequence = order.filter((n) => byIssue.has(n));
   const merged = [];
+  // #4530: the run's own issues — a commit naming one is never external.
+  const own = new Set([...members.map((m) => m.issue), ...(Array.isArray(selection) ? selection : []), ...runIssues, ...(Number.isInteger(epic) ? [epic] : [])]);
   for (let i = 0; i < sequence.length; i++) {
     const m = byIssue.get(sequence[i]);
     const ontoTip = git(['rev-parse', 'HEAD']).stdout.trim();
     const r = git(['merge', '--no-ff', '--no-edit', m.branch]);
     if (r.status === 0) {
-      merged.push({ issue: m.issue, branch: m.branch, ontoTip, tip: git(['rev-parse', 'HEAD']).stdout.trim() });
+      const tip = git(['rev-parse', 'HEAD']).stdout.trim();
+      const { external, shared, unreadable } = externalCommits(git, { ontoTip, branch: m.branch, siblings: merged.map((x) => x.branch), own });
+      merged.push({ issue: m.issue, branch: m.branch, ontoTip, tip, ...(external.length ? { external, shared } : {}), ...(unreadable ? { externalUnreadable: unreadable } : {}) });
       continue;
     }
     const conflicted = git(['diff', '--name-only', '--diff-filter=U']).stdout.split('\n').map((l) => l.trim()).filter(Boolean);
@@ -1998,7 +1843,12 @@ function mergeBack({ git, tracker, epic, selection, members = [], order = [], ta
     const refused = conflicted.length === 0 && /would be overwritten by merge/.test(stderr);
     const failedToStart = conflicted.length === 0 && !refused;
     const files = refused ? tabbed : conflicted;
-    if (conflicted.length > 0) git(['merge', '--abort']);
+    // #4453: a pre-merge-commit or commit-msg hook fails after git has merged
+    // the tree, leaving MERGE_HEAD set with no conflicted path — a merge in
+    // progress is aborted whatever its cause, so the tracker stays clean.
+    const inProgress = conflicted.length > 0 || git(['rev-parse', '-q', '--verify', 'MERGE_HEAD']).status === 0;
+    if (inProgress) git(['merge', '--abort']);
+    const abortedNote = inProgress && failedToStart ? '; the merge was aborted, so the tracker is clean' : '';
     const halted = { issue: m.issue, branch: m.branch, worktreePath: m.worktreePath, ontoTip, files, stderr, ...(refused ? { refused: true } : {}) };
     const unmerged = sequence.slice(i + 1);
     return {
@@ -2009,14 +1859,99 @@ function mergeBack({ git, tracker, epic, selection, members = [], order = [], ta
         reason: refused
           ? 'merge refused — local changes at the root would be overwritten (uncommitted or staged, possibly another session\'s); nothing was merged for this member'
           : failedToStart
-            ? `merge failed — git could not merge ${m.branch} (see git's output below); nothing was merged for this member`
+            ? `merge failed — git could not merge ${m.branch} (see git's output below); nothing was merged for this member${abortedNote}`
             : 'residual merge conflict after reconciliation',
         failed: halted,
-        merged: merged.map((x) => x.issue), unmerged, tailNotStarted: tail, processed, total, worktreesKept: members, unswept,
+        merged: merged.map((x) => x.issue), unmerged, tailNotStarted: tail, processed, total, worktreesKept: members, unswept, agents, added, addedNotStarted, restored,
       }),
     };
   }
-  return { ok: true, tracker, merged, halted: null, unmerged: [], tailNotStarted: [], worktreesKept: [], report: null };
+  // #4530: a merge onto another session's commit is reported, never halted on,
+  // and the member's suites run again on the merged tree it never tested — as
+  // they do when the read failed, since nothing then shows the tip unmoved.
+  const rerunSuites = merged.filter((x) => x.external || x.externalUnreadable).map((x) => x.issue);
+  return {
+    ok: true, tracker, merged, halted: null, unmerged: [], tailNotStarted: [], worktreesKept: [], report: null,
+    rerunSuites, ...(rerunSuites.length ? { externalReport: externalReport(merged) } : {}),
+  };
+}
+
+/**
+ * A git call's stdout, or the reason it gave none (#4530: a seam may throw or
+ * fail). `error` names the git subcommand and its stderr, for the report.
+ *
+ * @returns {{ok: true, stdout: string}|{ok: false, error: string}}
+ */
+function gitRead(git, args) {
+  const what = `git ${args[0]}`;
+  try {
+    const r = git(args);
+    if (r && r.status === 0) return { ok: true, stdout: String(r.stdout || '') };
+    const why = r ? (String(r.stderr || '').trim() || `exit ${r.status}`) : 'no result';
+    return { ok: false, error: `${what} failed: ${why}` };
+  } catch (e) {
+    return { ok: false, error: `${what} failed: ${e && e.message ? e.message : String(e)}` };
+  }
+}
+
+const linesOf = (text) => text.split('\n').map((l) => l.trim()).filter(Boolean);
+
+/**
+ * Another session's commits a member's merge took in (#4530): the non-merge
+ * commits on `ontoTip` that neither the member's branch nor a sibling merged
+ * before it in this merge-back holds, less any commit whose message — subject
+ * or body, as the Refs convention allows — names one of the run's own issues
+ * (`Refs #N` — a member merged by an earlier merge-back, or the run's
+ * regenerated commit). `shared` names each file the member's branch and such
+ * a commit both changed, with those commits. A git read that fails is never
+ * taken as nothing found: `unreadable` names it, and the caller reports it
+ * and re-runs the member's suites. This reports; it never gates.
+ *
+ * @returns {{external: Array<{sha: string, subject: string}>, shared: Array<{file: string, commits: string[]}>, unreadable?: string}}
+ */
+function externalCommits(git, { ontoTip, branch, siblings = [], own = new Set() }) {
+  if (!/^[0-9a-f]{7,64}$/.test(ontoTip)) return { external: [], shared: [], unreadable: `the tip before the merge was unreadable (${JSON.stringify(ontoTip)})` };
+  // One record per commit (%x1e), fields split by %x1f: the body may span lines.
+  const log = gitRead(git, ['log', '--no-merges', '--format=%H%x1f%s%x1f%b%x1e', ontoTip, `^${branch}`, ...siblings.map((b) => `^${b}`)]);
+  if (!log.ok) return { external: [], shared: [], unreadable: log.error };
+  const isOwn = (message) => [...message.matchAll(/\bRefs #(\d+)/g)].some((x) => own.has(Number(x[1])));
+  const external = log.stdout.split('\x1e').map((rec) => rec.replace(/^\s+/, '').split('\x1f'))
+    .filter(([sha = '', subject = '', body = '']) => /^[0-9a-f]{7,64}$/.test(sha) && !isOwn(`${subject}\n${body}`))
+    .map(([sha, subject = '']) => ({ sha, subject }));
+  if (external.length === 0) return { external: [], shared: [] };
+  const problems = [];
+  const read = (args) => {
+    const r = gitRead(git, args);
+    if (!r.ok) problems.push(r.error);
+    return r.ok ? linesOf(r.stdout) : [];
+  };
+  const mine = new Set(read(['diff', '--name-only', `${ontoTip}...${branch}`]));
+  const byFile = new Map();
+  for (const c of external) {
+    for (const f of read(['diff-tree', '--no-commit-id', '--name-only', '-r', c.sha])) {
+      if (mine.has(f)) byFile.set(f, [...(byFile.get(f) || []), c.sha]);
+    }
+  }
+  const shared = [...byFile].map(([file, commits]) => ({ file, commits }));
+  // The commits are known; only the files both sides changed may be incomplete.
+  return { external, shared, ...(problems.length ? { unreadable: `files changed on both sides may be incomplete — ${problems.join('; ')}` } : {}) };
+}
+
+/** The run report's lines for merges onto another session's commits (#4530). */
+function externalReport(merged) {
+  const lines = ['Merged onto another session\'s commits (external — reported, never a failure):'];
+  for (const m of merged.filter((x) => x.external || x.externalUnreadable)) {
+    if (m.external) {
+      lines.push(`  #${m.issue} merged onto ${m.ontoTip}, holding:`);
+      for (const c of m.external) lines.push(`    - ${c.sha} ${c.subject}`);
+      for (const s of m.shared) lines.push(`    Changed on both sides, merged cleanly: ${s.file} — #${m.issue} and ${s.commits.map((c) => c.slice(0, 12)).join(', ')}`);
+    }
+    // #4530 review fix: a failed read is named, never taken as no commits.
+    if (m.externalUnreadable) lines.push(`  #${m.issue}: another session's commits on ${m.ontoTip} could not be read (${m.externalUnreadable}).`);
+  }
+  const issues = merged.filter((x) => x.external || x.externalUnreadable).map((x) => `#${x.issue}`).join(', ');
+  lines.push(`  ${issues}: suites run again on the merged tree, which Tier 1 never tested; no earlier result is reused.`);
+  return lines.join('\n');
 }
 
 /**
@@ -2026,9 +1961,9 @@ function mergeBack({ git, tracker, epic, selection, members = [], order = [], ta
  * is removed here — the path is for the user to inspect or tear down.
  *
  * @param {{members: number[], create: (m: {issue: number}) => {ok: boolean, path?: string, branch?: string, error?: string},
- *   nonstop?: boolean, epic?: number, selection?: number[], total?: number}} input - `selection` (#4100): a selection run's members, so the halt resumes it with --issues
+ *   nonstop?: boolean, epic?: number, selection?: number[], total?: number, agents?: object}} input - `selection` (#4100): a selection run's members, so the halt resumes it with --issues; `agents` (#4542): the run's `{ maxAgents, source, otherSessions }`, whose agentCountLine follows the Halted line
  */
-function createWorktrees({ members = [], create, nonstop = false, epic, selection, total } = {}) {
+function createWorktrees({ members = [], create, nonstop = false, epic, selection, total, agents = null } = {}) {
   const created = [];
   const notStarted = [];
   let halted = false;
@@ -2051,7 +1986,8 @@ function createWorktrees({ members = [], create, nonstop = false, epic, selectio
   // way out is the unlink-first teardown — never git worktree remove (#3186).
   const lines = notStarted.map((n) => `#${n.issue} not started: ${n.error}${n.path ? ` — half-made worktree at ${n.path} (inspect, or tear it down with \`${TEARDOWN_CLI} --root <project-root> --worktree ${n.path}\` — never git worktree remove)` : ''}`);
   if (halted) {
-    lines.unshift(`Halted: worktree creation failed for #${notStarted[notStarted.length - 1].issue}; ${neverStarted.length ? `never started: ${list(neverStarted)}` : 'no member after it'}. Created worktrees are kept. Resume: ${resumeCommand({ epic, selection, flags: '--nonstop --concurrent' })}.`);
+    const agentLine = agents ? agentCountLine(agents) : null;
+    lines.unshift(`Halted: worktree creation failed for #${notStarted[notStarted.length - 1].issue}; ${neverStarted.length ? `never started: ${list(neverStarted)}` : 'no member after it'}. Created worktrees are kept. Resume: ${resumeCommand({ epic, selection })}.`, ...(agentLine ? [`  ${agentLine}`] : []));
   }
   return { ok: notStarted.length === 0, created, notStarted, halted, neverStarted, total: total || members.length, report: lines.length ? lines.join('\n') : null };
 }
@@ -2077,7 +2013,7 @@ function expectedLedger(run) {
 /**
  * Per-member commit attribution (#3139): the `Refs #N` every spawned member
  * is briefed to put on each commit, keyed by member. Only spawned members
- * appear — a tail member is worked by the parent under standard /work.
+ * appear; every member is spawned (#4528), a tail member included.
  *
  * @returns {Object<number, {refs: string, brief: string}>}
  */
@@ -2161,8 +2097,9 @@ function attributeSweepFailures({ failing = [], members = {}, root = null } = {}
 }
 
 /**
- * The agent slot a group member holds, or null for a tail member (worked by
- * the parent, no agent). Implementer, reviewer and any fix-cycle re-spawn
+ * The agent slot a member holds, or null for a member with no spawn step in
+ * `run`. Every member is spawned (#4528), a tail member included, and holds a
+ * slot from spawn to merge-back. Implementer, reviewer and any fix-cycle re-spawn
  * all use this one slot, which is what keeps a run within `--agents`.
  */
 function slotOf(run, issue) {
@@ -2176,40 +2113,28 @@ function fixCycleSlot(run, issue) {
 }
 
 /**
- * One parent TaskList entry per member, naming its group, so compaction
- * recovery can say which group a member belongs to from TaskList alone.
+ * One parent TaskList entry per member, naming its dependency layer or the
+ * run-last tail, so compaction recovery can say where a member stands in the
+ * rolling schedule (#3274, #4528) from TaskList alone.
  *
  * @returns {Array<{subject: string, description: string}>}
  */
-function memberTasks({ plan = {}, members = {}, rolling = false } = {}) {
-  const groups = Array.isArray(plan.groups) ? plan.groups : [];
+function memberTasks({ plan = {}, members = {} } = {}) {
+  const layers = Array.isArray(plan.layers) ? plan.layers : [];
   const tail = Array.isArray(plan.tail) ? plan.tail : [];
   const tasks = [];
-  // Under the rolling schedule (#3274) there are no groups to name; a member
-  // is placed by its dependency layer.
-  const layers = rolling && Array.isArray(plan.layers) ? plan.layers : null;
-  if (layers) {
-    layers.forEach((l, i) => {
-      for (const n of l) {
-        tasks.push({
-          subject: `Sub-issue #${n}: ${titleOf(members, n)} (layer ${i + 1})`,
-          description: `Rolling member of layer ${i + 1} — starts in its own worktree when a slot frees and every member it depends on has merged back; the parent owns its gates, merge-back and status moves.`,
-        });
-      }
-    });
-  }
-  (layers ? [] : groups).forEach((g, i) => {
-    for (const n of g) {
+  layers.forEach((l, i) => {
+    for (const n of l) {
       tasks.push({
-        subject: `Sub-issue #${n}: ${titleOf(members, n)} (group ${i + 1})`,
-        description: `Concurrent member of group ${i + 1} — runs in its own worktree; the parent owns its gates, merge-back and status moves.`,
+        subject: `Sub-issue #${n}: ${titleOf(members, n)} (layer ${i + 1})`,
+        description: `Rolling member of layer ${i + 1} — starts in its own worktree when a slot frees and every member it depends on has merged back; the parent owns its gates, merge-back and status moves.`,
       });
     }
   });
   for (const t of tail) {
     tasks.push({
       subject: `Sub-issue #${t.number}: ${titleOf(members, t.number)} (tail)`,
-      description: `Sequential tail${t.reason ? ` — ${t.reason}` : ''}; worked by the parent after every group, as standard /work.`,
+      description: `Run-last tail${t.reason ? ` — ${t.reason}` : ''}; starts after every other member has passed, one at a time, in its own worktree through an agent.`,
     });
   }
   return tasks;
@@ -2346,9 +2271,10 @@ function routeScopeRequest({ result, protectedPatterns = [] } = {}) {
  * section shows the Step 4 re-read — the parent's own read, which no script
  * records for it. merge-back-gate.js unrecordedLayer decides; a member with no
  * record (worked inline, or a skipped review dropped it) or another /work
- * invocation's record is never refused.
+ * invocation's record is never refused. A record file that is there but is not
+ * a record is refused (#4603).
  *
- * @returns {{ok: true, issue: number, layer: string} | {ok: false, error: 'layer-not-recorded', issue: number, layer: string, command: string, report: string}}
+ * @returns {{ok: true, issue: number, layer: string} | {ok: false, error: 'layer-not-recorded' | 'layer-record-other-invocation' | 'layer-record-unreadable', issue: number, layer: string, command?: string, report: string}}
  */
 function layerCheck({ root, issue, workRoot, sessionPid } = {}) {
   const gate = require('./merge-back-gate.js');
@@ -2357,6 +2283,142 @@ function layerCheck({ root, issue, workRoot, sessionPid } = {}) {
   const invocation = currentWorkInvocation({ root, workRoot, sessionPid: pid });
   const refusal = gate.unrecordedLayer({ root, issue, layer: 'step-4-reread', invocation, onIssue: true, postComment: true });
   return refusal ? { ok: false, ...refusal } : { ok: true, issue, layer: 'step-4-reread' };
+}
+
+/**
+ * Why an issue cannot be added to the running run before any gate runs
+ * (#4532): the run has ended (a halted one, or one past its final STOP; a run
+ * that finished and awaits its STOP still takes an addition, #4537), or the issue is already one of its members — a
+ * layer, tail, finish-only, carried or passed member, or one the selection
+ * review gate excluded. Checked first, so a refused `--assign` assigns nothing.
+ *
+ * @param {object} runState - the rolling run state
+ * @param {number} n - the issue to add
+ * @returns {{code: string, message: string}|null} null when nothing refuses it here
+ */
+function admissionRefusal(runState = {}, n) {
+  // #4537: a run that finished (end-of-run steps issued, no halt) still takes an
+  // addition until its final STOP: `awaitingStop` marks that window.
+  if (runState.ended && !(runState.awaitingStop && !runState.halted)) {
+    return { code: 'RUN_ENDED', message: `The /work run has ended, so #${n} was not added. To start one: work #${n}` };
+  }
+  const arr = (v) => (Array.isArray(v) ? v : []);
+  if (arr(runState.excluded).includes(n)) {
+    return { code: 'ALREADY_MEMBER', message: `#${n} is already a member of this run: the selection review gate excluded it. Resolve its review state, then re-run /work for it once this run ends.` };
+  }
+  const members = new Set([
+    ...arr(runState.layers).flat(), ...arr(runState.tail), ...arr(runState.finishOnly),
+    ...arr(runState.carried), ...arr(runState.passed),
+  ]);
+  if (members.has(n)) return { code: 'ALREADY_MEMBER', message: `#${n} is already a member of this run.` };
+  return null;
+}
+
+/**
+ * Admit an issue that passed its gates into the running run's state (#4532).
+ * Pure: the caller wrote nothing yet, and writes `state` and `brief` only when
+ * `admitted`. Its place follows the scheduling path's own verdicts (#4528):
+ *
+ * - concurrency-plan.js classifyMembers decides overlap and protected-path
+ *   contests against every running or waiting member — the added issue's
+ *   `Files to modify:` against each member's recorded declared scope — so it
+ *   waits behind each one it overlaps or contests;
+ * - its `**Depends on:**` edges: a running or waiting member is waited on, a
+ *   merged or passed one is satisfied; a dependency outside the run (or one
+ *   the plan cannot read) sends it to the run-last tail, as the plan does;
+ * - no declared scope, or an unreadable protected list, sends it to the tail;
+ * - a started tail member not yet passed is waited on, so nothing runs beside it.
+ *
+ * A queued member joins a new last layer with its `dependsOn`; nothing starts
+ * here — the next `next-steps` call, the run's next scheduling decision, starts
+ * it once a slot frees and what it waits on has merged back.
+ *
+ * @param {object} runState - the rolling run state
+ * @param {{number: number, title?: string, body?: string}} issue - the gated issue
+ * @param {{exists?: Function, protectedPatterns?: string[], concurrency?: object}} [opts] - classifyMembers' seams
+ * @returns {{admitted: false, refusal: object}|{admitted: true, issue: number, reopened: boolean, placement: 'queue'|'tail',
+ *   waitsOn: number[], cause?: string, reason?: string, position: number, state: object, brief: {path: string, text: string}|null}}
+ */
+function admitMember(runState = {}, issue = {}, { exists, protectedPatterns, concurrency } = {}) {
+  const n = issue.number;
+  const refusal = admissionRefusal(runState, n);
+  if (refusal) return { admitted: false, refusal };
+  const arr = (v) => (Array.isArray(v) ? v : []);
+  const body = issue.body || '';
+  const layers = arr(runState.layers);
+  const tail = arr(runState.tail);
+  const members = runState.members || {};
+  const done = new Set([...arr(runState.merged), ...arr(runState.passed)]);
+  const excluded = new Set(arr(runState.excluded));
+  const started = arr(runState.started);
+  // Running or waiting: every planned member not merged, passed or excluded.
+  const pending = [...layers.flat(), ...tail].filter((m) => !done.has(m) && !excluded.has(m));
+  // Each member's recorded scope, in the `Files to modify:` form classifyMembers reads.
+  const scopeBody = (paths) => (paths.length ? `**Files to modify:**\n${paths.map((p) => `- \`${p}\``).join('\n')}\n` : '');
+  const { classifyMembers } = require('./concurrency-plan.js');
+  const infos = classifyMembers({
+    members: [{ number: n, title: issue.title, body }, ...pending.map((m) => ({ number: m, body: scopeBody(arr(members[m] && members[m].declaredScope)) }))],
+    protectedPatterns, exists, concurrency,
+  });
+  const own = infos[0];
+  const waits = new Set([...own.overlaps, ...own.contests].map((o) => o.number));
+  // A started tail member runs alone: nothing new starts beside it.
+  for (const t of tail) if (started.includes(t) && pending.includes(t)) waits.add(t);
+  const { parseDependsOn } = require('./depends-on.js');
+  const deps = parseDependsOn(body, { self: n });
+  const unresolved = [];
+  for (const d of deps.edges) {
+    if (pending.includes(d)) waits.add(d);
+    else if (!done.has(d)) unresolved.push(`#${d}`);
+  }
+  for (const e of deps.invalid) {
+    const ref = Number((String(e.entry).match(/#(\d+)/) || [])[1]);
+    if (e.reason === 'named only in prose') { if (pending.includes(ref)) waits.add(ref); } else unresolved.push(JSON.stringify(e.entry));
+  }
+  const waitsOn = pending.filter((m) => waits.has(m));
+  // A run-last tail member starts only once every layer member has passed, so
+  // a layer member waiting on one would deadlock the run: it follows that
+  // tail member in the tail instead.
+  const behindTail = waitsOn.filter((m) => tail.includes(m));
+  const tailCause = own.disposition === 'tail'
+    ? { cause: own.cause, reason: own.reason }
+    : unresolved.length ? { cause: 'unresolved-dependency', reason: `Depends on ${unresolved.join(', ')}, which this run cannot see done — not a member, or unreadable` }
+      : behindTail.length ? { cause: 'behind-tail', reason: `waits on run-last tail member ${behindTail.map((m) => `#${m}`).join(', ')}, which starts only after every other member has passed` } : null;
+  const entry = {
+    title: issue.title,
+    acceptanceCriteria: require('./checkbox-scan.js').extractAcceptanceCriteria(body).items.map((i) => i.text),
+    ...extractBriefSections(body),
+    declaredScope: own.scope,
+  };
+  // #4537: the addition is a member with an `added` marker, in the state's `added` list too,
+  // so the report, the sweep and a resume all read it from the run state. A run that had
+  // finished is reopened: its end-of-run steps were never past the final STOP, so the
+  // addition is scheduled and merged back, and the sweep runs once more over every member.
+  entry.added = true;
+  const reopened = !!runState.ended;
+  // eslint-disable-next-line no-unused-vars
+  const { ended: _ended, awaitingStop: _awaiting, ...open } = runState;
+  const state = { ...(reopened ? open : runState), members: { ...members, [n]: entry }, added: [...new Set([...arr(runState.added), n])] };
+  if (Array.isArray(runState.selection)) state.selection = [...runState.selection, n];
+  const unstarted = (list_) => list_.filter((m) => !started.includes(m) && !done.has(m) && !excluded.has(m)).length;
+  let position;
+  if (tailCause) {
+    state.tail = [...tail, n];
+    state.tailCauses = { ...(runState.tailCauses || {}), [n]: tailCause };
+    position = unstarted(layers.flat()) + unstarted(tail) + 1;
+  } else {
+    state.layers = [...layers, [n]];
+    state.dependsOn = { ...(runState.dependsOn || {}), [n]: waitsOn };
+    position = unstarted(layers.flat()) + 1;
+  }
+  const root = runState.root || null;
+  const brief = root && !runState.inlineBriefs
+    ? { path: briefPathOf(root, n), text: buildMemberBrief({ issue: n, title: issue.title, acceptanceCriteria: entry.acceptanceCriteria, tddChecklist: runState.tddChecklist || null, root, ...briefDataOf(state.members, n), briefContext: runState.briefContext || null, verificationMode: runState.verificationMode || null }) }
+    : null;
+  return {
+    admitted: true, issue: n, reopened, placement: tailCause ? 'tail' : 'queue', waitsOn: tailCause ? [] : waitsOn,
+    ...(tailCause ? tailCause : {}), position, state, brief,
+  };
 }
 
 /**
@@ -2369,6 +2431,8 @@ const cliModule = () => require('./concurrent-orchestration-cli.js');
 const delegateCli = (name) => ({ [name]: (...args) => cliModule()[name](...args) })[name];
 
 module.exports = {
+  admissionRefusal,
+  admitMember,
   reclaimOfferStep,
   PARENT_STEPS,
   MEMBER_STEPS,
@@ -2402,15 +2466,18 @@ module.exports = {
   extractBriefSections,
   memberGateSteps,
   haltStep,
-  buildRun,
   nextSteps,
   carryOwedTier1,
   mergeBack,
   createWorktrees,
   haltReport,
+  agentCountLine,
+  agentsOf,
   resumeCommand,
-  runReport,
   unsweptLine,
+  addedLines,
+  buildUnsweptMarker,
+  runSweepStep,
   expectedLedger,
   attributionOf,
   attributeSweepFailures,
@@ -2421,7 +2488,6 @@ module.exports = {
   fixCycleSlot,
   memberTasks,
   runNextStepsCli: delegateCli('runNextStepsCli'),
-  runReplanCli: delegateCli('runReplanCli'),
   recordSpawn,
   pruneRunLedger,
   runRecordSpawnCli: delegateCli('runRecordSpawnCli'),

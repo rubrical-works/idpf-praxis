@@ -24,7 +24,7 @@ In a monorepo, all services share one git repo, one project board, one branch, a
 
 | Multi-Repo Problem | Monorepo Reality |
 |---|---|
-| Can't create a story in Service A blocked by Service B | Both stories are in the same backlog — use `gh pmu sub` for dependencies |
+| Can't create a story in Service A blocked by Service B | Both stories are in the same backlog — a `**Depends on:**` line orders them within an epic |
 | Can't `/work` across two repos | All code is in one repo — `/work` can touch any service directory |
 | Can't coordinate a release across services | `/prepare-release` tags the whole repo — one tag, one deployment trigger |
 
@@ -95,7 +95,7 @@ A feature like "Add order cancellation with refund" touches order-service, payme
 - Domain specialist switching per story (`/change-domain-expert`)
 - Discipline about not letting one story's TDD cycle leak into another service
 
-**Impact:** Low. IDPF already handles this through per-story TDD and STOP boundaries. It's more complex than single-service work, but the framework's existing structure supports it.
+**Impact:** Low. IDPF already handles this through per-story TDD, declared file scopes and a review of each story before it merges back. It's more complex than single-service work, but the framework's existing structure supports it.
 
 ---
 
@@ -137,7 +137,7 @@ A monorepo microservices project is structurally similar to an N-Tier applicatio
 
 For real-world examples of both approaches, see [Reference: Microservices Platforms on GitHub](Reference-Microservices-Repos.md). For a conceptual design that would close the remaining process gaps, see [Concept: IDPF-Agile-MS](Concept-IDPF-Agile-MS.md).
 
-**Concurrent runs (`/work --concurrent`):** benefits, with one catch. Per-service stories declare disjoint paths and run at once, but a monorepo's shared generated files — a root lockfile, a generated API index, a workspace manifest every service appends to — collide on every pair until Phase 1 declares them as accumulators or derived artifacts. The profiler ranks exactly those files; configure them first, then the rate you measured is the rate you keep.
+**Concurrent runs (`/work <epic>`):** benefits, with one catch. Per-service stories declare disjoint paths and run at once, but a monorepo's shared generated files — a root lockfile, a generated API index, a workspace manifest every service appends to — collide on every pair until Phase 1 declares them as accumulators or derived artifacts. The profiler ranks exactly those files; configure them first, then the rate you measured is the rate you keep.
 
 ---
 

@@ -1,17 +1,19 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * concurrent-orchestration-cli.js — the CLI runners of `/work --concurrent`
  * (#4434, split out of concurrent-orchestration.js).
  *
  * concurrent-orchestration.js stays the entry point every step names
  * (`node .claude/scripts/shared/lib/concurrent-orchestration.js <subcommand>`):
  * its require.main dispatch calls main() here, and it re-exports each run*Cli.
- * The subcommands: next-steps (the default), replan, record-spawn,
+ * The subcommands: next-steps (the default), add (#4532), record-spawn,
  * record-regenerated, resume-brief, scope-request, layer-check, decide-path and
- * attribute-sweep. Each runner returns {code, envelope}; these, with the brief
- * reads, are the module pair's only disk access — the schedules (buildRun,
- * nextSteps) stay pure in concurrent-orchestration.js.
+ * attribute-sweep. Each runner returns {code, envelope} (add a promise of one,
+ * since its gates read gh); these, with the brief
+ * reads, are the module pair's only disk access — the rolling schedule
+ * (nextSteps) stays pure in concurrent-orchestration.js. `replan`, the fixed
+ * groups' re-plan, was removed with them (#4528) and is refused by name.
  *
  * Bad input returns exit 1 from every runner but layer-check, whose usage
  * error is exit 2; the in-review-check template names any non-zero
@@ -21,9 +23,9 @@
 // concurrent-orchestration.js requires this module only at call time, after
 // its module.exports is complete, so this load-time require is never circular.
 const {
-  MEMBER_TEMPLATES, buildRun, nextSteps, recordSpawn, recordRegenerated, sameOwner,
+  MEMBER_TEMPLATES, nextSteps, recordSpawn, recordRegenerated, sameOwner,
   normScopePath, scopePathRefusal, withExpandedScope, withResume, routeScopeRequest, shQuote,
-  layerCheck, decideImplementationPath, attributeSweepFailures,
+  layerCheck, decideImplementationPath, attributeSweepFailures, admissionRefusal, admitMember,
 } = require('./concurrent-orchestration.js');
 const { isIssueNumber } = require('./input-validation.js');
 
@@ -104,7 +106,7 @@ function runRecordSpawnCli(argv) {
   }
   const next = recordSpawn(ledger, { issue, branch: opts['--branch'], worktreePath: opts['--worktree'] });
   writeContained(contained.root, ledgerFile, JSON.stringify(next, null, 2));
-  return { code: 0, envelope: { ok: true, ledger: opts['--ledger'], members: next.members } };
+  return { code: 0, envelope: { ok: true, ledger: ledgerFile, members: next.members } };
 }
 
 // `--not-started N[=<half-made worktree path>]` (#3269). N must be a positive
@@ -135,7 +137,7 @@ const addNotStarted = (list, more) => [...(list || []), ...more.filter((f) => is
  *   ... next-steps --state F --show-batch <id> | --show-start <N>   (#3349, read-only replay)
  * Reads the run state the preamble wrote, adds the merges, passes, gate stops
  * and failed worktree creations (#3269) the parent records, prints {ok, start, batch, steps, done, templates} and
- * writes the new state back. nextSteps and buildRun themselves stay pure.
+ * writes the new state back. nextSteps itself stays pure.
  */
 function runNextStepsCli(argv) {
   const opts = { merged: [], passed: [], stopped: [], notStarted: [], excluded: [], touched: [] };
@@ -162,6 +164,7 @@ function runNextStepsCli(argv) {
       opts.notStarted.push(f);
     } else if (a === '--show-batch') opts.showBatch = Number(argv[++i]);
     else if (a === '--show-start') opts.showStart = Number(argv[++i]);
+    else if (a === '--halted') opts.halted = true;
     else if (a !== 'next-steps') return { code: 1, envelope: { ok: false, error: `unexpected argument: ${a}` } };
   }
   if (!opts.state) return { code: 1, envelope: { ok: false, error: '--state <file> is required' } };
@@ -173,6 +176,12 @@ function runNextStepsCli(argv) {
     state = JSON.parse(readContained(stateAt.root, stateFile));
   } catch (e) {
     return { code: 1, envelope: { ok: false, error: `cannot read run state ${opts.state}: ${e.message}` } };
+  }
+  // #4537: a halt from the run-level sweep loop is recorded here — the run state is
+  // marked ended and halted, as every other halt marks it, so no add reopens the run.
+  if (opts.halted) {
+    writeContained(stateAt.root, stateFile, JSON.stringify({ ...state, ended: true, halted: true }, null, 2));
+    return { code: 0, envelope: { ok: true, halted: true, state: stateFile, done: true, steps: [] } };
   }
   // #3349: replay a set already handed out, verbatim. Read-only — the state
   // file is never written, so a replay cannot advance the run.
@@ -199,59 +208,13 @@ function runNextStepsCli(argv) {
     }
     recorded.touched = touched;
   }
-  const r = nextSteps({ ...state, ...recorded });
+  // #4464: the steps name the file read (resolved against --root), not the raw flag.
+  const r = nextSteps({ ...state, ...recorded, ...(state.stateFile ? { stateFile } : {}) });
   // #4272: nextSteps' passed already holds every recorded one, plus each
   // resume-finish member it finished this call — the recorded list alone
   // would drop those, so a held or finish-only member never reached passed.
   writeContained(stateAt.root, stateFile, JSON.stringify({ ...r.state, ...recorded, passed: addNums(recorded.passed, r.state.passed || []) }, null, 2));
   return { code: 0, envelope: { ok: true, start: r.start, batch: r.batch, steps: r.steps, done: r.done, templates: { ...MEMBER_TEMPLATES } } };
-}
-
-/**
- * `replan --state F [--stopped N]... [--not-started N[=<path>]]... [--excluded N]...`
- * (#3269): the default-mode counterpart of next-steps. The preamble writes
- * the run's inputs to F; each run-time decision is recorded there and buildRun
- * runs again. A member the Review-State Gate stopped, or whose worktree could
- * not be created, halts the run (#3846); a member the selection review gate
- * excluded before any spawn is dropped and the run carries on.
- */
-function runReplanCli(argv) {
-  const opts = { stopped: [], notStarted: [], excluded: [] };
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === '--state') opts.state = argv[++i];
-    else if (a === '--root') opts.root = argv[++i];
-    else if (a === '--stopped' || a === '--excluded') {
-      const v = argv[++i];
-      const n = parseIssueFlag(v);
-      if (n === null) return { code: 1, envelope: { ok: false, error: issueFlagError(a, v) } };
-      opts[a.slice(2)].push(n);
-    } else if (a === '--not-started') {
-      const v = argv[++i];
-      const f = parseNotStarted(v);
-      if (!f) return { code: 1, envelope: { ok: false, error: notStartedError(v) } };
-      opts.notStarted.push(f);
-    } else if (a !== 'replan') return { code: 1, envelope: { ok: false, error: `unexpected argument: ${a}` } };
-  }
-  if (!opts.state) return { code: 1, envelope: { ok: false, error: '--state <file> is required' } };
-  const stateAt = containFlagPath('--state', opts.state, opts.root);
-  if (stateAt.refusal) return stateAt.refusal;
-  const stateFile = stateAt.path;
-  let state;
-  try {
-    state = JSON.parse(readContained(stateAt.root, stateFile));
-  } catch (e) {
-    return { code: 1, envelope: { ok: false, error: `cannot read run state ${opts.state}: ${e.message}` } };
-  }
-  const next = {
-    ...state,
-    reviewStopped: addNums(state.reviewStopped, opts.stopped),
-    notStarted: addNotStarted(state.notStarted, opts.notStarted),
-    excluded: addNums(state.excluded, opts.excluded),
-  };
-  writeContained(stateAt.root, stateFile, JSON.stringify(next, null, 2));
-  const { steps, total, templates } = buildRun({ ...next, stateFile: opts.state });
-  return { code: 0, envelope: { ok: true, steps, total, templates } };
 }
 
 /**
@@ -290,6 +253,8 @@ function runRecordRegeneratedCli(argv, seams = {}) {
   const stateAt = containFlagPath('--state', opts.state, opts.root);
   if (stateAt.refusal) return stateAt.refusal;
   const stateFile = stateAt.path;
+  // #4471: documented as exclusive; both flags once let --group win silently.
+  if (Number.isInteger(opts.group) && Number.isInteger(opts.batch)) return refuse('--group and --batch are exclusive: pass --group <G> or --batch <B>, not both');
   const where = Number.isInteger(opts.group) ? { group: opts.group } : Number.isInteger(opts.batch) ? { batch: opts.batch } : null;
   if (!where) return { code: 1, envelope: { ok: false, error: '--group <G> or --batch <B> is required' } };
   let state;
@@ -301,7 +266,7 @@ function runRecordRegeneratedCli(argv, seams = {}) {
   if (opts.none) {
     const next = recordRegenerated(state, { none: true, ...where });
     writeContained(stateAt.root, stateFile, JSON.stringify(next, null, 2));
-    return { code: 0, envelope: { ok: true, state: opts.state, recorded: { none: true, ...where } } };
+    return { code: 0, envelope: { ok: true, state: stateFile, recorded: { none: true, ...where } } };
   }
   let sha = opts.sha;
   if (!sha) {
@@ -312,7 +277,7 @@ function runRecordRegeneratedCli(argv, seams = {}) {
   }
   const next = recordRegenerated(state, { sha, paths: opts.paths, ...where });
   writeContained(stateAt.root, stateFile, JSON.stringify(next, null, 2));
-  return { code: 0, envelope: { ok: true, state: opts.state, recorded: next.regeneratedCommits.find((e) => e.sha === sha && sameOwner(e, where)) } };
+  return { code: 0, envelope: { ok: true, state: stateFile, recorded: next.regeneratedCommits.find((e) => e.sha === sha && sameOwner(e, where)) } };
 }
 
 /**
@@ -339,7 +304,7 @@ function runResumeBriefCli(argv, seams = {}) {
       const sp = v.indexOf(' ');
       opts.commits.push(sp === -1 ? { sha: v, subject: '' } : { sha: v.slice(0, sp), subject: v.slice(sp + 1) });
     } else {
-      // As runReplanCli: a mistyped flag is refused, never dropped.
+      // As runNextStepsCli: a mistyped flag is refused, never dropped.
       return { code: 1, envelope: { ok: false, error: `unexpected argument: ${a}` } };
     }
   }
@@ -425,7 +390,7 @@ function runScopeRequestCli(argv, seams = {}) {
     envelope: {
       ok: true, issue, ...routed, expandedScope,
       ...(routed.expanded.length ? { fixRecord: fixRecordFile(issue) } : {}),
-      ...(routed.protected.length ? { askUser: `#${issue} needs always-protected ${list(routed.protected)}: only the user can add it to the issue body's Files to modify:, and that edit makes the issue's review stale (run review-state.js --issue ${issue}; name /review-issue #${issue} --force). Ask before re-spawning; an approved path is passed to the re-spawn's resume-brief as --expanded (see next), a declined one is not.` } : {}),
+      ...(routed.protected.length ? { askUser: `#${issue} needs always-protected ${list(routed.protected)}: only the user can add it to the issue body's Files to modify:, and that edit makes the issue's review stale: rule 08 Step 4h re-reviews it before in_review (#4549). Ask before re-spawning; an approved path is passed to the re-spawn's resume-brief as --expanded (see next), a declined one is not.` } : {}),
       ...(routed.invalid.length ? { refused: `Not recorded: ${routed.invalid.map((e) => `${e.path} (${e.refusal}; ${e.reason})`).join('; ')}.` } : {}),
       next: `Hold #${issue}'s Tier 1. Once every protected path is decided, re-spawn the member with concurrent-orchestration.js resume-brief --brief <its brief>${flags} (${protectedNote}--covered for each AC its commits already cover): --expanded adds each granted path to the brief's Declared scope, and the fix record's expandedScope is read as declared by Tier 1 and Tier 3.`,
     },
@@ -468,6 +433,97 @@ function runDecidePathCli(argv = []) {
 }
 
 /**
+ * `add --state F --issue N [--assign] [--reopen] [--root R]` (#4532): admit an
+ * issue into the running run (`add #N to work`), or refuse it with its reason.
+ * Order: the run-state refusals (ended, already a member) before any gate, so
+ * a refused --assign assigns nothing; then work-preamble.js admissionGates
+ * under the run's recorded --unreviewed; then admitMember. The member brief
+ * is written first and the run state last, only once the issue is admitted
+ * (the replan write ordering of #4471): a refusal or a failed write leaves the
+ * run state byte-unchanged. A refusal exits 0 — the run continues without the
+ * issue; bad input or a failed read or write exits 1. Nothing starts here: the
+ * next `next-steps` call, the run's next scheduling decision, starts it.
+ * `seams.gates` replaces admissionGates (tests run no gh); `seams.exists`,
+ * `seams.protectedPatterns` and `seams.concurrency` reach classifyMembers.
+ */
+async function runAddCli(argv, seams = {}) {
+  const opts = { assign: false, reopen: false };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--state') opts.state = argv[++i];
+    else if (a === '--root') opts.root = argv[++i];
+    else if (a === '--issue') {
+      const v = argv[++i];
+      const n = parseIssueFlag(v);
+      if (n === null) return { code: 1, envelope: { ok: false, error: issueFlagError('--issue', v) } };
+      opts.issue = n;
+    } else if (a === '--assign') opts.assign = true;
+    else if (a === '--reopen') opts.reopen = true;
+    else if (a !== 'add') return { code: 1, envelope: { ok: false, error: `unexpected argument: ${a}` } };
+  }
+  if (!opts.state) return { code: 1, envelope: { ok: false, error: '--state <file> is required' } };
+  if (opts.issue === undefined) return { code: 1, envelope: { ok: false, error: 'add needs --issue <N>' } };
+  const stateAt = containFlagPath('--state', opts.state, opts.root);
+  if (stateAt.refusal) return stateAt.refusal;
+  let state;
+  try {
+    state = JSON.parse(readContained(stateAt.root, stateAt.path));
+  } catch (e) {
+    // #4537: an absent file is not proof the run ended: the run-clear step removes the
+    // run state before the final STOP, but a mistyped --state path is absent too.
+    const absent = e.code === 'ENOENT' ? ` — either the run's run-clear step removed its state, so the run has ended (start one with work #${opts.issue}), or the --state path is wrong (check it)` : '';
+    return { code: 1, envelope: { ok: false, error: `cannot read run state ${opts.state}: ${e.message}${absent}` } };
+  }
+  const n = opts.issue;
+  const refused = (refusal, gates = { assigned: false }, warnings = []) => {
+    const assignedNote = gates.assigned ? ` #${n} was assigned to the current branch before it was refused.` : '';
+    const sentence = (t) => (/[.!?]$/.test(t) ? t : `${t}.`);
+    return {
+      code: 0,
+      envelope: {
+        ok: true, admitted: false, issue: n, refusal, gates, warnings,
+        message: `#${n} was not added: ${sentence(`${refusal.message}${refusal.state && !refusal.message.includes(refusal.state) ? ` (${refusal.state})` : ''}`)}${refusal.remedy && !refusal.message.includes(refusal.remedy) ? ` Remedy: ${refusal.remedy}.` : ''}${assignedNote} The run continues without it; its state is unchanged.`,
+      },
+    };
+  };
+  const early = admissionRefusal(state, n);
+  if (early) return refused(early);
+  const gatesOf = seams.gates || ((issue, o) => require('../work-preamble.js').admissionGates(issue, o));
+  const g = await gatesOf(n, { assign: opts.assign, reopen: opts.reopen, unreviewed: !!state.unreviewed });
+  if (!g.ok) return refused(g.refusal, g.gates, g.warnings);
+  const r = admitMember(state, g.issue, { exists: seams.exists, protectedPatterns: seams.protectedPatterns, concurrency: seams.concurrency });
+  if (!r.admitted) return refused(r.refusal, g.gates, g.warnings);
+  try {
+    if (r.brief) writeContained(stateAt.root, r.brief.path, r.brief.text);
+    writeContained(stateAt.root, stateAt.path, JSON.stringify(r.state, null, 2));
+  } catch (e) {
+    return { code: 1, envelope: { ok: false, issue: n, error: `#${n} passed its gates but could not be added: ${e.message}; the run state is unchanged.`, gates: g.gates } };
+  }
+  const where = r.placement === 'tail'
+    ? `in the run-last tail (${r.cause}: ${r.reason}) — it starts alone once every other member has passed`
+    : r.waitsOn.length ? `in the queue; it waits for ${r.waitsOn.map((m) => `#${m}`).join(', ')} to merge back` : 'in the queue; it waits on no member';
+  const waived = g.reviewState && g.reviewState.waived ? ` The run's --unreviewed waived its ${g.reviewState.state} review state.` : '';
+  return {
+    code: 0,
+    envelope: {
+      ok: true, admitted: true, issue: n, placement: r.placement, waitsOn: r.waitsOn, position: r.position,
+      ...(r.cause ? { cause: r.cause, reason: r.reason } : {}),
+      gates: g.gates, reviewState: g.reviewState, ...(g.restored ? { restored: g.restored } : {}), warnings: g.warnings || [],
+      ...(r.reopened ? { reopened: true } : {}),
+      message: `#${n} was added to the run ${where}.${waived}${r.reopened ? ' The run had finished its other members and was awaiting its final STOP: it is reopened, so do not run the end-of-run steps the last next-steps call printed (sweep, summary, run-clear) — they run again, over every member #' + n + ' included, once it passes.' : ''}`,
+      next: `Finish the step in progress first — never mid-merge — then run \`node .claude/scripts/shared/lib/concurrent-orchestration.js next-steps --state ${stateAt.path}\` with whatever it records (--merged, --passed) and execute what it prints: #${n} starts when a slot frees and what it waits on has merged back.`,
+    },
+  };
+}
+
+/**
+ * #4528: the fixed groups and their `replan` are gone — every multi-issue run
+ * is the rolling schedule. A stale `replan` call is refused by name, never
+ * read as a next-steps argument.
+ */
+const REPLAN_REMOVED = 'replan was removed with the fixed concurrency groups (#4528): every multi-issue run is the rolling schedule — record the decision with next-steps --state <file> and --stopped N, --not-started N[=<path>] or --excluded N.';
+
+/**
  * Route argv to its runner. One JSON envelope even when a runner throws (a
  * failed state or ledger write) — the parent parses stdout, never a stack
  * trace (#3623).
@@ -477,7 +533,9 @@ function runDecidePathCli(argv = []) {
 function dispatch(argv) {
   let result;
   try {
-    result = argv[0] === 'replan' ? runReplanCli(argv)
+    result = argv[0] === 'replan' ? { code: 1, envelope: { ok: false, error: REPLAN_REMOVED } }
+      // #4532: the one asynchronous runner — admission runs gh through admissionGates.
+      : argv[0] === 'add' ? runAddCli(argv.slice(1)).catch((e) => ({ code: 1, envelope: { ok: false, error: e.message } }))
       : argv[0] === 'resume-brief' ? runResumeBriefCli(argv.slice(1))
       : argv[0] === 'scope-request' ? runScopeRequestCli(argv.slice(1))
       : argv[0] === 'decide-path' ? runDecidePathCli(argv.slice(1))
@@ -494,14 +552,20 @@ function dispatch(argv) {
 
 /** Print dispatch()'s envelope and set the exit code: the entry point's whole job. */
 function main(argv) {
+  // `add` resolves asynchronously (#4532); every other runner is synchronous.
+  const print = (result) => {
+    process.stdout.write(JSON.stringify(result.envelope, null, 2) + '\n');
+    process.exitCode = result.code;
+  };
   const result = dispatch(argv);
-  process.stdout.write(JSON.stringify(result.envelope, null, 2) + '\n');
-  process.exitCode = result.code;
+  if (result && typeof result.then === 'function') return result.then(print);
+  print(result);
+  return undefined;
 }
 
 module.exports = {
   runNextStepsCli,
-  runReplanCli,
+  runAddCli,
   runRecordSpawnCli,
   runRecordRegeneratedCli,
   runResumeBriefCli,

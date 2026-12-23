@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * prior-art-marker.js
  *
  * Deterministic half of the review-time prior-art gate (#2517): classify the
@@ -26,6 +26,10 @@
 
 // The review footer this module inserts above, defined once (#2880).
 const { REVIEWS_MARKER_PATTERN } = require('./review-format.js');
+// Fence masking and the bold-section-header predicate come from the shared
+// scanner rather than being written a third time. checkbox-scan.js requires
+// nothing, so this helper stays inside the runtime dependency contract.
+const { computeFenceMask, isBoldMarker } = require('./checkbox-scan.js');
 
 const MARKER_HEADING = '**Prior Art:**';
 
@@ -45,8 +49,8 @@ const MARKER_HEADING = '**Prior Art:**';
  * the same two-places-matching-on-different-rules defect this fix exists to close.
  *
  * Leading whitespace is allowed: an indented marker is still a marker line.
- * A marker inside a fenced code block still matches; line-anchoring does not
- * address that and #2540 does not claim it.
+ * Line-anchoring does not exclude a marker quoted inside a fenced code block;
+ * findMarkerLines does that (#4588).
  *
  * Non-global on purpose — `exec` on a global regex carries `lastIndex` between
  * calls, which would make these functions stateful across invocations.
@@ -123,6 +127,26 @@ const PRIOR_ART_CUTOFF = '2026-08-01';
 const COMPLETED_SWEEP_PREFIXES = ['found', 'none found'];
 
 /**
+ * Every marker line outside a fenced code block, in body order (#4588).
+ *
+ * A marker quoted inside a fence belongs to the quote: a body that shows the
+ * format does not carry a section. Scanned line by line rather than by making
+ * MARKER_LINE global — a global regex carries `lastIndex` between calls.
+ *
+ * @param {string[]} lines
+ * @param {boolean[]} [fenced] - computeFenceMask(lines), when the caller has it
+ * @returns {Array<{ line: string, marker: string, lineNumber: number, column: number }>}
+ */
+function findMarkerLines(lines, fenced = computeFenceMask(lines)) {
+  const found = [];
+  lines.forEach((line, i) => {
+    const m = fenced[i] ? null : MARKER_LINE.exec(line);
+    if (m) found.push({ line, marker: m[0], lineNumber: i, column: m.index });
+  });
+  return found;
+}
+
+/**
  * Classify the prior-art marker in an issue or proposal body.
  *
  * `partial` is deliberately distinct from `complete`: a sweep that failed
@@ -139,14 +163,8 @@ const COMPLETED_SWEEP_PREFIXES = ['found', 'none found'];
 function classifyMarker(body) {
   if (!body || typeof body !== 'string') return 'absent';
 
-  // Every marker line, not just the first (#2700). Collected by scanning lines
-  // rather than by making MARKER_LINE global — a global regex carries
-  // `lastIndex` between calls, which is why the constant is non-global.
-  const markers = [];
-  for (const line of body.split('\n')) {
-    const m = MARKER_LINE.exec(line);
-    if (m) markers.push({ line, marker: m[0] });
-  }
+  // Every marker line, not just the first (#2700).
+  const markers = findMarkerLines(body.split('\n'));
   if (markers.length === 0) return 'absent';
 
   // PARTIAL among ANY marker line wins, and scanning only the first is what
@@ -310,7 +328,7 @@ function decideSweep({ body, createdAt, reviewSweep } = {}) {
   const reason =
     marker === 'partial'
       ? 'prior-art marker is PARTIAL — treated as absent'
-      : MARKER_LINE.test(body || '')
+      : findMarkerLines(String(body || '').split('\n')).length > 0
         ? 'prior-art marker does not record a completed sweep'
         : 'no prior-art marker present';
 
@@ -327,6 +345,64 @@ function decideSweep({ body, createdAt, reviewSweep } = {}) {
     sweep: true,
     status: 'fail',
     reason: reason === 'no prior-art marker present' ? reason : `${reason} — re-sweeping`
+  };
+}
+
+/**
+ * What each decideSweep status means for the criterion (#4497): the findings
+ * status it is reported as, and whether it writes the body. `recommend`,
+ * `skip` and `not-applicable` are ⊘ (findings `skip`), never ❌ — a fail would
+ * downgrade every review in a project that opted out, or for a sweep that was
+ * never meant to run automatically — and never ⚠️, which `/resolve-review`
+ * would ask about every cycle (#2989).
+ */
+const SWEEP_STATUS_VERDICTS = Object.freeze({
+  pass: { findingStatus: 'pass' },
+  fail: { findingStatus: 'fail' },
+  recommend: { findingStatus: 'skip' },
+  skip: { findingStatus: 'skip' },
+  'not-applicable': { findingStatus: 'skip' },
+});
+
+/**
+ * The review-time 2a-iv verdict (#4497): decideSweep's decision plus what the
+ * criterion reports — its findings status, its evidence and whether the body
+ * is written. Rule 09 acts on this instead of restating the status table.
+ *
+ * Pure: the caller (review-preamble.js) materializes `reviewSweep` and checks
+ * whether `.claude/metadata/prior-art-sweep.json` is readable.
+ *
+ * @param {object} input
+ * @param {string} input.body
+ * @param {string} [input.createdAt]
+ * @param {boolean} [input.createdAtUnavailable] - the preamble's CREATED_AT_UNAVAILABLE warning fired
+ * @param {string|boolean} [input.reviewSweep] - the materialized mode
+ * @param {boolean} [input.sweepConfigReadable] - prior-art-sweep.json could be read
+ * @returns {{sweep: boolean, status: string, reason: string, mode: string, findingStatus: string,
+ *   bodyWrite: boolean, evidence: string, lowersRecommendation: false, configMissing: boolean, warning: string|null}}
+ */
+function decideReviewSweep({ body, createdAt, createdAtUnavailable = false, reviewSweep, sweepConfigReadable = true } = {}) {
+  const mode = normalizeReviewSweep(reviewSweep);
+  const decision = decideSweep({ body, createdAt, reviewSweep: mode });
+  let evidence = decision.reason;
+  if (decision.status === 'recommend') evidence = formatSweepAdvisory();
+  if (decision.status === 'not-applicable' && createdAtUnavailable) {
+    evidence = 'the creation timestamp could not be established (CREATED_AT_UNAVAILABLE), so the sweep was not skipped on the merits';
+  }
+  const configMissing = decision.sweep && !sweepConfigReadable;
+  return {
+    ...decision,
+    sweep: decision.sweep && !configMissing,
+    mode,
+    findingStatus: SWEEP_STATUS_VERDICTS[decision.status].findingStatus,
+    bodyWrite: decision.sweep && !configMissing,
+    evidence,
+    // A sweep advisory never lowers the review recommendation (#2564, #2989).
+    lowersRecommendation: false,
+    configMissing,
+    warning: configMissing
+      ? '.claude/metadata/prior-art-sweep.json is missing or unreadable: the sweep was skipped; the review is not failed'
+      : null,
   };
 }
 
@@ -407,16 +483,22 @@ function formatSweepAdvisory() {
  *
  * Idempotent, and replaces a PARTIAL marker rather than appending beside it.
  *
+ * Fenced lines are quoted text (#4588): none is taken for the marker, the end
+ * of the previous section or the Reviews footer.
+ *
  * @param {string} body
  * @param {string} section - Fully-formed section text beginning with the marker heading
  * @returns {string}
  */
 function insertPriorArtSection(body, section) {
   const base = typeof body === 'string' ? body : '';
-  // Same predicate as classifyMarker (#2540). When the two disagreed, a prose
+  const allLines = base.split('\n');
+  const fenced = computeFenceMask(allLines);
+  const offsetOfLine = (n) => allLines.slice(0, n).reduce((sum, line) => sum + line.length + 1, 0);
+  // Same lookup as classifyMarker (#2540). When the two disagreed, a prose
   // mention read as `absent` but still took this replace branch, splicing the
   // section over the middle of a sentence and discarding its tail.
-  const match = MARKER_LINE.exec(base);
+  const match = findMarkerLines(allLines, fenced)[0];
 
   if (match) {
     // Replace the existing section (complete or PARTIAL) in place, including
@@ -425,13 +507,14 @@ function insertPriorArtSection(body, section) {
     // rows left them under the new section, read as this sweep's findings.
     // Where it ends is excludedSectionTerminator's rule — the one
     // stripExcludedSections applies — so removal and evidence matching agree.
-    const index = match.index;
+    const index = offsetOfLine(match.lineNumber) + match.column;
     const before = base.slice(0, index);
     const lines = base.slice(index).split('\n');
     const isTerminator = excludedSectionTerminator(lines[0].replace(/\r$/, ''));
     let end = 1;
     if (isTerminator) {
-      while (end < lines.length && !isTerminator(lines[end].replace(/\r$/, ''))) end++;
+      while (end < lines.length
+          && (fenced[match.lineNumber + end] || !isTerminator(lines[end].replace(/\r$/, '')))) end++;
     }
     if (end >= lines.length) return `${before}${section}\n`;
     return `${before}${section}\n\n${lines.slice(end).join('\n')}`;
@@ -442,9 +525,9 @@ function insertPriorArtSection(body, section) {
   // The standalone footer line only (#2880): a prose line that merely opens
   // with a quoted marker is not the footer. Inserting at the newline that ends
   // the line above keeps the output exactly as the old `\n**Reviews` match gave.
-  const reviews = REVIEWS_MARKER_PATTERN.exec(base);
-  if (reviews && reviews.index > 0) {
-    const at = reviews.index - 1;
+  const footer = allLines.findIndex((line, i) => !fenced[i] && REVIEWS_MARKER_PATTERN.test(line));
+  if (footer > 0) {
+    const at = offsetOfLine(footer) - 1;
     return `${base.slice(0, at)}\n\n${section}${base.slice(at)}`;
   }
 
@@ -452,11 +535,6 @@ function insertPriorArtSection(body, section) {
 }
 
 // ─── Issue-history evidence matching (#2874) ───
-//
-// Fence masking and the bold-section-header predicate come from the shared
-// scanner rather than being written a third time. checkbox-scan.js requires
-// nothing, so this helper stays inside the runtime dependency contract.
-const { computeFenceMask, isBoldMarker } = require('./checkbox-scan.js');
 
 /**
  * Sections removed from an issue body before it is matched as prior-art
@@ -609,6 +687,7 @@ module.exports = {
   classifyMarker,
   isExemptFromSweep,
   decideSweep,
+  decideReviewSweep,
   insertPriorArtSection,
   stripExcludedSections,
   isPossiblyTruncated

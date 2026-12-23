@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.131.0
+ * @framework-script 0.132.0
  * @description Auto-create QA sub-issues for unverifiable ACs in a /work issue. Reads
  * qa-config.json for keyword triggers, fetches the parent issue body via gh pmu, matches
  * unchecked AC lines against keywords (case-insensitive), and creates a labeled sub-issue
@@ -12,12 +12,26 @@
  *        node qa-extract.js --check-routes <path>   (#3362: /qa's Outcome 3 gate —
  *          a JSON map of automationRoutes id → reason; prints validateRouteAnswers'
  *          result, exits 0 valid, 1 invalid, 2 unreadable)
+ *        node qa-extract.js --schema                 (#4493: the --fill field types)
+ *        node qa-extract.js --move-check --issue <N> (#4493: /work Step 5's in_review
+ *          move verdict over every unfenced checkbox in the body —
+ *          { move: plain|force|halt, unchecked, gated, ungated }; read-only)
+ *
+ * An unknown argument, a flag with no value or an --issue that is not a positive
+ * integer exits 2 with nothing read or filed (#4599).
  *
  * Output (JSON envelope on stdout):
  *   { ok, issueNumber, matched: [{ acText, keyword, subIssueNumber, annotation, fillPath, fillSources, placement }],
  *     skipped: [acText], alreadyGated: [{ acText, marker }], errors: [], warnings: [] }
  *   `skipped` = no keyword matched; `alreadyGated` = the AC already carries a marker from
  *   .claude/metadata/ac-gate-markers.json and is never extracted again (#3161).
+ *
+ * Retry dedupe (#3268, #3825, #4620): an open QA issue already filed for this
+ * parent, kind and criterion is reused, not filed again. Each QA body starts
+ * with a hidden `<!-- qa-source: … -->` line recording the three, so a renamed
+ * issue is still found; an issue with no such line is matched by its title
+ * `QA: <criterion>`. The bodies of the open QA issues are read in one call, so
+ * the lookup's time does not grow with their number.
  *
  * Post-release kind (#3817): a fill entry with `postRelease: true` files the check
  * as one standalone qa-required issue (qa_required, no parent link, no branch) via
@@ -64,23 +78,45 @@ const fs = require('fs');
 const crypto = require('crypto');
 const path = require('path');
 const { execSync, execFileSync } = require('child_process');
-const { extractAcceptanceCriteria } = require('./lib/checkbox-scan.js');
+const { extractAcceptanceCriteria, scanCheckboxes } = require('./lib/checkbox-scan.js');
+const { validateIssueNumber } = require('./lib/input-validation.js');
+const { execTimed, execFileTimed } = require('./lib/exec.js');
 
 const CONFIG_PATH = path.join(__dirname, 'lib', 'qa-config.json');
 const GATE_MARKERS_PATH = path.join(__dirname, '..', '..', 'metadata', 'ac-gate-markers.json');
 
+/** The flags that take the next argument as their value. */
+const VALUE_FLAGS = ['--issue', '--fill', '--check-routes'];
+
+// #4599: this command line files GitHub issues, so nothing is skipped over. A
+// misspelled `--dry-run` or a partly numeric `--issue` is refused, not run.
 function parseArgs(argv) {
   const out = { issue: null, dryRun: false, fill: null };
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--issue' && argv[i + 1]) out.issue = parseInt(argv[++i], 10);
-    else if (argv[i] === '--dry-run') out.dryRun = true;
-    else if (argv[i] === '--fill' && argv[i + 1]) out.fill = argv[++i];
-    else if (argv[i] === '--check-routes' && argv[i + 1]) out.checkRoutes = argv[++i];
+    const arg = argv[i];
+    if (arg === '--schema') out.schema = true;
+    else if (arg === '--move-check') out.moveCheck = true;
+    else if (arg === '--dry-run') out.dryRun = true;
+    else if (VALUE_FLAGS.includes(arg)) {
+      const value = argv[++i];
+      if (!value || value.startsWith('--')) return { error: `${arg} requires a value.` };
+      if (arg === '--fill') out.fill = value;
+      else if (arg === '--check-routes') out.checkRoutes = value;
+      else {
+        try {
+          out.issue = validateIssueNumber(value);
+        } catch (e) {
+          return { error: e.message };
+        }
+      }
+    } else return { error: `Unknown argument: ${arg}` };
   }
   if (out.checkRoutes) return { checkRoutes: out.checkRoutes };
-  if (!out.issue || Number.isNaN(out.issue)) {
+  if (out.schema) return { schema: true };
+  if (!out.issue) {
     return { error: 'Missing or invalid --issue <number> argument.' };
   }
+  if (out.moveCheck) return { moveCheck: true, issue: out.issue };
   return out;
 }
 
@@ -328,6 +364,23 @@ const FILL_FIELD_TYPES = {
   fixtures: 'a non-empty string',
 };
 
+/**
+ * The fill map's field types, printed by `--schema` (#4493): rule 08 Step 4a
+ * used to list them, and the session composing a fill reads them here instead.
+ */
+function fillSchema() {
+  return {
+    fillFields: {
+      steps: `${FILL_FIELD_TYPES.steps} — write them unnumbered; the numbered list is rendered here`,
+      expectedResult: FILL_FIELD_TYPES.expectedResult,
+      fixtures: `optional; ${FILL_FIELD_TYPES.fixtures} — the ### Fixtures declaration qa-fixtures.js provisions`,
+      routes: 'an object mapping every qa-config.json automationRoutes id to the specific reason that route cannot reach the check; a missing, blank or genericReasons answer leaves the AC in unfiled',
+      postRelease: 'optional; true files a released-hub check standalone, pre-checked (gate-release) — the post-release kind',
+    },
+    rejected: 'A supplied value of any other type is not applied: the field falls back to derivation (fixtures: no section) and is named with its AC in warnings.',
+  };
+}
+
 function describeValue(v) {
   if (Array.isArray(v)) return v.length === 0 ? 'an empty array' : 'an array with a blank or non-string item';
   if (typeof v === 'string') return 'a blank string';
@@ -464,14 +517,29 @@ function listOpenQaIssues(execFileFn = execFileSync) {
   return list.map((i) => ({ number: i.number, title: i.title, state: i.state }));
 }
 
-/** Every open issue in `list` titled exactly `title`, in list order. */
-function filterOpenByTitle(list, title) {
-  return list.filter((s) => s && s.title === title && String(s.state || 'OPEN').toUpperCase() === 'OPEN');
+/** The most open QA issues one body read asks for. */
+const QA_BODY_LIMIT = 1000;
+
+/**
+ * Every open `qa-required` issue as `{number, body}` (#4620), in one call:
+ * `gh pmu list` and `gh pmu sub list` return no body, and a view per issue has
+ * no bound on its total. An unrecognized response throws, never an empty list.
+ */
+function listOpenQaBodies(execFileFn = execFileTimed) {
+  const raw = execFileFn('gh', ['issue', 'list', '--state', 'open', '--label', QA_LABEL, '--limit', String(QA_BODY_LIMIT), '--json', 'number,body'], { encoding: 'utf8' });
+  const data = JSON.parse(raw);
+  if (!Array.isArray(data)) throw new Error('unrecognized gh issue list response: expected an array');
+  return data.map((i) => ({ number: i.number, body: i.body }));
 }
 
-/** An open issue in `list` titled exactly `title`, or undefined. */
-function findOpenByTitle(list, title) {
-  return filterOpenByTitle(list, title)[0];
+/** Whether a listed issue is open. A list row with no state counts as open. */
+function isOpen(issue) {
+  return Boolean(issue) && String(issue.state || 'OPEN').toUpperCase() === 'OPEN';
+}
+
+/** Every open issue in `list` titled exactly `title`, in list order. */
+function filterOpenByTitle(list, title) {
+  return list.filter((s) => isOpen(s) && s.title === title);
 }
 
 /** Line endings unified and surrounding whitespace dropped, for a containment check. */
@@ -489,6 +557,25 @@ function bodyNamesParent(body, postReleaseNote, parentIssue) {
   if (!postReleaseNote || typeof body !== 'string') return false;
   const note = normalizeText(renderBody(postReleaseNote, { parentIssue }));
   return note.length > 0 && normalizeText(body).includes(note);
+}
+
+/** Any line sourceMarker() writes, whatever it names. */
+const SOURCE_MARKER_LINE = /^\s*<!-- qa-source: parent=\d+ kind=(?:blocking|post-release) criterion=[0-9a-f]{16} -->\s*$/m;
+
+/**
+ * The hidden line a QA body carries naming what it was filed for (#4620). The
+ * kind is part of it: a blocking sub-issue reused as post-release would check
+ * the parent's box with the gate still open. The criterion is hashed, so no AC
+ * text can close the comment early.
+ */
+function sourceMarker(parentIssue, kind, criterion) {
+  const digest = crypto.createHash('sha256').update(criterion).digest('hex').slice(0, 16);
+  return `<!-- qa-source: parent=${parentIssue} kind=${kind} criterion=${digest} -->`;
+}
+
+/** Whether a body carries `marker` on a line of its own. */
+function carriesMarker(body, marker) {
+  return typeof body === 'string' && body.split('\n').some((line) => line.trim() === marker);
 }
 
 /**
@@ -515,6 +602,36 @@ function loadGateMarkers(markersPath = GATE_MARKERS_PATH) {
 function findGateMarker(acText, markers) {
   const hit = markers.find((m) => m.pattern.test(acText));
   return hit ? hit.id : null;
+}
+
+/**
+ * The /work Step 5 in_review move verdict (#4493), from the body's unchecked
+ * boxes and the gate markers of ac-gate-markers.json:
+ *   plain  no unchecked box in the body — the plain move
+ *   force  every unchecked box carries a recognized marker, so checkbox
+ *          validation refuses the plain move and the Step 4b exception permits
+ *          `--force`
+ *   halt   at least one unchecked box carries none (`ungated`) — unfinished
+ *          work; never forced
+ * A bare `→ GATE:`, an unrecognized token or the word "gate" in prose matches
+ * no marker pattern, so it is ungated.
+ * Every line-start checkbox outside a code fence is counted, not only the
+ * Acceptance Criteria section: that is how `gh pmu move` validates checkboxes
+ * (done-preamble.js classifyReleaseGates reads them the same way), so a box
+ * under another heading cannot yield `plain` for a move gh pmu would refuse.
+ * @returns {{move: 'plain'|'force'|'halt', unchecked: number, gated: {acText: string, marker: string}[], ungated: string[]}}
+ */
+function moveCheck(body, markers) {
+  const unchecked = scanCheckboxes(String(body || '').replace(/\r\n/g, '\n')).filter((b) => !b.checked).map((b) => b.text);
+  const gated = [];
+  const ungated = [];
+  for (const acText of unchecked) {
+    const marker = findGateMarker(acText, markers);
+    if (marker) gated.push({ acText, marker });
+    else ungated.push(acText);
+  }
+  const move = unchecked.length === 0 ? 'plain' : (ungated.length === 0 ? 'force' : 'halt');
+  return { move, unchecked: unchecked.length, gated, ungated };
 }
 
 // Replacer functions insert the values verbatim: a string replacement would
@@ -583,7 +700,7 @@ function releaseCommandProblem(command) {
   };
 }
 
-async function extract({ issueNumber, config, fetchFn, createFn, createStandaloneFn, existingFn, existingStandaloneFn, standaloneBodyFn, placeFn, writeTemp, unlinkTemp, dryRun, fill = null, fillWarning = null, gateMarkers = loadGateMarkers() }) {
+async function extract({ issueNumber, config, fetchFn, createFn, createStandaloneFn, existingFn, existingStandaloneFn, issueBodyFn, qaBodiesFn, placeFn, writeTemp, unlinkTemp, dryRun, fill = null, fillWarning = null, gateMarkers = loadGateMarkers() }) {
   // placeFn is injected, never defaulted to the live implementation. Every
   // other dependency here follows that rule and main() supplies all of them;
   // a live default would let any caller that forgot the stub reach `gh`
@@ -635,30 +752,68 @@ async function extract({ issueNumber, config, fetchFn, createFn, createStandalon
     return standalone;
   };
 
-  // The open qa-required list holds every parent's QA issues (#3868), so a
-  // title match alone could reuse another parent's issue and file nothing.
-  // A candidate is this parent's only when its body carries the postReleaseNote
-  // rendered for this parent. `gh pmu list --json` offers no body field, so a
-  // candidate listed without one is read through standaloneBodyFn.
-  const findOwnStandalone = (list, title) => {
-    for (const c of filterOpenByTitle(list, title)) {
-      let candidateBody = typeof c.body === 'string' ? c.body : null;
-      if (candidateBody === null) {
-        if (typeof standaloneBodyFn !== 'function') {
-          warnings.push(`the body of open QA issue #${c.number} could not be read (no body reader supplied); it is not reused, and a duplicate may be filed`);
-          continue;
-        }
+  // The open QA bodies, read in one call when a lookup first has a candidate.
+  // `gh` lists neither kind of candidate with its body.
+  let qaBodies = null;
+  const listedBody = (c) => {
+    if (typeof c.body === 'string') return c.body;
+    if (qaBodies === null) {
+      qaBodies = new Map();
+      let why = 'no body lister supplied';
+      if (typeof qaBodiesFn === 'function') {
         try {
-          candidateBody = standaloneBodyFn(c.number);
+          const rows = qaBodiesFn();
+          for (const row of rows) qaBodies.set(row.number, row.body);
+          why = null;
+          if (rows.length >= QA_BODY_LIMIT) {
+            warnings.push(`open QA issue bodies reached the fetch limit of ${QA_BODY_LIMIT}; a renamed QA issue beyond it may be missed, and a duplicate filed`);
+          }
         } catch (e) {
-          warnings.push(`the body of open QA issue #${c.number} could not be read (${e.message}); it is not reused, and a duplicate may be filed`);
-          continue;
+          why = e.message;
         }
       }
-      if (bodyNamesParent(candidateBody, config.postReleaseNote, issueNumber)) return c;
+      if (why !== null) warnings.push(`open QA issue bodies could not be read (${why}); a renamed QA issue may be missed, and a duplicate filed`);
     }
-    return undefined;
+    return qaBodies.get(c.number);
   };
+
+  // One candidate's body, for a title match the one-call read did not cover.
+  // Read once; a body that cannot be read is null, and warned about once.
+  const bodies = new Map();
+  const bodyOf = (c) => {
+    const listed = listedBody(c);
+    if (typeof listed === 'string') return listed;
+    if (!bodies.has(c.number)) {
+      let read = null;
+      let why = 'no body reader supplied';
+      if (typeof issueBodyFn === 'function') {
+        try {
+          read = issueBodyFn(c.number);
+          why = 'no body returned';
+        } catch (e) {
+          why = e.message;
+        }
+      }
+      if (typeof read !== 'string') {
+        read = null;
+        warnings.push(`the body of open issue #${c.number} could not be read (${why}); it cannot be matched by its source marker, and a duplicate may be filed`);
+      }
+      bodies.set(c.number, read);
+    }
+    return bodies.get(c.number);
+  };
+
+  // The open issue already filed for this check. A title is not an identity: a
+  // review's title repair renames issues (#4615), so the body's source marker
+  // decides (#4620). A title match counts only for an issue carrying no marker,
+  // i.e. one filed before there was one, and only if `ownsUnmarked` accepts it.
+  // The marker pass reads nothing per candidate: every miss would be a call.
+  const findPrior = (list, { marker, title, ownsUnmarked = () => true }) =>
+    list.filter(isOpen).find((c) => carriesMarker(listedBody(c), marker))
+    || filterOpenByTitle(list, title).find((c) => {
+      const body = bodyOf(c);
+      return !SOURCE_MARKER_LINE.test(body || '') && ownsUnmarked(body);
+    });
 
   for (const acText of acs) {
     // An AC that already points at its gate is not extracted again (#3161):
@@ -681,21 +836,27 @@ async function extract({ issueNumber, config, fetchFn, createFn, createStandalon
     }
     // #3268: this script files sub-issues but never annotates the parent, so a
     // retry before annotation (compaction, a partial failure) filed every AC
-    // again. An open QA sub-issue already titled for this AC is reused: its
+    // again. An open QA sub-issue already filed for this AC is reused: its
     // annotation is returned for the caller to apply, and nothing is created.
     // A post-release issue is never a sub-issue (#3825), so it is looked up
-    // among the open standalone QA issues under its own title — the criterion
-    // without its release marker — and reused the same way, but only when its
-    // body names this parent (#3868): the list holds every parent's issues.
+    // among the open standalone QA issues — by its own criterion, the AC
+    // without its release marker — and reused the same way. That list holds
+    // every parent's issues, so an unmarked title match is this parent's only
+    // when its body carries the postReleaseNote rendered for it (#3868).
     if (postRelease) {
       const criterion = postReleaseCriterion(acText, gateMarkers);
-      const priorStandalone = config.postReleaseAnnotationFormat && findOwnStandalone(openStandalone(), `QA: ${criterion}`);
+      const priorStandalone = config.postReleaseAnnotationFormat && findPrior(openStandalone(), {
+        marker: sourceMarker(issueNumber, 'post-release', criterion),
+        title: `QA: ${criterion}`,
+        ownsUnmarked: (candidateBody) => bodyNamesParent(candidateBody, config.postReleaseNote, issueNumber),
+      });
       if (priorStandalone) {
         matched.push({ acText, keyword, subIssueNumber: priorStandalone.number, annotation: buildAnnotation(config.postReleaseAnnotationFormat, criterion, priorStandalone.number), kind: 'post-release', placement: 'standalone', existing: true });
         continue;
       }
     } else {
-      const prior = findOpenByTitle(existing, `QA: ${acText}`);
+      // The list is this parent's own, so an unmarked title match is enough.
+      const prior = findPrior(existing, { marker: sourceMarker(issueNumber, 'blocking', acText), title: `QA: ${acText}` });
       if (prior) {
         matched.push({ acText, keyword, subIssueNumber: prior.number, annotation: buildAnnotation(config.annotationFormat, acText, prior.number), existing: true });
         continue;
@@ -740,6 +901,10 @@ async function extract({ issueNumber, config, fetchFn, createFn, createStandalon
       if (fixtures) {
         bodyText += renderBody(config.fixturesTemplate || DEFAULT_FIXTURES_TEMPLATE, { fixtures });
       }
+      // #4620: the marker goes first — a `### Fixtures` section runs to the
+      // next heading, so a line after it would be read as a fixture item.
+      const criterion = postRelease ? postReleaseCriterion(acText, gateMarkers) : acText;
+      bodyText = `${sourceMarker(issueNumber, postRelease ? 'post-release' : 'blocking', criterion)}\n${bodyText}`;
       if (postRelease) {
         // #3817: standalone, never a sub-issue — falling back to createFn
         // would link it under the parent and gate it after all.
@@ -749,7 +914,6 @@ async function extract({ issueNumber, config, fetchFn, createFn, createStandalon
         if (!config.postReleaseAnnotationFormat) {
           throw new Error('qa-config.json has no postReleaseAnnotationFormat (#3817)');
         }
-        const criterion = postReleaseCriterion(acText, gateMarkers);
         if (config.postReleaseNote) bodyText += renderBody(config.postReleaseNote, { parentIssue: issueNumber });
         const tmpPath = `.tmp-qa-body-${crypto.randomBytes(4).toString('hex')}.md`;
         writeTemp(tmpPath, bodyText);
@@ -795,6 +959,21 @@ async function main() {
     process.stderr.write(args.error + '\n');
     process.exit(2);
   }
+  if (args.schema) {
+    process.stdout.write(JSON.stringify(fillSchema(), null, 2) + '\n');
+    process.exit(0);
+  }
+  if (args.moveCheck) {
+    // #4493: read-only — the issue body is fetched, nothing is filed or moved.
+    try {
+      const result = moveCheck(fetchIssue(args.issue).body || '', loadGateMarkers());
+      process.stdout.write(JSON.stringify({ ok: true, issueNumber: args.issue, ...result }, null, 2) + '\n');
+      process.exit(0);
+    } catch (e) {
+      process.stdout.write(JSON.stringify({ ok: false, issueNumber: args.issue, error: e.message }, null, 2) + '\n');
+      process.exit(1);
+    }
+  }
   if (args.checkRoutes) {
     // #3362: /qa's Outcome 3 gate — a JSON map of route id → reason.
     let answers = null;
@@ -819,7 +998,8 @@ async function main() {
       createStandaloneFn: (t, b) => createStandaloneIssue(t, b),
       existingFn: (p) => listSubIssues(p),
       existingStandaloneFn: () => listOpenQaIssues(),
-      standaloneBodyFn: (n) => fetchIssue(n).body || '',
+      issueBodyFn: (n) => fetchIssue(n, execTimed).body || '',
+      qaBodiesFn: () => listOpenQaBodies(),
       placeFn: (a) => placeSubIssue(a),
       writeTemp: (p, c) => fs.writeFileSync(p, c),
       unlinkTemp: (p) => { try { fs.unlinkSync(p); } catch { /* best-effort */ } },
@@ -850,6 +1030,8 @@ module.exports = {
   RELEASE_COMMANDS,
   loadGateMarkers,
   findGateMarker,
+  fillSchema,
+  moveCheck,
   extractUncheckedAcs,
   findMatchingKeyword,
   renderBody,
@@ -865,6 +1047,7 @@ module.exports = {
   loadFillFile,
   listSubIssues,
   listOpenQaIssues,
+  listOpenQaBodies,
   QA_PLACEHOLDER,
   DEFAULT_FIXTURES_TEMPLATE
 };

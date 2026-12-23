@@ -140,15 +140,15 @@ This is especially critical when the user is triaging multiple issues. "Evaluate
 
 ---
 
-### 9. Sequential Sub-Issue Processing
+### 9. Per-Sub-Issue Processing
 
-**The friction:** When working an epic, each sub-issue goes through its own full cycle: in_progress, implementation, AC verification, in_review, STOP. The next sub-issue does not begin until the user says "done" for the current one.
+**The friction:** When working an epic, each sub-issue goes through its own full cycle: in_progress, implementation by its own agent in its own worktree, AC verification, a merge-back review gate, in_review. A sub-issue does not begin until every sub-issue it depends on, and every one that declares a file it declares, has merged back.
 
 **What it prevents:** Batch processing that loses individual quality. An AI assistant, given 5 stories under an epic, will try to implement all 5 in a single pass. This produces code that "addresses all stories" but may cut corners on individual acceptance criteria, miss interactions between stories, or create technical debt by optimizing for batch completion rather than per-story correctness.
 
-The per-issue STOP boundary ensures that each story receives full attention: its own TDD cycle, its own AC verification, its own user review. This is slower. It is also how you catch the story that looks complete but isn't.
+The per-issue cycle ensures that each story receives full attention: its own TDD cycle, its own AC verification, its own independent review before it merges. This is slower than one pass over every story. It is also how you catch the story that looks complete but isn't.
 
-**`--nonstop` removes exactly this boundary, and nothing else.** Passing it to `/work` on an epic or branch tracker runs the same per-sub-issue cycle — status gate, TDD, AC verification, `in_review` — without pausing between them, with one full-suite sweep at the end of the run. It is the deliberate escape hatch for unattended runs, and it comes with its own compensating gates: a failing test gets a bounded number of recorded fix attempts and a failed independent review a bounded number of fix cycles (both set with `/nonstop-config`), a failed `gh pmu` call one retry, and the run halts when a limit is reached, when a failure cannot be traced to one sub-issue, when an AC cannot be verified or a QA issue cannot be filed, or when a sub-issue's review found unresolved findings. What `--nonstop` buys is the removal of *waiting*, not the removal of *checking*.
+**What a run leaves out is the pause between sub-issues, and nothing else.** `/work` on an epic or branch tracker runs the same per-sub-issue cycle — status gate, TDD, AC verification, merge-back review, `in_review` — without pausing between them, with one full-suite sweep and one STOP at the end of the run. A run is unattended by design, and it comes with its own compensating gates: a failing test gets a bounded number of recorded fix attempts and a failed independent review a bounded number of fix cycles (both set with `/nonstop-config`), a failed `gh pmu` call one retry, and the run halts when a limit is reached, when a failure cannot be traced to one sub-issue, when an AC cannot be verified or a QA issue cannot be filed, or when a sub-issue's review found unresolved findings. What a run removes is *waiting*, not *checking*. To read each story before the next one starts, work them one at a time with `/work <story>`: each single-issue run STOPs at `in_review`.
 
 **The expensive alternative:** The assistant processes 5 stories in batch. Stories 1-3 are solid. Story 4 has a subtle bug that only manifests in combination with story 3. Story 5's acceptance criteria were reinterpreted to make the batch implementation easier. You discover this after all 5 are marked done, and untangling the interleaved changes is harder than implementing them sequentially would have been.
 
@@ -168,11 +168,11 @@ This seems like a minor style preference. It is not. In a project with dozens of
 
 ### 11. Review Before Work
 
-**The friction:** Before the first acceptance criterion of any issue is worked, `/work` classifies the issue's review state — `never-reviewed`, `findings-pending`, `reviewed-clean`, or `indeterminate` — and acts on it. In an interactive single-issue run, the first two stop and offer to run `/review-issue` or `/resolve-review` first.
+**The friction:** Before the first acceptance criterion of any issue is worked, `/work` classifies the issue's review state — `never-reviewed`, `stale-reviewed` (the body changed since its review), `findings-pending`, `reviewed-clean`, or `indeterminate` — and acts on it. An issue in either of the first two states is reviewed on the spot by a separate reviewer agent, and work continues only if that review comes back clean. `findings-pending` stops and offers `/resolve-review`; an issue that reaches that state after a multi-issue run has started halts the run.
 
 **What it prevents:** Implementing an issue whose criteria a reviewer already flagged, or that nobody has read since it was filed. Working an issue with unresolved findings is not a small waste — the findings usually describe the thing that is about to be built wrong.
 
-**Two properties worth noting, because both are deliberate.** Declining the offer mutates nothing: no label change, no status move, no body edit, and the decline is *not* recorded durably, because this gate runs on every invocation and a persisted bypass would suppress it forever after one decline. And `indeterminate` — an unreadable body, a contradictory label pair, a `gh` outage — **fails open**. Blocking there would let an outage stop all work; prompting there would train users to dismiss a gate on issues it cannot classify. The classifier reports `indeterminate` explicitly rather than guessing, so the fail-open is visible in the verdict instead of buried.
+**Two properties worth noting, because both are deliberate.** Declining the offer stops the work and mutates nothing: no label change, no status move, no body edit. The decline is *not* recorded durably, because this gate runs on every invocation and a persisted bypass would suppress it forever after one decline. Only an explicit `--unreviewed` waives the gate, and the run report names each issue it waived. And `indeterminate` — an unreadable body, a contradictory label pair, a `gh` outage — **fails open**. Blocking there would let an outage stop all work; prompting there would train users to dismiss a gate on issues it cannot classify. The classifier reports `indeterminate` explicitly rather than guessing, so the fail-open is visible in the verdict instead of buried.
 
 **The expensive alternative:** You work an issue for two hours, then discover a review from last week flagged the acceptance criteria as untestable and the approach as wrong. The findings were sitting on the issue the whole time.
 
@@ -209,7 +209,7 @@ IDPF includes escape hatches. Not every piece of work needs the full pipeline:
 - **`/bug` and `/enhancement`** skip the proposal/PRD stages for focused, well-defined work
 - **Patch branches** skip the proposal stage for urgent fixes
 - **Manual overrides** ("don't create an issue", "keep the issue open") bypass specific gates when the user explicitly instructs
-- **`--nonstop`** on `/work` removes the per-sub-issue STOP for unattended epic and branch-tracker runs, keeping every failure gate
+- **`/work` on an epic or branch tracker** runs every sub-issue with no STOP between them, keeping every failure gate; working the stories one at a time puts the STOP back
 - **`--force` flags** on commands like `/fw-gap-analysis` skip staleness checks, and on `/review-issue` force a re-review of an already-reviewed issue
 
 The framework trusts the user to know when friction is unnecessary. What it does not trust is the *absence of a decision*. Skipping a gate is fine; not knowing the gate exists is where errors happen.

@@ -27,17 +27,17 @@ Plan concurrent workstreams for parallel development across multiple epics.
 
 ## Workstreams and Concurrent Runs
 
-`/plan-workstreams` and `/work --concurrent` solve different sizes of the same problem:
+`/plan-workstreams` and a `/work` run on one epic solve different sizes of the same problem:
 
-| | `/plan-workstreams --streams N` | `/work <epic> --concurrent --agents N` |
+| | `/plan-workstreams --streams N` | `/work <epic> --agents N` |
 |---|---|---|
 | Unit of parallelism | Whole epics, each on its own branch and worktree you create | Sub-issues of one epic, each in a worktree the framework creates and removes |
 | What N caps | Number of workstream branches | Number of agents of any kind running at once, and of test runs |
 | Who works it | You, one session per workstream | One parent session, spawning a member agent per sub-issue |
-| Merge | You merge branches in the recommended order | Each member merges back through the Merge-Back Review Gate after its group |
+| Merge | You merge branches in the recommended order | Each member merges back through the Merge-Back Review Gate as it finishes |
 | Conflict analysis | Declared modules per epic (HIGH/LOW/NONE) | Declared `**Files to modify:**` per sub-issue, plus the `**Depends on:**` graph |
 
-Use workstreams to split unrelated epics across people or sessions; use `--concurrent` inside one epic once its stories declare disjoint files. The two compose: plan workstreams first, then run `--concurrent` within each.
+Use workstreams to split unrelated epics across people or sessions; use `/work <epic>` inside one epic, whose stories run at once where they declare disjoint files. The two compose: plan workstreams first, then run `/work` on the epics within each.
 
 **The collision profiler** (`--profile`) measures, from your git history, how often two issues touched the same file and which files cause it — the files Phase 1 of a concurrent setup reconciles by kind (accumulators, derived artifacts). It proposes a candidate `concurrency` block for `framework-config.json` and never writes it; copy what you accept by hand. A history with no issue references, or a shallow clone, gives an empty profile that says why rather than a 0% rate.
 

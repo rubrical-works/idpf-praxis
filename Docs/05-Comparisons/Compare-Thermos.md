@@ -49,7 +49,7 @@ There is no code: deduplication, overlap weighting and the line count are all le
 | The code-quality rubric (standards, approval bar, blockers) | A `--with quality` domain extension | M |
 | Two reviewers in parallel with overlap weighting | A `--deep` mode, formalizing how the 2026-10-17 lean audit was run by hand | L |
 
-IDPF now has per-diff review in two places. `/code-review --diff` scopes a whole-file review to the branch's changed files, the idea taken from Thermos's deep reviewer and credited in `THIRD-PARTY-NOTICES.md`. And the Merge-Back Review Gate of `/work --concurrent` runs a single independent reviewer (the `diff-review` skill) over each member's branch before it merges, never handed the implementer's summary. It is one reviewer, not two, and it gates a merge rather than auditing a branch after the fact — which is why Thermos's two-reviewer overlap weighting is listed above as something still to take rather than something IDPF has.
+IDPF now has per-diff review in two places. `/code-review --diff` scopes a whole-file review to the branch's changed files, the idea taken from Thermos's deep reviewer and credited in `THIRD-PARTY-NOTICES.md`. And the Merge-Back Review Gate of `/work` runs a single independent reviewer (the `diff-review` skill) over each member's branch before it merges, never handed the implementer's summary. It is one reviewer, not two, and it gates a merge rather than auditing a branch after the fact — which is why Thermos's two-reviewer overlap weighting is listed above as something still to take rather than something IDPF has.
 
 ## What Would Not Transfer
 
