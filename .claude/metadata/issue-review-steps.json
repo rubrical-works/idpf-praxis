@@ -175,6 +175,10 @@
             "name": "decideReviewSweep"
           },
           {
+            "module": ".claude/scripts/shared/lib/prior-art-surfaces.js",
+            "name": "resolveSurfaces"
+          },
+          {
             "module": ".claude/scripts/shared/lib/prior-art-marker.js",
             "name": "formatSweepAdvisory"
           }
@@ -213,6 +217,10 @@
             "then": "`decideFlagSweep({ reviewSweep })`, with `context.priorArtSweep.mode` as `reviewSweep`, decides, not the status: mode `off` → no sweep, no write, report ⊘ with its `message` verbatim and continue; any other mode → sweep, even over a complete marker, an exempt `createdAt` or a type with no `prior-art-checked` criterion (report that as a standalone **Prior Art:** observation, never an invented criterion)."
           },
           {
+            "when": "sweeping, before any search",
+            "then": "Resolve surfaces with `resolveSurfaces(config, root)` from `.claude/scripts/shared/lib/prior-art-surfaces.js`, `config` being the parsed `prior-art-sweep.json` and `root` the project root. `partial: true` is a failed sweep — zero surfaces resolved, or only decision-record roots did (`reason` says which): still search what `resolved` lists and issue history, then emit `PARTIAL` (`bodyFormat.partialFormat`) in place of the found or none-found line, never a clean result and never `priorArtVerdict: none-found`; an `already-shipped` verdict still stands."
+          },
+          {
             "when": "sweeping",
             "then": "Follow `.claude/metadata/prior-art-sweep.json` for surfaces, excludes, term derivation, dispositions and body formats; write the `**Prior Art:**` section with `insertPriorArtSection(body, section)`; report `priorArtWritten: true`."
           },
@@ -238,6 +246,11 @@
             {
               "module": ".claude/scripts/shared/lib/prior-art-marker.js",
               "name": "decideFlagSweep"
+            },
+            {
+              "module": ".claude/scripts/shared/lib/prior-art-surfaces.js",
+              "name": "resolveSurfaces",
+              "args": "config, root"
             },
             {
               "module": ".claude/scripts/shared/lib/prior-art-marker.js",

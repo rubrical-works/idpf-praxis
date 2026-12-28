@@ -1,5 +1,5 @@
 # Windows Shell Safety for Claude Code
-**Version:** v0.132.0
+**Version:** v0.133.0
 **Source:** Reference/Windows-Shell-Safety.md
 **MUST READ:** Auto-loaded on Windows at session startup. Claude Code uses Git Bash on Windows; most Unix commands work, but these patterns fail or behave unexpectedly. **Always use Unix-style commands and patterns.**
 ### Command Translations
@@ -17,6 +17,10 @@
 | `taskkill /F /IM` | `powershell -Command 'Stop-Process ...'` |
 Pipes, redirects, `$VAR` expansion and a short, predictable `$(cmd)` work normally.
 **Command-shape corrections arrive from a hook:** `.claude/hooks/shell-safety-hook.js` (PreToolUse, `Bash`) adds the matching correction from `.claude/metadata/shell-pattern-corrections.json` only when a command needs it, and **blocks** `date /t` / `taskkill /F` with the fix.
+### Reading and Searching Files
+- **Read a file with the Read tool**, using `offset`/`limit` for a range, never with `sed`, `awk`, `head`, `tail` or `cat`.
+- **Search file contents with the Grep tool**; where your session offers no Grep tool, use `grep`.
+- **Keep the shell for commands that are not file reads** (`git`, `gh`, `node` scripts).
 ### Parallel Tool Failures
 **NEVER batch a command that can fail with unrelated tool calls.** A single failure cancels all siblings. Destructive/cleanup commands and network calls must run alone or sequentially. **"Sibling tool call errored" is NOT the real error** — find the ONE tool with the actual error, fix it, retry.
 ```
@@ -44,7 +48,7 @@ BODY_FILE=".tmp-proposal-body-$(node -e "console.log(require('crypto').randomByt
 | Read, `cat`, `ls`, `node require()` — explicit paths | **Yes** |
 | Glob | **No** |
 | Claude Code project-instruction auto-discovery (`.claude/rules/`) | **No** |
-**Affected dirs in user projects:** `.claude/metadata/`, `.claude/hooks/`, `.claude/recipes/`, `.claude/scripts/shared/` — symlinked to the hub, read explicitly, so only Glob is affected. **`.claude/rules/` is moving out of that set:** `deploymentFiles.rulesDeploymentMode` declares it `copied`, but until Praxis Hub Manager stops creating the junction (`rubrical-worker/px-manager#1146`) **already-installed projects still have one**. **Not affected:** `.claude/skills/`, `.claude/commands/`, `.claude/extensions/` are **copied** — real dirs, Glob works (`Reference/Deployment-Awareness.md` → *Dependency Resolution for Copied Skills*).
+**Affected dirs in user projects:** `.claude/metadata/`, `.claude/hooks/`, `.claude/recipes/`, `.claude/scripts/shared/` — symlinked to the hub, read explicitly, so only Glob is affected. **`.claude/rules/` is moving out of that set:** `deploymentFiles.rulesDeploymentMode` declares it `copied`, but until Praxis Hub Manager stops creating the junction (`rubrical-worker/px-manager#1146`) **already-installed projects still have one**. **Not affected:** `.claude/skills/`, `.claude/commands/`, `.claude/extensions/`, `.claude/agents/idpf/` are **copied** — real dirs, Glob works (`Reference/Deployment-Awareness.md` → *Dependency Resolution for Copied Skills*). An earlier install still links `.claude/agents/idpf/` until Praxis Hub Manager migrates it.
 **Rules:**
 1. **Known paths -> Read tool directly.** Do NOT use Glob to check existence first.
 2. **Discovery in symlinked dirs -> Bash `ls`.** Use `ls .claude/metadata/` instead of Glob.

@@ -4,7 +4,7 @@
  * Section-scoped loading of /review-issue's and /resolve-review's conditional
  * bodies (#4512).
  *
- * @framework-script 0.132.0
+ * @framework-script 0.133.0
  *
  * Rule 09 Step 1d used to read all of `Reference/review-execution-conditional.md`
  * whenever any one trigger fired, so a single-issue `--prior-art` review held

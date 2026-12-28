@@ -1,7 +1,7 @@
 ---
-version: "v0.132.0"
+version: "v0.133.0"
 description: View, create, or manage this project's charter, using the IDPF framework.
-argument-hint: "[--update | --refresh [--dry-run] | --testing [--dry-run | --check] | --sweep-e2e on|off [--sweep-scope all|touched] [--dry-run] | --sweep-scope all|touched [--dry-run] | --ac-scope paired|default [--dry-run] | --register-proj | --deregister-proj <owner/name> | --list-proj] [--help]"
+argument-hint: "[--update | --refresh [--dry-run] | --testing [--dry-run | --check] | --sweep-e2e on|off [--sweep-scope all|touched] [--dry-run] | --sweep-scope all|touched [--dry-run] | --ac-scope paired|default [--dry-run] | --sweep-select recommended|default [--dry-run] | --register-proj | --deregister-proj <owner/name> | --list-proj] [--help]"
 copyright: "Rubrical Works (c) 2026"
 ---
 <!-- MANAGED -->
@@ -14,11 +14,12 @@ Shows the charter summary if one exists, starts creation if missing.
 | `--update` | Update specific charter sections through the section menu |
 | `--refresh` | Re-extract from code, merge with the existing charter, show the derived Key Entities counts, run the legacy-shape repair and bring it back to summary shape. Takes `--dry-run` |
 | `--testing` | Harness selection per language and role. Takes `--dry-run` or `--check` |
-| `--dry-run` | Report what would change and write nothing. Applies to `--refresh`, `--testing`, `--sweep-e2e`, `--sweep-scope` and `--ac-scope` |
+| `--dry-run` | Report what would change and write nothing. Applies to `--refresh`, `--testing`, `--sweep-e2e`, `--sweep-scope`, `--ac-scope` and `--sweep-select` |
 | `--check` | With `--testing`: the non-interactive CI audit of the testing declaration, ending in a `clean` or `drift` verdict |
 | `--sweep-e2e on\|off` | Set whether every gate `e2e` suite joins the `/work` Step 4f sweep, without re-running selection |
 | `--sweep-scope all\|touched` | Set whether the `/work` Step 4f sweep runs every gate suite or only those whose files changed, without re-running selection |
 | `--ac-scope paired\|default` | Set whether `/work`'s per-AC test run uses the built-in paired selector on every suite whose harness supports pairing, without re-running selection |
+| `--sweep-select recommended\|default` | Set or remove the sweep selector each suite's harness recommends on every declared suite, without re-running selection |
 | `--register-proj` | Register a companion repository or board. Runs only the companion step |
 | `--deregister-proj <owner/name>` | Remove a companion registration; asks for `<owner/name>` when it is omitted. Runs only the companion step |
 | `--list-proj` | List registered companions with their capability flags. Runs only the companion step |
@@ -26,10 +27,11 @@ Shows the charter summary if one exists, starts creation if missing.
 **`--help` takes precedence over every other argument and performs no action:** run `node .claude/scripts/shared/command-help.js charter`, report its output, and STOP.
 **Combinations — stated here once; every other section defers to this list (#3651).** `/charter` has no argument parser: a combination this list leaves unstated is undefined behavior.
 - **`--update`, `--refresh` and `--testing` are mutually exclusive.** Two of them together are rejected with a message naming the three valid forms — `/charter --update`, `/charter --refresh`, `/charter --testing` — and nothing runs.
-- **`--dry-run` applies to `--refresh`, to `--testing` and to either sweep setter**, and to `--ac-scope`, and is rejected anywhere else with a message naming those forms: `/charter --refresh --dry-run`, `/charter --testing --dry-run`, `/charter --sweep-e2e on|off --dry-run`, `/charter --sweep-scope all|touched --dry-run`, `/charter --ac-scope paired|default --dry-run`.
+- **`--dry-run` applies to `--refresh`, to `--testing` and to either sweep setter**, and to `--ac-scope` and `--sweep-select`, and is rejected anywhere else with a message naming those forms: `/charter --refresh --dry-run`, `/charter --testing --dry-run`, `/charter --sweep-e2e on|off --dry-run`, `/charter --sweep-scope all|touched --dry-run`, `/charter --ac-scope paired|default --dry-run`, `/charter --sweep-select recommended|default --dry-run`.
 - **`--sweep-e2e` and `--sweep-scope` may be given together**, and both are applied; **neither combines with `--check`**.
 - **Standalone forms and their aliases.** `/charter --testing --check` runs the CI audit; `--testing --dry-run --check` is an accepted alias. `/charter --sweep-e2e on|off` and `/charter --sweep-scope all|touched` stand without `--testing`, and neither runs harness selection; the `--testing`-prefixed forms are accepted aliases. `/charter --register-proj`, `/charter --deregister-proj <owner/name>` and `/charter --list-proj` run only the companion step (`/charter --update` Step 5), never the `--update` section menu; the `--update`-prefixed forms are accepted aliases and behave identically. `--deregister-proj` takes its value on the command line and asks for `<owner/name>` when it is omitted.
 - **`/charter --ac-scope paired|default` stands alone**: it runs no harness selection and combines with no flag but `--dry-run`.
+- **`/charter --sweep-select recommended|default` stands alone**: it runs no harness selection and combines with no flag but `--dry-run`.
 - **Any other token is an unrecognized argument** and is reported as one — a bare `update` or `refresh` included.
 ## Usage
 | Command | Description |
@@ -44,6 +46,7 @@ Shows the charter summary if one exists, starts creation if missing.
 | `/charter --sweep-e2e on` · `--sweep-e2e off` | Set whether every `e2e` suite joins the `/work` Step 4f sweep |
 | `/charter --sweep-scope all` · `--sweep-scope touched` | Set whether the Step 4f sweep runs every gate suite or only touched ones |
 | `/charter --ac-scope paired` · `--ac-scope default` | Set whether `/work`'s per-AC run uses the paired selector |
+| `/charter --sweep-select recommended` · `--sweep-select default` | Set or remove the recommended sweep selector, without re-running selection |
 | `/charter --register-proj` · `--deregister-proj <owner/name>` · `--list-proj` | Register, remove (asks for `<owner/name>` when omitted) or list companions |
 ## Execution Instructions
 **REQUIRED:** Before executing:
@@ -225,16 +228,31 @@ Capture the command for `script` and `golden`, then **offer to persist** the har
 - **A value-setter, not a toggle.** Running it twice gives the same config.
 - **A missing or unrecognized value is rejected**, with a message naming the valid form, `/charter --ac-scope paired|default`.
 - **With `--dry-run`**, report the suites that would change and **write nothing**.
-#### Jest Sweep Selector (#4181)
-**After a suite whose harness is Jest is selected, OFFER the shipped Jest selector as its `sweepSelect`.** The trigger is the merged-registry entry's `name: "Jest"` — the `js-jest` and `ts-jest` unit harnesses — or a locally declared harness whose `full` command runs Jest. **Any other runner is offered nothing**: its related-test mechanism is not verified, and its suite is written with no `sweepSelect` key. **A suite that already declares a `sweepSelect` is never offered the selector and its own is never replaced.** **A suite that declares a `cwd` other than the project root is not offered it either:** there the selector's path and the project-root-relative `{files}` do not resolve, so it would always fall back to the full suite; say so for such a suite. Asked once per Jest suite, in the selection loop (and at `/charter --refresh`'s selection of a newly-gained pair), via `AskUserQuestion`:
+#### Sweep Selector Offer (#4181, #4665)
+**After a suite whose harness recommends a sweep selector is selected, OFFER that selector as its `sweepSelect`.** The trigger is the merged-registry entry carrying `sweepSelect` — never the harness's name. Read it with `harness-registry.js`, which `/charter --sweep-select` also uses:
+```javascript
+const { loadSweepRecommendations } = require('./.claude/scripts/shared/lib/harness-registry.js');
+loadSweepRecommendations(process.cwd()); // { "<harness id>": { sweepSelect, sweepSelectLimits, source } }
+```
+The shipped `js-jest` and `ts-jest` unit entries carry the Jest selector. **A harness the result does not name is offered nothing**, and its suite is written with no `sweepSelect` key. One exception, applied by the helper (`source: "jest-full"`): a locally declared harness that carries no `sweepSelect` and whose `full` command runs Jest is offered the Jest selector. **A suite that already declares a `sweepSelect` is never offered a selector and its own is never replaced.** **A suite that declares a `cwd` other than the project root is not offered one either:** the sweep runs the selector in that `cwd`, where the selector's path and the project-root-relative `{files}` do not resolve, so it would always fall back to the full suite; say so for such a suite. Asked once per suite, in the selection loop (and at `/charter --refresh`'s selection of a newly-gained pair), via `AskUserQuestion`:
 | Option | Written as |
 |---|---|
-| **Select related tests for the sweep** | `sweepSelect: "node .claude/scripts/shared/select-related-tests.js --files {files}"` |
+| **Select related tests for the sweep** | the recommended command as `sweepSelect` — for Jest, `sweepSelect: "node .claude/scripts/shared/select-related-tests.js --files {files}"` |
 | **Keep the full suite** | no `sweepSelect` key |
-**The question states, in its text:** the `/work` Step 4f sweep and the merge-back Tier 1 then run only the Jest tests related to the changed files (`jest --listTests --findRelatedTests`), and so does the per-AC run unless the suite takes the paired selector above; a change to a `package.json`, a lockfile or a Jest or Babel config file, a deleted file, a Jest failure or Jest not found runs the full suite and names why; a test reading a changed file with `fs` is not related to it by Jest's import graph, so a project whose tests read fixtures that way keeps the full suite or writes its own selector to the `{mode, tests}` contract (`{frameworkPath}/Reference/work-execution.md` Step 4f).
+**The question states, in its text:** the `/work` Step 4f sweep and the merge-back Tier 1 then run only the tests the selector relates to the changed files (the Jest selector asks `jest --listTests --findRelatedTests`), and so does the per-AC run unless the suite takes the paired selector above; when the full suite runs anyway, by whose selector it is — **for the shipped Jest selector** (`select-related-tests.js`), a change to a `package.json`, a lockfile or a Jest or Babel config file, a deleted file, a Jest failure or Jest not found runs the full suite and names why; **for any other selector** (one a local registry entry carries), the sweep falls back to the full suite when the selector cannot be run, exits non-zero, prints output it cannot read or answers `full`, and which changes make it answer `full` is that selector's own, so no lockfile, config or deleted-file fallback is promised; then the entry's `sweepSelectLimits`, verbatim (an entry declaring none, which only a local one can, is offered with no limit sentence, and the question says none is declared); and that a project whose tests fall under that limit keeps the full suite or writes its own selector to the `{mode, tests}` contract (`{frameworkPath}/Reference/work-execution.md` Step 4f).
 **An offer, never a silent write.** A decline writes nothing and is not re-asked in the same run. On acceptance, a suite with no `scoped.command` — the registry's `path`-mode shape — also gets `scoped.command` set to the verified by-path form `.claude/scripts/shared/lib/test-runner.js` `verifiedFileForm(full)` returns (for `npx jest`: `npx jest --coverage=false --runTestsByPath {files}`), since the sweep carries the selected tests in that command. Never append `{files}` to `full`: Jest reads a trailing argument as a regex, so a test path holding a regex metacharacter never runs. A suite whose `full` matches no verified form gets the `sweepSelect` but no `scoped.command` is written; the offer says the sweep, finding no verified form, runs that suite in full until it declares one. Writes go through `framework-config.js`.
+**`/charter --sweep-select recommended|default` sets the sweep selector without re-running selection.** It calls `framework-config.js` `setSweepSelect()`, which writes through `updateKey` and validates against the schema — never a raw file write:
+```javascript
+const { setSweepSelect } = require('./.claude/scripts/shared/lib/framework-config.js');
+setSweepSelect(process.cwd(), '<value>', { dryRun: false }); // { ok: false, error } → report error, STOP
+```
+- **`recommended` sets the recommended selector on every suite whose harness carries one and which declares none** (the local Jest exception included), and gives such a suite with no `scoped.command` the verified by-path form, as on acceptance. Each suite left unchanged is named with its reason: `ownSelector` (its own selector is kept), `nonRootCwd`, `manualOnly`, `noRecommendation`; `unchanged` already carries the recommendation.
+- **`default` removes a `sweepSelect` only where it equals the harness's recommended command**; a project's own selector is never touched and is named in `ownSelector`. `scoped.command` is left in place: the per-AC paired selector also uses it.
+- **Report each suite by id** as changed, or unchanged with that reason, and relay every `warnings` entry and every `limits` entry with its suite ids — no question is asked, so the report is where each affected runner's limits are stated.
+- **A missing or unrecognized value is rejected**, with a message naming the valid form, `/charter --sweep-select recommended|default`.
+- **With `--dry-run`**, pass `dryRun: true`, report the suites that would change and **write nothing**.
 #### Jest Temp Root (#4224)
-**After a suite whose harness is Jest is selected, OFFER to wire the shipped per-run temp root into the project's Jest config** — same trigger as the Jest Sweep Selector, asked **once per project** (the config is the project's), in the selection loop and at `/charter --refresh`'s selection of a newly-gained pair, via `AskUserQuestion`. A Jest suite with a non-root `cwd` does not count toward the trigger.
+**After a suite whose harness is Jest is selected, OFFER to wire the shipped per-run temp root into the project's Jest config** — the trigger is the merged-registry entry's `name: "Jest"` (the `js-jest` and `ts-jest` unit harnesses) or a locally declared harness whose `full` command runs Jest, asked **once per project** (the config is the project's), in the selection loop and at `/charter --refresh`'s selection of a newly-gained pair, via `AskUserQuestion`. A Jest suite with a non-root `cwd` does not count toward the trigger.
 | Option | Effect |
 |---|---|
 | **Give each Jest run its own temp directory** | `node .claude/scripts/shared/jest-temp-root.js --wire` |

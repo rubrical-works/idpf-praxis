@@ -97,6 +97,12 @@ A feature like "Add order cancellation with refund" touches order-service, payme
 
 **Impact:** Low. IDPF already handles this through per-story TDD, declared file scopes and a review of each story before it merges back. It's more complex than single-service work, but the framework's existing structure supports it.
 
+### Test Sweep Selection for Package Suites
+
+Before an issue moves to review, `/work` runs the project's test suites in full unless a suite declares a sweep selector that narrows the run to the tests related to the changed files. A suite that declares a `cwd` other than the project root (a monorepo package or a workspace project) is offered no shipped sweep selector, whatever the runner, because the sweep runs the selector in that `cwd`, where the selector's path and the project-root-relative changed files do not resolve. Such a suite runs in full at the sweep unless it declares its own selector.
+
+**Impact:** Low-Medium. Nothing is missed, but the sweep costs more as packages grow. A project that needs the narrowing writes a selector for the package (`Reference/work-execution.md`, Step 4f).
+
 ---
 
 ## Revised Fit Assessment

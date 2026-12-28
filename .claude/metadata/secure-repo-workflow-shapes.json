@@ -1,0 +1,370 @@
+{
+  "$schema": "./secure-repo-workflow-shapes-schema.json",
+  "version": 1,
+  "checks": {
+    "workflow-pull-request-target-checkout": {
+      "safe": [
+        {
+          "id": "checkout-default-ref",
+          "statement": "An `actions/checkout` step sets no `ref` and no `repository`, and no `with` value holds an `env` expression.",
+          "action": "actions/checkout",
+          "absentInputs": ["ref", "repository"]
+        },
+        {
+          "id": "labeler-no-head-value",
+          "statement": "An `actions/labeler` step has no `with` value that names the pull request head or holds an `env` expression.",
+          "action": "actions/labeler",
+          "noHeadValue": true
+        },
+        {
+          "id": "first-interaction-no-head-value",
+          "statement": "An `actions/first-interaction` step has no `with` value that names the pull request head or holds an `env` expression.",
+          "action": "actions/first-interaction",
+          "noHeadValue": true
+        },
+        {
+          "id": "add-to-project-no-head-value",
+          "statement": "An `actions/add-to-project` step has no `with` value that names the pull request head or holds an `env` expression.",
+          "action": "actions/add-to-project",
+          "noHeadValue": true
+        }
+      ],
+      "unsafe": [
+        {
+          "id": "checkout-head-ref",
+          "statement": "An `actions/checkout` step sets `ref` to an expression that names the pull request head.",
+          "action": "actions/checkout",
+          "headInput": "ref"
+        }
+      ]
+    },
+    "workflow-run-checkout": {
+      "safe": [
+        {
+          "id": "workflow-run-checkout-default-ref",
+          "statement": "An `actions/checkout` step sets no `ref` and no `repository`, and no `with` value holds an `env` expression.",
+          "action": "actions/checkout",
+          "absentInputs": ["ref", "repository"]
+        },
+        {
+          "id": "workflow-run-labeler-no-triggering-head",
+          "statement": "An `actions/labeler` step, which downloads no artifact, has no `with` value that names the triggering head or holds an `env` expression.",
+          "action": "actions/labeler",
+          "noTriggeringHeadValue": true
+        },
+        {
+          "id": "workflow-run-first-interaction-no-triggering-head",
+          "statement": "An `actions/first-interaction` step, which downloads no artifact, has no `with` value that names the triggering head or holds an `env` expression.",
+          "action": "actions/first-interaction",
+          "noTriggeringHeadValue": true
+        },
+        {
+          "id": "workflow-run-add-to-project-no-triggering-head",
+          "statement": "An `actions/add-to-project` step, which downloads no artifact, has no `with` value that names the triggering head or holds an `env` expression.",
+          "action": "actions/add-to-project",
+          "noTriggeringHeadValue": true
+        }
+      ],
+      "unsafe": [
+        {
+          "id": "workflow-run-checkout-triggering-ref",
+          "statement": "An `actions/checkout` step sets `ref` to an expression that names `github.event.workflow_run.head_sha`, `head_branch` or `head_repository`.",
+          "action": "actions/checkout",
+          "triggeringHeadInput": "ref"
+        },
+        {
+          "id": "workflow-run-checkout-triggering-repository",
+          "statement": "An `actions/checkout` step sets `repository` to an expression that names `github.event.workflow_run.head_sha`, `head_branch` or `head_repository`.",
+          "action": "actions/checkout",
+          "triggeringHeadInput": "repository"
+        }
+      ]
+    },
+    "workflow-script-injection": {
+      "safe": [
+        {
+          "id": "context-secrets",
+          "statement": "An expression in a `run:` script is one secret, `secrets.NAME`, and nothing else.",
+          "context": "secrets.*"
+        },
+        {
+          "id": "context-vars",
+          "statement": "An expression in a `run:` script is one variable, `vars.NAME`, and nothing else.",
+          "context": "vars.*"
+        },
+        {
+          "id": "context-github-sha",
+          "statement": "An expression in a `run:` script is `github.sha` and nothing else.",
+          "context": "github.sha"
+        },
+        {
+          "id": "context-github-run-id",
+          "statement": "An expression in a `run:` script is `github.run_id` and nothing else.",
+          "context": "github.run_id"
+        },
+        {
+          "id": "context-github-run-number",
+          "statement": "An expression in a `run:` script is `github.run_number` and nothing else.",
+          "context": "github.run_number"
+        },
+        {
+          "id": "context-github-run-attempt",
+          "statement": "An expression in a `run:` script is `github.run_attempt` and nothing else.",
+          "context": "github.run_attempt"
+        },
+        {
+          "id": "context-github-repository-id",
+          "statement": "An expression in a `run:` script is `github.repository_id` and nothing else.",
+          "context": "github.repository_id"
+        },
+        {
+          "id": "context-github-repository",
+          "statement": "An expression in a `run:` script is `github.repository` and nothing else.",
+          "context": "github.repository"
+        },
+        {
+          "id": "context-github-repository-owner",
+          "statement": "An expression in a `run:` script is `github.repository_owner` and nothing else.",
+          "context": "github.repository_owner"
+        },
+        {
+          "id": "context-github-event-name",
+          "statement": "An expression in a `run:` script is `github.event_name` and nothing else.",
+          "context": "github.event_name"
+        },
+        {
+          "id": "context-github-job",
+          "statement": "An expression in a `run:` script is `github.job` and nothing else.",
+          "context": "github.job"
+        },
+        {
+          "id": "context-github-workspace",
+          "statement": "An expression in a `run:` script is `github.workspace` and nothing else.",
+          "context": "github.workspace"
+        },
+        {
+          "id": "context-github-server-url",
+          "statement": "An expression in a `run:` script is `github.server_url` and nothing else.",
+          "context": "github.server_url"
+        },
+        {
+          "id": "context-github-api-url",
+          "statement": "An expression in a `run:` script is `github.api_url` and nothing else.",
+          "context": "github.api_url"
+        },
+        {
+          "id": "context-github-graphql-url",
+          "statement": "An expression in a `run:` script is `github.graphql_url` and nothing else.",
+          "context": "github.graphql_url"
+        },
+        {
+          "id": "context-github-token",
+          "statement": "An expression in a `run:` script is `github.token` and nothing else.",
+          "context": "github.token"
+        },
+        {
+          "id": "context-github-event-number",
+          "statement": "An expression in a `run:` script is `github.event.number` and nothing else.",
+          "context": "github.event.number"
+        },
+        {
+          "id": "context-github-event-pull-request-number",
+          "statement": "An expression in a `run:` script is `github.event.pull_request.number` and nothing else.",
+          "context": "github.event.pull_request.number"
+        },
+        {
+          "id": "context-github-event-issue-number",
+          "statement": "An expression in a `run:` script is `github.event.issue.number` and nothing else.",
+          "context": "github.event.issue.number"
+        },
+        {
+          "id": "context-runner-os",
+          "statement": "An expression in a `run:` script is `runner.os` and nothing else.",
+          "context": "runner.os"
+        },
+        {
+          "id": "context-runner-arch",
+          "statement": "An expression in a `run:` script is `runner.arch` and nothing else.",
+          "context": "runner.arch"
+        },
+        {
+          "id": "context-runner-temp",
+          "statement": "An expression in a `run:` script is `runner.temp` and nothing else.",
+          "context": "runner.temp"
+        },
+        {
+          "id": "context-runner-tool-cache",
+          "statement": "An expression in a `run:` script is `runner.tool_cache` and nothing else.",
+          "context": "runner.tool_cache"
+        }
+      ],
+      "unsafe": [
+        {
+          "id": "untrusted-github-head-ref",
+          "statement": "An expression in a `run:` script inserts `github.head_ref`.",
+          "context": "github.head_ref"
+        },
+        {
+          "id": "untrusted-github-event-ref",
+          "statement": "An expression in a `run:` script inserts `github.event.ref`.",
+          "context": "github.event.ref"
+        },
+        {
+          "id": "untrusted-github",
+          "statement": "An expression in a `run:` script inserts the whole `github` object, as `toJSON` does.",
+          "context": "github"
+        },
+        {
+          "id": "untrusted-github-event",
+          "statement": "An expression in a `run:` script inserts the whole `github.event` object, as `toJSON` does.",
+          "context": "github.event"
+        },
+        {
+          "id": "untrusted-github-event-issue",
+          "statement": "An expression in a `run:` script inserts the whole `github.event.issue` object, as `toJSON` does.",
+          "context": "github.event.issue"
+        },
+        {
+          "id": "untrusted-github-event-pull-request",
+          "statement": "An expression in a `run:` script inserts the whole `github.event.pull_request` object, as `toJSON` does.",
+          "context": "github.event.pull_request"
+        },
+        {
+          "id": "untrusted-github-event-pull-request-head",
+          "statement": "An expression in a `run:` script inserts the whole `github.event.pull_request.head` object, as `toJSON` does.",
+          "context": "github.event.pull_request.head"
+        },
+        {
+          "id": "untrusted-github-event-pull-request-head-repo",
+          "statement": "An expression in a `run:` script inserts the whole `github.event.pull_request.head.repo` object, as `toJSON` does.",
+          "context": "github.event.pull_request.head.repo"
+        },
+        {
+          "id": "untrusted-github-event-comment",
+          "statement": "An expression in a `run:` script inserts the whole `github.event.comment` object, as `toJSON` does.",
+          "context": "github.event.comment"
+        },
+        {
+          "id": "untrusted-github-event-review",
+          "statement": "An expression in a `run:` script inserts the whole `github.event.review` object, as `toJSON` does.",
+          "context": "github.event.review"
+        },
+        {
+          "id": "untrusted-github-event-review-comment",
+          "statement": "An expression in a `run:` script inserts the whole `github.event.review_comment` object, as `toJSON` does.",
+          "context": "github.event.review_comment"
+        },
+        {
+          "id": "untrusted-github-event-discussion",
+          "statement": "An expression in a `run:` script inserts the whole `github.event.discussion` object, as `toJSON` does.",
+          "context": "github.event.discussion"
+        },
+        {
+          "id": "untrusted-github-event-head-commit",
+          "statement": "An expression in a `run:` script inserts the whole `github.event.head_commit` object, as `toJSON` does.",
+          "context": "github.event.head_commit"
+        },
+        {
+          "id": "untrusted-github-event-commits",
+          "statement": "An expression in a `run:` script inserts the whole `github.event.commits` object, as `toJSON` does.",
+          "context": "github.event.commits"
+        },
+        {
+          "id": "untrusted-github-event-pages",
+          "statement": "An expression in a `run:` script inserts the whole `github.event.pages` object, as `toJSON` does.",
+          "context": "github.event.pages"
+        },
+        {
+          "id": "untrusted-github-event-workflow-run",
+          "statement": "An expression in a `run:` script inserts the whole `github.event.workflow_run` object, as `toJSON` does.",
+          "context": "github.event.workflow_run"
+        },
+        {
+          "id": "untrusted-github-event-workflow-run-head-commit",
+          "statement": "An expression in a `run:` script inserts the whole `github.event.workflow_run.head_commit` object, as `toJSON` does.",
+          "context": "github.event.workflow_run.head_commit"
+        },
+        {
+          "id": "untrusted-github-event-workflow-run-head-repository",
+          "statement": "An expression in a `run:` script inserts the whole `github.event.workflow_run.head_repository` object, as `toJSON` does.",
+          "context": "github.event.workflow_run.head_repository"
+        },
+        {
+          "id": "untrusted-field-title",
+          "statement": "An expression in a `run:` script inserts an event value whose path ends in `.title`.",
+          "eventField": "title"
+        },
+        {
+          "id": "untrusted-field-display-title",
+          "statement": "An expression in a `run:` script inserts an event value whose path ends in `.display_title`.",
+          "eventField": "display_title"
+        },
+        {
+          "id": "untrusted-field-body",
+          "statement": "An expression in a `run:` script inserts an event value whose path ends in `.body`.",
+          "eventField": "body"
+        },
+        {
+          "id": "untrusted-field-message",
+          "statement": "An expression in a `run:` script inserts an event value whose path ends in `.message`.",
+          "eventField": "message"
+        },
+        {
+          "id": "untrusted-field-page-name",
+          "statement": "An expression in a `run:` script inserts an event value whose path ends in `.page_name`.",
+          "eventField": "page_name"
+        },
+        {
+          "id": "untrusted-field-default-branch",
+          "statement": "An expression in a `run:` script inserts an event value whose path ends in `.default_branch`.",
+          "eventField": "default_branch"
+        },
+        {
+          "id": "untrusted-field-head-branch",
+          "statement": "An expression in a `run:` script inserts an event value whose path ends in `.head_branch`.",
+          "eventField": "head_branch"
+        },
+        {
+          "id": "untrusted-field-head-ref",
+          "statement": "An expression in a `run:` script inserts an event value whose path ends in `.head.ref`.",
+          "eventField": "head.ref"
+        },
+        {
+          "id": "untrusted-field-head-label",
+          "statement": "An expression in a `run:` script inserts an event value whose path ends in `.head.label`.",
+          "eventField": "head.label"
+        },
+        {
+          "id": "untrusted-field-head-repo-description",
+          "statement": "An expression in a `run:` script inserts an event value whose path ends in `.head.repo.description`.",
+          "eventField": "head.repo.description"
+        },
+        {
+          "id": "untrusted-field-head-repo-homepage",
+          "statement": "An expression in a `run:` script inserts an event value whose path ends in `.head.repo.homepage`.",
+          "eventField": "head.repo.homepage"
+        },
+        {
+          "id": "untrusted-field-author-name",
+          "statement": "An expression in a `run:` script inserts an event value whose path ends in `.author.name`.",
+          "eventField": "author.name"
+        },
+        {
+          "id": "untrusted-field-author-email",
+          "statement": "An expression in a `run:` script inserts an event value whose path ends in `.author.email`.",
+          "eventField": "author.email"
+        },
+        {
+          "id": "untrusted-field-committer-name",
+          "statement": "An expression in a `run:` script inserts an event value whose path ends in `.committer.name`.",
+          "eventField": "committer.name"
+        },
+        {
+          "id": "untrusted-field-committer-email",
+          "statement": "An expression in a `run:` script inserts an event value whose path ends in `.committer.email`.",
+          "eventField": "committer.email"
+        }
+      ]
+    }
+  }
+}

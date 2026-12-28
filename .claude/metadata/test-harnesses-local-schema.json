@@ -73,6 +73,14 @@
         "scopedSelect": {
           "type": "string",
           "description": "The recommended per-AC selector, as in the shipped schema (#4164, #4226). OPEN string, unlike the shipped schema's const \"paired\": a local value beyond it is preserved and surfaced."
+        },
+        "sweepSelect": {
+          "type": "string",
+          "description": "The recommended sweep selector command, as in the shipped schema (#4665), with `{files}` as in a suite's own `sweepSelect`."
+        },
+        "sweepSelectLimits": {
+          "type": "string",
+          "description": "One sentence stating what the `sweepSelect` selector does not see, as in the shipped schema (#4665). Optional here: an entry without it is offered with no limit sentence."
         }
       }
     }

@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.132.0
+ * @framework-script 0.133.0
  *
  * Shared machine probe: CPU cores and free memory (#4523).
  *

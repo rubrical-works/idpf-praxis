@@ -1,6 +1,6 @@
 # Concurrent Work Within One Epic
 
-**Version:** v0.132.0
+**Version:** v0.133.0
 **Topic:** How `/work` runs several sub-issues of one epic or branch tracker at the same time without giving up the gates, the attribution or the audit trail an issue worked alone leaves behind.
 
 ---
@@ -38,7 +38,7 @@ Step 2c shows four inputs together before anything runs: the graph order the run
 
 ## The Cap
 
-The run's agent count bounds **agents of any kind** running at once. It is sized once, when the run starts, and never changes mid-run: `--agents N` is used as typed, held within 1–8; without it, the count comes from this machine — its CPU cores and free memory, less one per other live Claude Code session, held within 1–8, or 3 when CPU and memory cannot be read. At most N members run at once, and `--agents 1` works them one at a time, each still through an agent; a member's reviewer takes the slot its implementer freed; a fix cycle re-spawns the implementer into the same slot. The same number caps unit-test concurrency, because each member runs its scoped suites inside its own worktree — N members, N test runs.
+The run's agent count bounds **agents of any kind** running at once. It is sized once, when the run starts, and never changes mid-run: `--agents N` is used as typed, held within 1–8; without it, the count comes from this machine — its CPU cores and free memory, less the agent cap of each other live Claude Code session running `/work`, held within 1–8, or 3 when CPU and memory cannot be read; a session running no `/work` costs nothing, and one whose run record cannot be read counts as one. At most N members run at once, and `--agents 1` works them one at a time, each still through an agent; a member's reviewer takes the slot its implementer freed; a fix cycle re-spawns the implementer into the same slot. The same number caps unit-test concurrency, because each member runs its scoped suites inside its own worktree — N members, N test runs.
 
 ---
 
@@ -46,7 +46,7 @@ The run's agent count bounds **agents of any kind** running at once. It is sized
 
 The parent session keeps every per-issue guarantee of sequential `/work`: the Review-State Gate and Pre-Work Status Gate per member, peer announcement events 1 and 2 per member, Steps 4–4f, merge-back, the `in_review` move and the STOP. A member agent — an `idpf-implementer` — spawned with `isolation: "worktree"` and an inline brief (the issue's description, its proposed solution or fix, its declared scope, its acceptance criteria and the TDD checklist — a section the issue lacks is named as not found rather than omitted; the commit contract and the result format come from the `idpf-implementer` definition), owns exactly one thing: the TDD cycle, committing per acceptance criterion as `Refs #N`. It does not push, merge, move the issue or announce — a mutating `gh` or `gh pmu` command is refused inside an implementer run, whether it types the command or a script it runs spawns it, and the merge comment names each refused command. Before it returns, the member runs the same test selection Tier 1 will run on its branch, and it must pass; it also checks its own diff against the reviewer's criteria, which makes the independent review cheaper but does not replace it. A member whose acceptance criterion needs a file outside its declared scope returns early, before committing that file, with a scope request: the parent adds an ordinary path to the member's scope and re-spawns it, while an always-protected path goes to you, because only you can add it to `**Files to modify:**`. Its result file is checked before its merge-back, and a result that fails the check holds that member's merge-back and nothing else. When the `idpf-implementer` type is not available in the session, the member runs as a `general-purpose` agent told to read that definition first, and the fallback is reported once for the run.
 
-The `idpf-*` agents run on their own default model and effort rather than the session's. A project changes one with `agents.<name>` (`model`, `effort`) in `framework-config.json`, never by editing the hub's definitions, and each spawn's description ends with the pair in use, such as `(sonnet, high)`.
+The `idpf-*` agents run on their own default model and effort rather than the session's. A project changes one with `agents.<name>` (`model`, `effort`) in `framework-config.json`, never by editing the definitions in `.claude/agents/idpf/`, which an upgrade replaces, and each spawn's description ends with the pair in use, such as `(sonnet, high)`.
 
 Before each `in_review` move the parent checks the member's review state once more: a member whose reviewed content changed during the run is reviewed again, and a review that leaves findings halts the run.
 

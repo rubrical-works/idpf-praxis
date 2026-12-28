@@ -57,6 +57,7 @@
             "items": { "type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$" },
             "uniqueItems": true
           },
+          "filedOverSites": { "type": "boolean", "description": "Whether a bug the review gate files for a finding on this criterion is scoped over the finding's `sites`, not its anchor alone (#4705); for a finding with no `sites` field, over the sites the evidence parser reads in its evidence (#4716)." },
           "reason": { "type": "string", "minLength": 1 }
         }
       }

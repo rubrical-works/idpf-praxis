@@ -84,6 +84,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["id", "role", "name", "kind", "full", "scoped"],
+      "dependentRequired": { "sweepSelect": ["sweepSelectLimits"] },
       "properties": {
         "requires": {
           "type": "array",
@@ -122,6 +123,16 @@
         "scopedSelect": {
           "const": "paired",
           "description": "The RECOMMENDED per-AC selector when harness selection writes a suite from this harness (#4164): test-runner.js's built-in `paired` selector, which runs the test files the coverage audit's stem pairing gives each changed source. Never written onto a suite without asking: `/charter --testing` offers it and writes `scopedSelect: \"paired\"` only when the user accepts, and `/charter --ac-scope paired` sets it on existing suites from a harness carrying it. Carried only by unit harnesses whose runner takes test file paths, in a language `test-coverage-conventions.json` pairs; absent means the harness recommends no per-AC selector."
+        },
+        "sweepSelect": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The RECOMMENDED sweep selector command for a suite written from this harness (#4665), with `{files}` as in a suite's own `sweepSelect`. Never written onto a suite without asking: `/charter` offers it and writes it only when the user accepts, and `/charter --sweep-select recommended` sets it on existing suites from a harness carrying it. Carried only by harnesses whose shipped selector answers the `{mode, tests}` contract; absent means the harness recommends no sweep selector."
+        },
+        "sweepSelectLimits": {
+          "type": "string",
+          "minLength": 1,
+          "description": "One sentence stating what the `sweepSelect` selector does not see (#4665): the limit text `/charter` states when it offers the selector, and reports when `--sweep-select recommended` sets it. Required wherever a shipped entry carries `sweepSelect`."
         },
         "scoped": {
           "type": "object",

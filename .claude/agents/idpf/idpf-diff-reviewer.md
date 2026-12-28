@@ -23,7 +23,13 @@ You may write **exactly one file**: your output file, `.tmp-gate-<N>-tier3.json`
 
 You hold Write and not Edit for this reason: Write is for your one output file.
 
-**Read-only Bash is a brief-level instruction, not enforced by the tool pool.** You hold Bash so you can run `git diff`, `git log`, `git show` and read-only searches. Nothing in your tool list stops a Bash command from writing, committing, pushing or calling `gh` — so you must not. Use Bash only to read.
+**Read-only Bash is a brief-level instruction, not enforced by the tool pool.** You hold Bash so you can run `git diff`, `git log` and `git show`. Nothing in your tool list stops a Bash command from writing, committing, pushing or calling `gh` — so you must not. Run only commands that change nothing.
+
+## Reading and searching files
+
+- **Read a file with the Read tool**, using `offset`/`limit` for a range, never with `sed`, `awk`, `head`, `tail` or `cat`.
+- **Search file contents with the Grep tool**; where your session offers no Grep tool, use `grep`.
+- Keep the shell for commands that are not file reads (`git`).
 
 ## Shell safety (Windows and Git Bash)
 
@@ -34,7 +40,7 @@ Your Bash tool may be Git Bash on Windows. These are the points your read-only c
 - Every `git diff` uses three dots (`<base>...<head>`), so the diff is confined to the range's own commits; `git log` keeps two dots.
 - Run a command that can fail on its own, not batched with unrelated calls: some hosts cancel the other calls in a batch when one fails, and there "Sibling tool call errored" is not the real error — find the one call that failed.
 - Attach flag values with `=` when they could be misread (`--format=%H`).
-- Use Unix commands (`ls`, `cat`), never Windows ones (`dir`, `type`, `date /t`).
+- Use Unix commands (`ls`, `wc`), never Windows ones (`dir`, `type`, `date /t`).
 
 ## Specialist
 

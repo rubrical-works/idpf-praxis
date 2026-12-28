@@ -10,7 +10,7 @@
     "typescript": {
       "unit": [
         { "id": "ts-vitest", "role": "unit", "name": "Vitest", "kind": "framework", "full": "npx vitest run", "scoped": { "mode": "path" }, "scopedSelect": "paired" },
-        { "id": "ts-jest", "role": "unit", "name": "Jest", "kind": "framework", "full": "npx jest", "scoped": { "mode": "path" }, "scopedSelect": "paired" },
+        { "id": "ts-jest", "role": "unit", "name": "Jest", "kind": "framework", "full": "npx jest", "scoped": { "mode": "path" }, "scopedSelect": "paired", "sweepSelect": "node .claude/scripts/shared/select-related-tests.js --files {files}", "sweepSelectLimits": "A test that reads a changed file with `fs` instead of importing it is not related to it by Jest's import graph, so it is not selected." },
         { "id": "ts-node-test", "role": "unit", "name": "node --test", "kind": "framework", "full": "node --test", "scoped": { "mode": "path" }, "scopedSelect": "paired" }
       ],
       "e2e": [
@@ -28,7 +28,7 @@
     "javascript": {
       "unit": [
         { "id": "js-vitest", "role": "unit", "name": "Vitest", "kind": "framework", "full": "npx vitest run", "scoped": { "mode": "path" }, "scopedSelect": "paired" },
-        { "id": "js-jest", "role": "unit", "name": "Jest", "kind": "framework", "full": "npx jest", "scoped": { "mode": "path" }, "scopedSelect": "paired" },
+        { "id": "js-jest", "role": "unit", "name": "Jest", "kind": "framework", "full": "npx jest", "scoped": { "mode": "path" }, "scopedSelect": "paired", "sweepSelect": "node .claude/scripts/shared/select-related-tests.js --files {files}", "sweepSelectLimits": "A test that reads a changed file with `fs` instead of importing it is not related to it by Jest's import graph, so it is not selected." },
         { "id": "js-node-test", "role": "unit", "name": "node --test", "kind": "framework", "full": "node --test", "scoped": { "mode": "path" }, "scopedSelect": "paired" }
       ],
       "e2e": [

@@ -1,6 +1,6 @@
 {
   "$schema": "./imported-skills-schema.json",
-  "lastUpdated": "2026-12-15T00:12:59.965Z",
+  "lastUpdated": "2026-12-27T04:05:14.918Z",
   "count": 18,
   "skills": [
     "ci-cd-pipeline-design",
@@ -24,23 +24,23 @@
   ],
   "shas": {
     "tdd-process": "74f8721aed034c82128287e45cff001d32e577f6",
-    "ci-cd-pipeline-design": "4a15e9e5702b44df622fdd382e0ae77d92e68eb8",
+    "ci-cd-pipeline-design": "c18da30bc2a5ab5cc24fe162617ef33798644901",
     "command-spec-audit": "a16f53b646666049d13909f793939f026a9108b6",
-    "common-errors": "3a263942ae2c612b691a0bb70d48d4f901f6a226",
+    "common-errors": "87b672d1ef6b329834e5caf12b7dd58791c10c68",
     "drawio-generation": "512d68faa7460caac5a4eacd9bfc0b9c64c6ad82",
     "electron-development": "63865ae96fa2ac1659dddd94128cdb2593f1155a",
-    "error-handling-patterns": "f814fe9502dd9df523f824e2ac846c70415c4371",
-    "test-writing-patterns": "a6e2bfbf8d98c1e7768fe065f2f776e26d1ceeb0",
+    "error-handling-patterns": "366f3ebbe17f9217ea0214b45da61ede6dbf82ce",
+    "test-writing-patterns": "05d40b6583c3745d9f48146ccf3024df484bfdcf",
     "tdd-failure-recovery": "e5234958aa2c0b24b7c85ea2459befb6daddf25a",
     "tdd-green-phase": "2b690316f7f99a64f3dde0a14d38d488ea1f87db",
     "tdd-red-phase": "be1656f4e7e6a1fb7d9402e38083bca45a6e5665",
     "tdd-refactor-phase": "e5bc89c54e1ea092d9699efaf09e2a7cfd716a24",
     "code-path-discovery": "9325f23c2ccb105359a25b3ab51d25903669432e",
     "hal-2026": "dc1ec97d8157a1db792fb7f7924855077c017059",
-    "engage-exocortex": "fd49513ac4c159af27fcf003840b1423d597a25a",
-    "tdd-refactor-coverage-audit": "86f05aac2cfbef3a5c9957c76203a764b6169987",
-    "codebase-analysis": "694e194bd9194eeb4f4d3c8a14bb65e7391d9c3c",
-    "diff-review": "ed5bb40cedc0d9171c0dcb296bb3782257ea28f8",
-    "mermaid-uml": "030c57073ac448af1d314d0588db690984be951c"
+    "engage-exocortex": "88831a2310d9f9209468a425e7afbf7e9f3f7c8d",
+    "tdd-refactor-coverage-audit": "36fbb39b336e23d50bde08308544fc631aff3f13",
+    "codebase-analysis": "f7147abe140109d86e848399b7b9dc2b6fe90f88",
+    "diff-review": "5acb8147d4549f31b6d39ec0a06dc09606035401",
+    "mermaid-uml": "0fb4038445fd5edc00010281df03aa7854897b40"
   }
 }

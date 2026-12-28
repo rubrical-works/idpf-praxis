@@ -1,21 +1,25 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.132.0
+ * @framework-script 0.133.0
  * @description Read the project's per-agent model and effort override and apply it to an idpf-* spawn request (#4553)
  *
  * Each `.claude/agents/idpf/*.md` definition declares a role default `model`
- * and `effort`. Those files are the hub's, shared by every project linked to
- * it, so a project never edits them: it sets framework-config.json
- * `agents.<name>.{ model, effort }` (schema: framework-config.schema.json
- * `properties.agents`, `$defs.agentOverride`), and every idpf-* spawn-request
- * builder passes the request through `withAgentOverride()`. A request's
+ * and `effort`. A user project holds its own copy of each (#4633), which an
+ * upgrade replaces, so a project never edits them by hand: it sets
+ * framework-config.json `agents.<name>.{ model, effort }` (schema:
+ * framework-config.schema.json `properties.agents`, `$defs.agentOverride`),
+ * which Praxis Hub Manager also re-applies to the copy's frontmatter at
+ * upgrade, and every idpf-* spawn-request builder passes the request through
+ * `withAgentOverride()`. A request's
  * `model` and `effort` take precedence over the definition's frontmatter, so a
  * set value wins; an unset one is left off the request and the definition
- * decides. This is the one sanctioned route for a `model` on an idpf-* request
+ * decides. `model: inherit` (#4632) is the one set value that is never put on
+ * a request: the frontmatter, which Hub Manager also sets to `inherit`, gives
+ * the session model. This is the one sanctioned route for a `model` on an idpf-* request
  * (#4044, narrowed by #4553; tests/agents/spawn-request-model.test.js). Under
  * CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1 a set `model` is left off too (#4593).
  *
- * A value the schema rejects (a full model ID, `inherit`, an unknown level) is
+ * A value the schema rejects (a full model ID, an unknown level) is
  * ignored here rather than passed to the Agent call, which would refuse it:
  * framework-config.js validates the file against the schema when it writes.
  *
@@ -41,7 +45,7 @@ const AGENT_NAMES = Object.freeze([
   'idpf-mockup-generator',
   'idpf-uml-verifier',
 ]);
-const MODELS = Object.freeze(['sonnet', 'opus', 'haiku', 'fable']);
+const MODELS = Object.freeze(['sonnet', 'opus', 'haiku', 'fable', 'inherit']);
 const EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
 
 /**
@@ -77,7 +81,11 @@ const isModelForced = (env) => Boolean(env) && env.CLAUDE_CODE_SUBAGENT_MODEL_FO
  * request unchanged — no `model` or `effort` key — when none applies. Under
  * `CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1` Claude Code refuses a model on the
  * Agent call, so the override's `model` is left off and its `effort` still
- * travels (#4593).
+ * travels (#4593). An `inherit` model is left off the same way, because the
+ * Agent call refuses the value (#4632). If the definition's frontmatter then
+ * names another model, the request warns: `overrideWarning`, the same text
+ * placed in `description` before its label. Nothing warns under the force flag,
+ * or when the definition declares no readable model.
  *
  * @param {object} request  a spawn request naming its subagent_type
  * @param {string} root     the project root
@@ -86,11 +94,16 @@ const isModelForced = (env) => Boolean(env) && env.CLAUDE_CODE_SUBAGENT_MODEL_FO
  */
 function withAgentOverride(request, root, { env = process.env } = {}) {
   const override = readAgentOverride(request && request.subagent_type, root);
-  if (isModelForced(env)) delete override.model;
-  return Object.keys(override).length ? { ...request, ...override } : request;
+  const inherit = override.model === 'inherit';
+  const forced = isModelForced(env);
+  // The Agent call refuses `inherit`: the frontmatter gives the session model (#4632).
+  if (forced || inherit) delete override.model;
+  const out = Object.keys(override).length ? { ...request, ...override } : request;
+  // Under force the frontmatter model is not used, so there is nothing to warn of.
+  return inherit && !forced ? withInheritWarning(out, root) : out;
 }
 
-/** Where an agent's definition lives under the project root (a hub link in a user project). */
+/** Where an agent's definition lives under the project root (a per-project copy in a user project). */
 const DEFINITION_DIR = path.join('.claude', 'agents', 'idpf');
 // A frontmatter model: an alias, `inherit`, or a full model ID — one token, nothing else.
 const MODEL_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -149,7 +162,9 @@ function readDefinitionDefaults(agentType, root) {
  * `agents.<name>` entry when set, otherwise the definition's frontmatter — then
  * the two environment variables Claude Code reads over both (#4566). A model
  * neither supplies reads `inherit` (the session model) and an effort `default`
- * (the session effort): never a guessed value.
+ * (the session effort): never a guessed value. An `inherit` override is not
+ * the model that runs — no request carries it — so the frontmatter's model is
+ * named: `inherit` when it says so, otherwise the model it declares (#4632).
  *
  * `CLAUDE_CODE_EFFORT_LEVEL` beats the override and the frontmatter effort; a
  * value outside the levels is ignored. `CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1`
@@ -168,7 +183,10 @@ function readDefinitionDefaults(agentType, root) {
  * @returns {string}
  */
 function spawnLabel(agentType, root, { definition = true, env = process.env } = {}) {
-  const resolved = { ...(definition ? readDefinitionDefaults(agentType, root) : {}), ...readAgentOverride(agentType, root) };
+  const override = readAgentOverride(agentType, root);
+  // An inherit override puts nothing on the request, so the definition's model runs (#4632).
+  if (override.model === 'inherit') delete override.model;
+  const resolved = { ...(definition ? readDefinitionDefaults(agentType, root) : {}), ...override };
   if (isModelForced(env)) {
     const forcedModel = env.CLAUDE_CODE_SUBAGENT_MODEL;
     if (typeof forcedModel === 'string' && MODEL_TOKEN.test(forcedModel)) resolved.model = forcedModel;
@@ -196,6 +214,24 @@ const TRAILING_SPAWN_LABEL = / \([^(),\n]+, [^(),\n]+\)$/;
 function withSpawnLabel(description, label) {
   if (typeof description !== 'string' || !TRAILING_SPAWN_LABEL.test(description)) return description;
   return description.replace(TRAILING_SPAWN_LABEL, ` ${label}`);
+}
+
+// The request unchanged unless its definition names a model other than the
+// `inherit` the override asks for (#4632). The text states the two configured
+// values, so it stays true on a general-purpose re-spawn.
+function withInheritWarning(request, root) {
+  const { model } = readDefinitionDefaults(request.subagent_type, root);
+  if (!model || model === 'inherit') return request;
+  const warning = `[warning: agents.${request.subagent_type}.model is inherit, but its definition says ${model}]`;
+  const out = { ...request, overrideWarning: warning };
+  if (typeof out.description === 'string') {
+    // The label stays last: every label reader and withSpawnLabel() match it at the end.
+    const label = out.description.match(TRAILING_SPAWN_LABEL);
+    out.description = label
+      ? `${out.description.slice(0, label.index)} ${warning}${label[0]}`
+      : `${out.description} ${warning}`;
+  }
+  return out;
 }
 
 module.exports = { AGENT_NAMES, MODELS, EFFORTS, readAgentOverride, withAgentOverride, readDefinitionDefaults, spawnLabel, withSpawnLabel, SPAWN_LABEL };

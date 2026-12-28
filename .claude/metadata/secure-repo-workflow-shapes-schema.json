@@ -1,0 +1,174 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "secure-repo-workflow-shapes-schema.json",
+  "title": "Secure Repo Workflow Shapes Schema",
+  "description": "Schema for secure-repo-workflow-shapes.json, the closed lists of recognized-safe and recognized-unsafe shapes of the three /secure-repo workflow checks (#4692, #4690). The script reads that file with a validator of its own, so this schema uses only the keywords that validator reads.",
+  "type": "object",
+  "required": ["version", "checks"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "version": { "const": 1 },
+    "checks": {
+      "type": "object",
+      "required": ["workflow-pull-request-target-checkout", "workflow-run-checkout", "workflow-script-injection"],
+      "properties": {
+        "workflow-pull-request-target-checkout": { "$ref": "#/$defs/checkout" },
+        "workflow-run-checkout": { "$ref": "#/$defs/runCheckout" },
+        "workflow-script-injection": { "$ref": "#/$defs/injection" }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "checkout": {
+      "type": "object",
+      "required": ["safe", "unsafe"],
+      "properties": {
+        "safe": { "$ref": "#/$defs/safeSteps" },
+        "unsafe": { "$ref": "#/$defs/unsafeSteps" }
+      },
+      "additionalProperties": false
+    },
+    "safeSteps": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/safeStep" }
+    },
+    "safeStep": {
+      "description": "A step that uses one action, under the condition the entry names. It has no key for a script: no step that runs one is recognized as safe.",
+      "type": "object",
+      "required": ["id", "statement", "action"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "statement": { "$ref": "#/$defs/statement" },
+        "action": { "$ref": "#/$defs/action" },
+        "absentInputs": { "type": "array", "minItems": 1, "items": { "type": "string", "pattern": "^[a-z0-9_-]+$" } },
+        "noHeadValue": { "const": true }
+      },
+      "additionalProperties": false,
+      "oneOf": [
+        { "type": "object", "required": ["absentInputs"] },
+        { "type": "object", "required": ["noHeadValue"] }
+      ]
+    },
+    "runCheckout": {
+      "type": "object",
+      "required": ["safe", "unsafe"],
+      "properties": {
+        "safe": { "$ref": "#/$defs/runSafeSteps" },
+        "unsafe": { "$ref": "#/$defs/runUnsafeSteps" }
+      },
+      "additionalProperties": false
+    },
+    "runSafeSteps": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/runSafeStep" }
+    },
+    "runSafeStep": {
+      "description": "A step that uses one action, under the condition the entry names, in a workflow triggered by workflow_run. It has no key for a script: no step that runs one is recognized as safe.",
+      "type": "object",
+      "required": ["id", "statement", "action"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "statement": { "$ref": "#/$defs/statement" },
+        "action": { "$ref": "#/$defs/action" },
+        "absentInputs": { "type": "array", "minItems": 1, "items": { "type": "string", "pattern": "^[a-z0-9_-]+$" } },
+        "noTriggeringHeadValue": { "const": true }
+      },
+      "additionalProperties": false,
+      "oneOf": [
+        { "type": "object", "required": ["absentInputs"] },
+        { "type": "object", "required": ["noTriggeringHeadValue"] }
+      ]
+    },
+    "runUnsafeSteps": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/runUnsafeStep" }
+    },
+    "runUnsafeStep": {
+      "description": "A step that uses one action and hands it, in the input the entry names, an expression that names the head of the run that triggered the workflow.",
+      "type": "object",
+      "required": ["id", "statement", "action", "triggeringHeadInput"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "statement": { "$ref": "#/$defs/statement" },
+        "action": { "$ref": "#/$defs/action" },
+        "triggeringHeadInput": { "enum": ["ref", "repository"] }
+      },
+      "additionalProperties": false
+    },
+    "injection": {
+      "type": "object",
+      "required": ["safe", "unsafe"],
+      "properties": {
+        "safe": { "$ref": "#/$defs/safeContexts" },
+        "unsafe": { "$ref": "#/$defs/untrustedContexts" }
+      },
+      "additionalProperties": false
+    },
+    "safeContexts": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/safeContext" }
+    },
+    "safeContext": {
+      "description": "A context an outsider cannot write. A name ending in .* stands for each property of that context.",
+      "type": "object",
+      "required": ["id", "statement", "context"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "statement": { "$ref": "#/$defs/statement" },
+        "context": { "type": "string", "pattern": "^((secrets|vars)\\.\\*|(github|runner)(\\.[a-z_]+)+)$" }
+      },
+      "additionalProperties": false
+    },
+    "unsafeSteps": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/unsafeStep" }
+    },
+    "unsafeStep": {
+      "description": "A step that uses one action and hands it, in the input the entry names, an expression that names the pull request head.",
+      "type": "object",
+      "required": ["id", "statement", "action", "headInput"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "statement": { "$ref": "#/$defs/statement" },
+        "action": { "$ref": "#/$defs/action" },
+        "headInput": { "const": "ref" }
+      },
+      "additionalProperties": false
+    },
+    "untrustedContexts": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/untrustedContext" }
+    },
+    "untrustedContext": {
+      "description": "What someone without write access can choose: one context path, or each event value whose path ends in eventField.",
+      "type": "object",
+      "required": ["id", "statement"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "statement": { "$ref": "#/$defs/statement" },
+        "context": { "type": "string", "pattern": "^github(\\.[a-z_]+)*$" },
+        "eventField": { "type": "string", "pattern": "^[a-z_]+(\\.[a-z_]+)*$" }
+      },
+      "additionalProperties": false,
+      "oneOf": [
+        { "type": "object", "required": ["context"] },
+        { "type": "object", "required": ["eventField"] }
+      ]
+    },
+    "id": { "type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$" },
+    "statement": {
+      "type": "string",
+      "description": "What the shape is, in words a reader can confirm in a workflow file without knowing shell semantics.",
+      "minLength": 1
+    },
+    "action": { "type": "string", "pattern": "^[a-z0-9_.-]+/[a-z0-9_.-]+$" }
+  }
+}

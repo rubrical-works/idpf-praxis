@@ -16,12 +16,16 @@
       "Overview",
       "Proposal",
       "System-Instructions",
+      "Construction/Design-Decisions",
       "*/src",
       "*/lib",
       "*/app",
       "*/tests",
       "*/test",
       "*/docs"
+    ],
+    "decisionRecordRoots": [
+      "Construction/Design-Decisions"
     ],
     "issueHistory": {
       "enabled": true,
@@ -67,6 +71,11 @@
         }
       }
     },
+    "designDecisions": {
+      "sweptEntry": "A hit inside an entry of a period file under Construction/Design-Decisions/Swept/ is reported with that entry's `**Disposition:**`: In-Force, Superseded, together with the later decision the entry names, or Retired.",
+      "unsweptFile": "A hit in a decision file under Construction/Design-Decisions/ that /sweep has not consumed (outside Swept/) is reported with no disposition. None has been judged, so none is inferred.",
+      "pointers": "A hit in a derived disposition file (the per-disposition listings under Construction/Design-Decisions/Swept/), in the Swept index (Swept/INDEX.md) or in a period file's ## Source Manifest section is a pointer to its period-file entry: read the entry it names. The pointer is not reported as a separate hit."
+    },
     "retrieval": {
       "strategy": "count-first",
       "countFirst": "For each term on each resolved surface, take the match count and the list of matching files BEFORE reading any matching line, using a count or files-with-matches mode of whatever search tool is in use. Counts and file lists are reported for every term; line content is read only within lineBudget.",
@@ -79,7 +88,8 @@
     },
     "resolution": {
       "missingSurface": "skip",
-      "zeroResolved": "partial"
+      "zeroResolved": "partial",
+      "decisionRecordsOnly": "partial"
     }
   },
   "excludes": [
@@ -87,6 +97,7 @@
     "Releases",
     "Proposal/Archive",
     "Archive",
+    "Construction/Design-Decisions/Swept/Archive",
     "node_modules",
     ".git",
     "coverage",

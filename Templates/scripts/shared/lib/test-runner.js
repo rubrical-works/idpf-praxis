@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.132.0
+ * @framework-script 0.133.0
  * test-runner.js — suite resolution, scoped routing, sweep sets, run
  * classification (#2852).
  *
@@ -2027,19 +2027,20 @@ const gitOut = (v) => String(v && v.stdout !== undefined ? v.stdout : v || '').t
 /**
  * The worktree's state a run record binds to (#4158): HEAD's tree and whether
  * the worktree is clean. Host-written paths (merge-back-gate.js
- * HOST_WRITTEN_PATHS, .claude/settings.local.json) are not changes, exactly
- * as the gate's own uncommitted check does not count them. Read before and
+ * isHostWritten: .claude/settings.local.json and a /work run record, #4634)
+ * are not changes, exactly as the gate's own uncommitted check does not count
+ * them. Read before and
  * after the run: a record is written only when the two agree.
  *
  * @param {Function} git - `git(args)`, run in the worktree root
  * @returns {{tree: string|null, dirty: string[], error?: string}}
  */
 function worktreeState(git) {
-  const { parsePorcelain, HOST_WRITTEN_PATHS } = require('./merge-back-gate.js');
+  const { parsePorcelain, isHostWritten } = require('./merge-back-gate.js');
   try {
     // Untrimmed: a porcelain line's leading space is part of its status code.
     const raw = git(['status', '--porcelain']);
-    const dirty = parsePorcelain(String(raw && raw.stdout !== undefined ? raw.stdout : raw || '')).filter((p) => !HOST_WRITTEN_PATHS.includes(String(p).replace(/\\/g, '/')));
+    const dirty = parsePorcelain(String(raw && raw.stdout !== undefined ? raw.stdout : raw || '')).filter((p) => !isHostWritten(p));
     const tree = gitOut(git(['rev-parse', 'HEAD^{tree}']));
     return { tree: /^[0-9a-f]{40,64}$/.test(tree) ? tree : null, dirty };
   } catch (e) {

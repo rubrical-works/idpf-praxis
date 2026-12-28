@@ -1,5 +1,5 @@
 ---
-version: "v0.132.0"
+version: "v0.133.0"
 allowed-tools: Bash, Read, AskUserQuestion, Skill, SendMessage
 description: Verify one qa-required issue through a bounded set of outcomes and offer to close it with recorded evidence, using the IDPF framework.
 argument-hint: "#issue [--pass] [--assign] [--full-test] [--help]"
@@ -73,6 +73,7 @@ node -e "console.log(JSON.stringify(require('./.claude/scripts/shared/lib/prior-
 Returns `{sweep, refused, mode, message}`. `full`, `recommend`, `flag-only` all **sweep** — OBE detection is the point, not an optional extra, so the review commands' `recommend` default does not apply. `off` → no sweep, no write; report `message` **verbatim**, run **continues** to Step 2. Never halt on a refusal the user chose.
 **Why `decideFlagSweep`, not `decideSweep`:** `decideSweep`'s `isExemptFromSweep(createdAt)` cutoff exempts issues predating the feature — precisely the OBE candidates — so there is **no `createdAt` cutoff** here; its `pass` on an existing marker would skip an issue whose earlier sweep is itself stale, so **an existing marker forces a re-sweep**. The flag path has neither short-circuit (#2725).
 **Terms derive from the parent, not the QA body alone.** A QA body is thin. Term source: the parent's title, its `### Files Changed` section and the QA `### Steps to Perform` together; the config's `termDerivation.targetFiles` guidance says why file paths outrank vocabulary.
+**Resolve surfaces first:** `node -e "console.log(JSON.stringify(require('./.claude/scripts/shared/lib/prior-art-surfaces.js').resolveSurfaces(require('./.claude/metadata/prior-art-sweep.json'), process.cwd())))"` (`resolveSurfaces`). An absent surface is skipped, not fatal. **`partial: true` is a failed sweep** — zero surfaces resolved, or only decision-record roots did (`reason` says which): still search what `resolved` lists and issue history, then emit `PARTIAL` (`partialFormat`) in place of the found or none-found line, never a clean result. Evidence still decides: `obsolete` or `already-shipped` acts as below; else continue to Step 2 with no `none-found` verdict.
 **Write the result** into the QA body under `**Prior Art:**` via `insertPriorArtSection` from the same helper (`.tmp-$ISSUE.md` flow), so `classifyMarker` recognizes it and a later run sees a sweep was done — never treating the marker as a reason not to sweep again.
 **Verdicts:**
 | Verdict | Action |

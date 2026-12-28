@@ -1,5 +1,5 @@
 ---
-version: "v0.132.0"
+version: "v0.133.0"
 description: Review issues against the IDPF framework's type-specific criteria.
 argument-hint: "#issue [#issue...] | --status <status> [--agents N] [--sequential] [--with ...] [--without ...] [--mode ...] [--force] [--prior-art] [--accept] [--help]"
 copyright: "Rubrical Works (c) 2026"

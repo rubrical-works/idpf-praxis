@@ -8,7 +8,8 @@
       ".claude/scripts/shared/lib/issue-duplicates.js (codeReviewCategories — /code-review Step 8 matches a finding to a bug the gate filed)"
     ],
     "criteriaSource": ".claude/skills/diff-review/review-criteria.json — every criterion id there is classified here (tests/scripts/shared/lib/merge-back-gate-tier3.test.js)",
-    "phrase": "A plain-language statement of the problem a non-pass finding on the criterion reports (#4039). buildFindingBug() leads the title of a bug the review gate files with it; the criterion id stays in the body for tooling. Every criterion carries one (tests/scripts/shared/lib/merge-back-gate-review.test.js); a criterion without one falls back to its name in review-criteria.json, never the bare id."
+    "phrase": "A plain-language statement of the problem a non-pass finding on the criterion reports (#4039). buildFindingBug() leads the title of a bug the review gate files with it; the criterion id stays in the body for tooling. Every criterion carries one (tests/scripts/shared/lib/merge-back-gate-review.test.js); a criterion without one falls back to its name in review-criteria.json, never the bare id.",
+    "filedOverSites": "true when a finding on the criterion is about several places that must agree (#4705): buildFindingBug() then writes the bug's scope and acceptance criterion over the finding's anchor and the other sites its `sites` field reports (#4716), not the anchor alone; only for a finding with no `sites` field does the evidence parser read them from its evidence."
   },
   "unclassified": "correctness",
   "impact": {
@@ -29,7 +30,7 @@
     { "id": "path-containment", "class": "correctness", "phrase": "Path escapes its root", "codeReviewCategories": ["security", "correctness"], "reason": "A path that escapes its root is a security defect." },
     { "id": "state-composition", "class": "correctness", "phrase": "Write replaces shared state instead of merging", "codeReviewCategories": ["correctness"], "reason": "State that composes wrongly across calls is a behavior defect." },
     { "id": "external-contract", "class": "correctness", "phrase": "External tool behavior assumed, not checked", "codeReviewCategories": ["correctness"], "reason": "A broken contract with an external tool or format is a behavior defect." },
-    { "id": "cross-site-inconsistency", "class": "correctness", "phrase": "Counterpart left on the old behavior", "codeReviewCategories": ["correctness"], "reason": "A counterpart left on the old behavior is a behavior defect (diff-review 1.3.0)." },
+    { "id": "cross-site-inconsistency", "class": "correctness", "filedOverSites": true, "phrase": "Counterpart left on the old behavior", "codeReviewCategories": ["correctness"], "reason": "A counterpart left on the old behavior is a behavior defect (diff-review 1.3.0)." },
     { "id": "partial-failure-and-race", "class": "correctness", "phrase": "Change can stop halfway or interleave", "codeReviewCategories": ["correctness"], "reason": "A change that can stop halfway or interleave leaves inconsistent state, a behavior defect (diff-review 1.3.0)." },
     { "id": "time-bound", "class": "correctness", "phrase": "Unbounded call in a time-limited context", "codeReviewCategories": ["correctness"], "reason": "An unbounded call in a time-limited context can exhaust its caller's budget, a behavior defect (diff-review 1.3.0)." },
     { "id": "security-obvious", "class": "correctness", "phrase": "Security fault", "codeReviewCategories": ["security"], "reason": "A security fault is a defect, whatever severity the reviewer gave it." },

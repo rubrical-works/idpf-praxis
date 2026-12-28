@@ -15,12 +15,12 @@
       "type": "object",
       "additionalProperties": false,
       "minProperties": 1,
-      "description": "One agent's override (#4553): `model`, `effort`, or both; an entry setting neither is a rejection. Each value travels on the Agent request, so each accepts only what the Agent call's parameter accepts.",
+      "description": "One agent's override (#4553): `model`, `effort`, or both; an entry setting neither is a rejection. Each value travels on the Agent request, so each accepts only what the Agent call's parameter accepts, with one exception: `model: inherit`, which is never put on the request (#4632).",
       "properties": {
         "model": {
           "type": "string",
-          "enum": ["sonnet", "opus", "haiku", "fable"],
-          "description": "A model alias. The Agent call's `model` parameter takes an alias only — never a full model ID and never `inherit` — so neither is accepted here. Unset → the definition's `model` frontmatter decides."
+          "enum": ["sonnet", "opus", "haiku", "fable", "inherit"],
+          "description": "A model alias, or `inherit` (#4632): run the agent on the model of the session that spawns it. The Agent call's `model` parameter still takes an alias only, so for `inherit` the request carries no `model` and the definition's `model` frontmatter, which Praxis Hub Manager sets to `inherit`, gives the session model; if the frontmatter names another model, the agent runs on that one and the request warns. A full model ID is never accepted. Unset → the definition's `model` frontmatter decides."
         },
         "effort": {
           "type": "string",
@@ -410,7 +410,7 @@
     "agents": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Per-project, per-agent model and effort override for the IDPF framework agents (#4553), the contract Praxis Hub Manager (rubrical-worker/px-manager#1775) writes. Keys are the agent names an override may target — exactly the six definitions under .claude/agents/idpf/; an unknown name is a rejection. Each value is an agentOverride: a `model` alias, an `effort` level, or both. The hub's shared .claude/agents/idpf/*.md definitions are never edited: they reach every project on a hub through one link, so the override lives here and travels on the spawn request instead. Read through .claude/scripts/shared/lib/agent-override.js readAgentOverride(), which every idpf-* spawn-request builder applies: a set value is put on the Agent request (a request's `model` and `effort` take precedence over the definition's frontmatter); an unset one is left off, so the definition's `model` and `effort` frontmatter decide — the defaults a reader displays come from that frontmatter. Under CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1 Claude Code refuses a model on the Agent call, so a set `model` is left off too and `effort` still travels (#4593). ABSENT MEANS the definitions' defaults. Recorded in Construction/Design-Decisions/2026-12-20-per-agent-model-effort-defaults.md, which narrows #4044's no-`model` rule to no `model` unless this block sets one.",
+      "description": "Per-project, per-agent model and effort override for the IDPF framework agents (#4553), the contract Praxis Hub Manager (rubrical-worker/px-manager#1775) writes. Keys are the agent names an override may target — exactly the six definitions under .claude/agents/idpf/; an unknown name is a rejection. Each value is an agentOverride: a `model` alias or `inherit`, an `effort` level, or both. The .claude/agents/idpf/*.md definitions are never edited by hand: a user project holds a per-project copy of each, which an upgrade replaces, so the override lives here and travels on the spawn request (all but `inherit`, which no request carries, #4632); Praxis Hub Manager also re-applies it to the copy's frontmatter at upgrade. Read through .claude/scripts/shared/lib/agent-override.js readAgentOverride(), which every idpf-* spawn-request builder applies: a set value is put on the Agent request (a request's `model` and `effort` take precedence over the definition's frontmatter), except `model: inherit`, which leaves `model` off so the frontmatter decides (#4632); an unset one is left off, so the definition's `model` and `effort` frontmatter decide — the defaults a reader displays come from that frontmatter. Under CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1 Claude Code refuses a model on the Agent call, so a set `model` is left off too and `effort` still travels (#4593). ABSENT MEANS the definitions' defaults. Recorded in Construction/Design-Decisions/2026-12-20-per-agent-model-effort-defaults.md, which narrows #4044's no-`model` rule to no `model` unless this block sets one, and in Construction/Design-Decisions/2026-12-23-inherit-agent-model-override.md (`inherit`, #4632).",
       "properties": {
         "idpf-implementer": { "$ref": "#/$defs/agentOverride" },
         "idpf-diff-reviewer": { "$ref": "#/$defs/agentOverride" },

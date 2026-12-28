@@ -1,5 +1,5 @@
 # /work Execution Rule — Rationale
-**Version:** v0.132.0
+**Version:** v0.133.0
 **Source:** Reference/work-execution-rationale.md
 The reasoning behind decisions `Reference/work-execution.md` (rule 08) directs without re-arguing (#3248). Nothing auto-loads this file; rule 03's On-Demand Documentation Loading table names it for a session questioning a `/work` directive. It ships with every other `Reference/` document and is never registered under `deploymentFiles.rules`. Each section names the rule step it explains. Rule 08 itself is the auto-loaded half of `/work`'s hybrid shell + auto-loaded rule architecture: the shell `.claude/commands/work.md` carries arguments, prerequisites and errors, and the rule carries the Workflow.
 ## Execution Instructions: why the task-tools degradation is announced (#2593)
@@ -224,6 +224,12 @@ The gate is additive — the Files Changed update happens regardless of its outc
 - Cleaning up the task list is part of the STOP sequence, not a sibling step after the STOP directive.
 - The tasks reported as `Not executed` are the run-level step tasks (all of them on a standard run) and the per-sub-issue parents. Tasks created outside the invocation, such as the user's own TODOs, are kept.
 - A resume brief names the ACs that `Refs #N` commits already cover.
+## Wording moved out of rule 08 (#4654)
+Rule 08 is at its byte budget; the Step 1 opening-line text displaced these explanations.
+**Step 1, why the run announces its agent count.** The `Agents:` line was printed only in closing output. The preamble composes `announce` with `agentCountLine`, the helper the closing reports use, so opening and closing lines cannot differ.
+**Step 1, `gates.moveDeferred`.** While the review gate has not passed, the preamble left the issue, the PRD tracker and the tree's root as found.
+**Step 3-ii, the announcement payload.** Never hand-composed: only the script's composition writes the ledger record Step 6a audits.
+**Step 4, the evidence marker.** A ticked box takes ` — evidence: <text>` because the review hash strips only that marked form and a change to any other text after a ` — ` makes the review stale.
 ## The conditional file: why it is not a rule (#4559)
 The conditional file holds the sections only some run shapes execute. They were once resident in every session. Registering the file under `deploymentFiles.rules` would make it resident again and defeat the deferral, which is why it must never be registered there.
 ## Step 2b: the qa-required skip and the sub-issue list (#2784, #2824, #4559)

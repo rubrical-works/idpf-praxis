@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.132.0
+ * @framework-script 0.133.0
  * @description The idpf-mockup-generator spawn request for one /mockups screen: targets, brief, agent-or-inline plan and reply check (#4424)
  *
  * `/mockups` Step 2 spawns one `idpf-mockup-generator` per screen. The brief

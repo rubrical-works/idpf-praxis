@@ -1,0 +1,137 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "secure-repo-checks-schema.json",
+  "title": "Secure Repo Checks Schema",
+  "description": "Schema for .claude/metadata/secure-repo-checks.json, the analytical points the /secure-repo audit evaluates (#4643).",
+  "type": "object",
+  "required": ["version", "getAllowlist", "checks"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "version": { "type": "integer", "minimum": 1 },
+    "getAllowlist": {
+      "type": "array",
+      "description": "The only endpoints a check offered by a --threats update may read with GET (#4652), each compared whole with the candidate's apiSource: path, placeholders and query. Every shipped check's apiSource is one of them.",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^(user|(repos|orgs)/\\S+)$" }
+    },
+    "checks": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/check" }
+    },
+    "threatSources": {
+      "type": "array",
+      "description": "The only places a --threats update reads for newly discovered threats (#4651). A project's threat-checks file records a last-read date under each id.",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/threatSource" }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "threatSource": {
+      "type": "object",
+      "required": ["id", "name", "url"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique kebab-case name. Renaming one loses the last-read date projects recorded under it.",
+          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+        },
+        "name": { "type": "string", "minLength": 1 },
+        "url": { "type": "string", "pattern": "^https://\\S+$" }
+      },
+      "additionalProperties": false
+    },
+    "check": {
+      "type": "object",
+      "required": ["id", "category", "severity", "apiSource", "condition", "remediation"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique kebab-case name. The threat- prefix is reserved for checks a project adds to its own threat-checks file, so no shipped check uses it.",
+          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+          "not": { "type": "string", "pattern": "^threat-" }
+        },
+        "category": {
+          "description": "A identity and token; B repository settings; C access rights; D branch and tag protection; E GitHub Actions; F code security features; G integrations; H repository content; I release and distribution; J activity.",
+          "enum": ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]
+        },
+        "severity": { "enum": ["critical", "high", "medium", "low"] },
+        "apiSource": {
+          "type": "string",
+          "description": "The main REST path the check reads with GET, without a leading slash; the condition names anything further it depends on, such as each listed ruleset or the workflow files. The audit script fills each {placeholder} from the target; gh's own {owner} and {repo} substitution names the current repository and must not be relied on.",
+          "minLength": 1
+        },
+        "condition": {
+          "type": "string",
+          "description": "What in the response makes the check a finding.",
+          "minLength": 1
+        },
+        "remediation": {
+          "oneOf": [
+            { "$ref": "#/$defs/automatedRemediation" },
+            { "$ref": "#/$defs/manualRemediation" }
+          ]
+        },
+        "coversSources": {
+          "type": "array",
+          "description": "Source URLs of threats this check covers. A project's threat check with one of them as its sourceUrl is superseded and not evaluated (#4650).",
+          "items": { "type": "string", "pattern": "^https?://\\S+$" },
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "automatedRemediation": {
+      "type": "object",
+      "description": "One API call that fixes the finding. A destructive call removes something and is always offered alone.",
+      "required": ["kind", "apiCall", "destructive", "newValue", "perItem"],
+      "properties": {
+        "kind": { "const": "automated" },
+        "apiCall": {
+          "type": "object",
+          "required": ["method", "path"],
+          "properties": {
+            "method": { "enum": ["POST", "PUT", "PATCH", "DELETE"] },
+            "path": {
+              "type": "string",
+              "description": "REST path without a leading slash, with {placeholder} segments filled as in apiSource; {username}, {invitation_id}, {key_id} and {hook_id} name the item found.",
+              "minLength": 1
+            },
+            "body": {
+              "type": "object",
+              "description": "JSON request body; omitted when the call takes none."
+            }
+          },
+          "additionalProperties": false
+        },
+        "destructive": { "type": "boolean" },
+        "newValue": {
+          "type": "string",
+          "description": "The value the call sets, as the offer shows it; for a removal, what is left.",
+          "minLength": 1
+        },
+        "perItem": {
+          "type": "boolean",
+          "description": "True when the call fixes one offending item, named by a {username}, {invitation_id}, {key_id} or {hook_id} placeholder: the finding is then offered once for each item."
+        }
+      },
+      "additionalProperties": false
+    },
+    "manualRemediation": {
+      "type": "object",
+      "description": "Steps the user takes, for a fix that needs a judgment or a file change. Nothing is offered or applied.",
+      "required": ["kind", "steps"],
+      "properties": {
+        "kind": { "const": "manual" },
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

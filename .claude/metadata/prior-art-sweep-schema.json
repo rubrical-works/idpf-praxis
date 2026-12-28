@@ -23,7 +23,7 @@
     },
     "searchSurfaces": {
       "type": "object",
-      "description": "Surfaces the sweep searches. Resolved against the consuming project at sweep time — never assumed to exist. A configured surface absent from disk is skipped, not fatal. Zero surfaces resolving is a FAILED sweep (PARTIAL), not an empty one.",
+      "description": "Surfaces the sweep searches. Resolved against the consuming project at sweep time — never assumed to exist. A configured surface absent from disk is skipped, not fatal. Zero surfaces resolving, or only decisionRecordRoots resolving, is a FAILED sweep (PARTIAL), not an empty one.",
       "required": [
         "projectRoots",
         "resolution"
@@ -31,13 +31,23 @@
       "properties": {
         "projectRoots": {
           "type": "array",
-          "description": "Candidate source roots, in priority order. Generic across project shapes because this file is read verbatim from the hub by projects with no framework layout. An entry is either a literal directory name (`src`) or a glob pattern whose FIRST path segment contains a wildcard (`*/src`, `pkg-*/docs`). Patterns exist so multi-root and monorepo layouts, whose code sits one level down, resolve a surface at all instead of PARTIAL-ing every sweep (#2555). Depth is bounded to two segments with the wildcard confined to the first: `*/src` is expanded, `*/*/src` and `src/*` are not, and an out-of-bound pattern is reported in `skipped` rather than silently ignored. Literal entries resolve exactly as they always have.",
+          "description": "Candidate source roots, in priority order. Generic across project shapes because this file is read verbatim from the hub by projects with no framework layout. An entry is either a literal directory name or relative path (`src`, `Construction/Design-Decisions`) or a glob pattern whose FIRST path segment contains a wildcard (`*/src`, `pkg-*/docs`). Patterns exist so multi-root and monorepo layouts, whose code sits one level down, resolve a surface at all instead of PARTIAL-ing every sweep (#2555). Depth is bounded to two segments with the wildcard confined to the first: `*/src` is expanded, `*/*/src` and `src/*` are not, and an out-of-bound pattern is reported in `skipped` rather than silently ignored. Literal entries resolve exactly as they always have.",
           "items": {
             "type": "string",
             "minLength": 1,
-            "description": "A literal directory name, or a single-level glob (wildcard in the first of exactly two segments)."
+            "description": "A literal directory name or relative path, or a single-level glob (wildcard in the first of exactly two segments)."
           },
           "minItems": 1
+        },
+        "decisionRecordRoots": {
+          "type": "array",
+          "description": "The literal projectRoots entries that hold decision records and no code, spelled exactly as listed there; a glob is not accepted. They are searched like any other root, but a sweep that resolved only these is partial (#4708). Absent, only zero resolved surfaces is partial.",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^*?]+$"
+          },
+          "uniqueItems": true
         },
         "issueHistory": {
           "type": "object",
@@ -103,6 +113,30 @@
             "truncation": {
               "type": "string",
               "description": "How a term whose issueCount exceeds the results read is reported (#3631): counted, not fully read, never complete."
+            }
+          },
+          "additionalProperties": false
+        },
+        "designDecisions": {
+          "type": "object",
+          "description": "How a hit under Construction/Design-Decisions/ is reported (#4653). The directory holds raw decision files and, once /sweep (PRD #4482) has run, period files under Swept/ whose entries carry a disposition, beside listings derived from those entries.",
+          "required": [
+            "sweptEntry",
+            "unsweptFile",
+            "pointers"
+          ],
+          "properties": {
+            "sweptEntry": {
+              "type": "string",
+              "description": "Reporting a hit inside a period-file entry: with its disposition."
+            },
+            "unsweptFile": {
+              "type": "string",
+              "description": "Reporting a hit in a decision file not yet swept: with no disposition."
+            },
+            "pointers": {
+              "type": "string",
+              "description": "Places that only point at a period-file entry, never counted as hits of their own."
             }
           },
           "additionalProperties": false
@@ -284,6 +318,10 @@
             },
             "zeroResolved": {
               "description": "What to do when NO configured surface resolves. Must be partial — a sweep that searched nothing is a failed sweep, not a clean one.",
+              "const": "partial"
+            },
+            "decisionRecordsOnly": {
+              "description": "What to do when only decisionRecordRoots entries resolve. Must be partial — such a sweep reached no code or documentation (#4708, #4714).",
               "const": "partial"
             }
           },

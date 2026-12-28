@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.132.0
+ * @framework-script 0.133.0
  * worktree-links.js — Hub link recreation in worktrees, and the platform
  * link/unlink helpers teardown shares (#3123, PRD Concurrent-Work Story 1.6)
  *
@@ -28,9 +28,10 @@
  * resolves to nothing inside the worktree.
  *
  * THE HUB-LINKED SET (#4088) is wider: those candidates plus every
- * `deploymentFiles` entry declaring `deploymentMode: "symlinked"`.
- * `hubLinkedPaths` names the paths a write would carry through a link into
- * the shared hub, so the review criterion and the merge-back gate refuse them.
+ * `deploymentFiles` entry declaring `deploymentMode: "symlinked"`, plus the
+ * copied agent definitions, refused by name (#4633). `hubLinkedPaths` names
+ * the paths of that set a write reaches, so the review criterion and the
+ * merge-back gate refuse them.
  *
  * TWO THINGS ARE DELIBERATELY ABSENT. No `node_modules` link: worktrees sit
  * under the project root, so Node's upward lookup reaches the parent's, and
@@ -133,20 +134,36 @@ function declaredSymlinkedTargets(manifest) {
 }
 
 /**
+ * `deploymentFiles` entries declared `copied` and still refused like a hub
+ * link (#4633), by name. `agents`: a project installed before the change still
+ * holds the link until Praxis Hub Manager migrates it, so a write there would
+ * reach the hub; and an upgrade replaces each copy, so an edit would be lost.
+ */
+const REFUSED_COPIES = Object.freeze(['agents']);
+
+/** The targets the manifest declares for the REFUSED_COPIES entries. */
+function refusedCopyTargets(manifest) {
+  const d = manifest && manifest.deploymentFiles;
+  if (!d || typeof d !== 'object') return [];
+  return REFUSED_COPIES.map((name) => d[name] && d[name].target)
+    .filter((t) => typeof t === 'string' && t.trim() !== '')
+    .map(norm);
+}
+
+/**
  * The hub-linked set (#4088): every directory a Praxis Hub Manager project
- * holds as a link into the shared hub, so a write under it is a write to the
- * hub. The link candidates `linkCandidates` reads, plus every
- * `deploymentFiles` entry declaring `deploymentMode: "symlinked"` (the agents
- * folder today) — read from the declaration, so a directory newly declared
- * there is covered with no code change. Wider than `linkCandidates` on
- * purpose: that list is what a worktree recreates and teardown unlinks, and is
- * left as it is.
+ * must not write to. The link candidates `linkCandidates` reads, plus every
+ * `deploymentFiles` entry declaring `deploymentMode: "symlinked"` — read from
+ * the declaration, so a directory newly declared there is covered with no
+ * code change — plus the refused copies (the agents folder, #4633). Wider than
+ * `linkCandidates` on purpose: that list is what a worktree recreates and
+ * teardown unlinks, and is left as it is.
  *
  * @param {object|null} manifest
  * @returns {string[]} Normalized relative paths, nested entries folded.
  */
 function hubLinkedCandidates(manifest) {
-  return topLevel([...linkCandidates(manifest), ...declaredSymlinkedTargets(manifest)]);
+  return topLevel([...linkCandidates(manifest), ...declaredSymlinkedTargets(manifest), ...refusedCopyTargets(manifest)]);
 }
 
 /**
@@ -259,8 +276,8 @@ function detectLayout({ root, platform = process.platform }) {
 }
 
 /**
- * Which of `paths` would be written through a hub link (#4088). Only a
- * Praxis Hub Manager layout has hub links; in a self-hosted layout (this
+ * Which of `paths` fall in the hub-linked set (#4088, #4633). Only a
+ * Praxis Hub Manager layout has one; in a self-hosted layout (this
  * repository, where these paths are authored) the set is empty and nothing
  * is a hit. Comparison is case-insensitive on win32.
  *
@@ -406,6 +423,26 @@ function globReaches(pattern, dir) {
 }
 
 /**
+ * Why each hit of `hubLinkedPaths` is refused, one sentence per kind: a hub
+ * link, and each refused copy (#4633), which is not called a link. Shared by
+ * the review criterion and merge-back Tier 1.
+ *
+ * @param {{root: string, hits: Array<{linkedDir: string}>}} input
+ * @returns {string}
+ */
+function refusalReason({ root, hits }) {
+  const copies = refusedCopyTargets(readManifest(root, readConfig(root)));
+  const why = [];
+  if (hits.some((h) => !copies.includes(h.linkedDir))) {
+    why.push('A hub-linked directory is or reaches a link into the shared Praxis Hub Manager hub, so an edit there writes into every project\'s framework.');
+  }
+  for (const dir of [...new Set(hits.map((h) => h.linkedDir))].filter((d) => copies.includes(d))) {
+    why.push(`\`${dir}\` is a per-project copy of the hub's files, refused like a link: a project not yet migrated still links it into the hub, and an upgrade replaces each copy, so an edit would be lost.`);
+  }
+  return why.join(' ');
+}
+
+/**
  * Back the `hub-linked-scope` review criterion (#4088): does the issue's
  * authored `Files to modify:` declaration name a path under a hub link, or a
  * glob or parent directory reaching one (#4118)? The
@@ -425,13 +462,13 @@ function checkHubLinkedScope({ root, body, platform = process.platform }) {
     return { ...base, status: 'pass', evidence: `${r.layout} layout (${r.reason}): no hub links, so no declared path writes into the hub` };
   }
   if (r.hits.length === 0) {
-    return { ...base, status: 'pass', evidence: `Praxis Hub Manager layout: none of ${declared.length} declared path(s) reaches a hub link (${r.hubLinked.join(', ')})` };
+    return { ...base, status: 'pass', evidence: `Praxis Hub Manager layout: none of ${declared.length} declared path(s) reaches a hub-linked or refused directory (${r.hubLinked.join(', ')})` };
   }
   const named = r.hits.map((h) => `\`${h.path}\` (reaches \`${h.linkedDir}\`)`).join(', ');
   return {
     ...base,
     status: 'fail',
-    evidence: `Files to modify names hub-linked path(s): ${named}. Each is or reaches a link into the shared Praxis Hub Manager hub, so a local edit writes into every project's framework. File the change upstream instead (a companion filing: /bug --target or /enhancement --target) and drop the path from this issue's local work.`,
+    evidence: `Files to modify names hub-linked path(s): ${named}. ${refusalReason({ root, hits: r.hits })} File the change upstream instead (a companion filing: /bug --target or /enhancement --target) and drop the path from this issue's local work.`,
   };
 }
 
@@ -579,6 +616,7 @@ module.exports = {
   linkCandidates,
   hubLinkedCandidates,
   hubLinkedPaths,
+  refusalReason,
   frameworkPathCandidate,
   foldFrameworkPathCandidate,
   readParentLinks,

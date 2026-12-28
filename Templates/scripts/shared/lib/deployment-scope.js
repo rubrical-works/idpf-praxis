@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.132.0
+ * @framework-script 0.133.0
  * @description Classify files and commits by deployment scope (deployed vs dev-only).
  * Uses minimize-config.json rules, deployment chain awareness, and known path patterns.
  * Used by generate-changelog.js to separate user-facing from internal changes.
@@ -124,7 +124,7 @@ const DEPLOYMENT_PATH_TABLE = Object.freeze([
     { pattern: /^\.claude\/scripts\//, distribution: 'deployed', userProject: null, why: 'Symlinked to user projects; which scripts is the manifest\'s call.' },
     { pattern: /^\.claude\/hooks\//, distribution: 'deployed', userProject: null, why: 'Symlinked to user projects; which hooks is the manifest\'s call.' },
     { pattern: /^\.claude\/metadata\//, distribution: 'deployed', userProject: null, why: 'Symlinked to user projects; which files is the manifest\'s call.' },
-    { pattern: /^\.claude\/agents\/idpf\//, distribution: 'deployed', userProject: null, why: 'Framework agent definitions, junctioned into user projects (#3509).' },
+    { pattern: /^\.claude\/agents\/idpf\//, distribution: 'deployed', userProject: null, why: 'Framework agent definitions, copied into user projects (#3509, #4633).' },
     { pattern: /^Skills\/Packaged\//, distribution: 'deployed', userProject: null, why: 'Skill zip files ship.' },
     { pattern: /^framework-manifest\.json$/, distribution: 'deployed', userProject: null, why: 'Deployed as-is.' },
     { pattern: /^CHANGELOG\.md$/, distribution: 'deployed', userProject: 'dev-only',

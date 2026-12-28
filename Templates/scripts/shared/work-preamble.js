@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.132.0
+ * @framework-script 0.133.0
  * @description Consolidate deterministic setup for the /work command into a single script invocation. Replaces 7-9 sequential tool round-trips. Fetches issue metadata, validates state and labels, detects epic vs story vs branch tracker, checks branch assignment, and returns structured JSON envelope for LLM workflow routing.
  * @checksum sha256:placeholder
  *
@@ -20,7 +20,7 @@ const { findRetired, wantsHelp, helpEnvelope } = require('./lib/command-args.js'
 // never an external package (#2418).
 const { REDIRECT_LABELS, resolveIssueType } = require('./lib/issue-type.js');
 // #3126: the concurrent grouping plan; #4525: the run's agent count.
-const { resolveAgentCount, buildPlan, resolveWorktreeHook, worktreeHookRefusal, classifyResume, parseWorktreeList, matchKeptWorktrees, isFrameworkWorktree, classifyReclaim, normalizeWorktreePath, declaredScopeOf } = require('./lib/concurrency-plan.js');
+const { resolveAgentCount, writeWorkRunRecord, removeWorkRunRecord, buildPlan, resolveWorktreeHook, worktreeHookRefusal, classifyResume, parseWorktreeList, matchKeptWorktrees, isFrameworkWorktree, classifyReclaim, normalizeWorktreePath, declaredScopeOf } = require('./lib/concurrency-plan.js');
 const { issueRefGrepPattern } = require('./lib/issue-ref-match.js');
 // #3811: shared with review-preamble.js --status — one definition, not a copy.
 const { resolveStatusIssues, classifyError } = require('./lib/status-selection.js');
@@ -1564,7 +1564,7 @@ function buildConcurrentRun(plan, active, io = {}) {
   // member's tail-start step reports why it waited.
   const tailCauses = Object.fromEntries((plan.tail || []).map(t => [t.number, { cause: t.cause, reason: t.reason }]));
   const input = {
-    layers: plan.layers || [], dependsOn: plan.dependsOn || {}, maxAgents: plan.maxAgents, agentSource: plan.source, otherSessions: plan.otherSessions === undefined ? null : plan.otherSessions, members, tddChecklist,
+    layers: plan.layers || [], dependsOn: plan.dependsOn || {}, maxAgents: plan.maxAgents, agentSource: plan.source, otherSessions: plan.otherSessions === undefined ? null : plan.otherSessions, ...(plan.sizing ? { agentSizing: plan.sizing } : {}), members, tddChecklist,
     root: process.cwd(), inlineBriefs, noReview, tail: (plan.tail || []).map(t => t.number), tailCauses, stateFile, ledgerFile, finishOnly: plan.finishOnly || [], briefContext, verificationMode, ...selectionState,
     // #4532: an issue added to the running run is gated under the run's --unreviewed.
     ...(unreviewed ? { unreviewed: true } : {}),
@@ -1765,6 +1765,7 @@ async function planConcurrentRun({ active, processingOrder, dependencyGraph, run
     source: options.maxAgents !== undefined ? (options.maxAgentsSource || 'flag') : 'default',
     // #4535: the other live sessions the count was sized against, for the run report.
     otherSessions: options.maxAgentsOtherSessions,
+    sizing: options.maxAgentsSizing,
     dependencies: dependencyGraph
   });
   // #3568: report where member worktrees start and which settings layer
@@ -2233,6 +2234,36 @@ function buildErrorEnvelope(errors) {
   };
 }
 
+/**
+ * The line a run prints after Step 1, before any issue is worked (#4654): the
+ * same `Agents:` line its closing reports print, composed by agentCountLine
+ * from the concurrent plan the run state is written from, or taken from the
+ * implementation a run with no plan reports at Step 6. null when the run
+ * works nothing (redirect, nothing to work, refused).
+ *
+ * @param {object} envelope - a single-issue or batch preamble envelope
+ * @returns {string|null}
+ */
+function openingLineOf(envelope) {
+  if (!envelope.ok) return null;
+  const contexts = envelope.results ? envelope.results.filter((r) => r.ok).map((r) => r.context) : [envelope.context];
+  const plan = envelope.concurrencyPlan || (envelope.context && envelope.context.concurrencyPlan);
+  if (plan) return agentCountLine({ maxAgents: plan.maxAgents, source: plan.source, otherSessions: plan.otherSessions, sizing: plan.sizing });
+  const implementations = contexts.map((c) => c.implementation).filter(Boolean);
+  // With no Agent tool no agent runs, so the run says that and names no count.
+  const inline = implementations.find((i) => i.path === 'inline');
+  if (inline) return inline.notice;
+  const spawning = implementations.find((i) => i.requests && i.requests.length > 0);
+  return (spawning && spawning.agentCount) || null;
+}
+
+/** Put openingLineOf's line on the envelope as `announce`; mutates and returns it. */
+function withOpeningLine(envelope) {
+  const line = openingLineOf(envelope);
+  if (line) envelope.announce = line;
+  return envelope;
+}
+
 // ─── Single Issue Flow ───
 
 /**
@@ -2666,7 +2697,7 @@ async function runSingleIssue(issueNum, options) {
       ...restoredGate
     }, autoTask, warnings);
     envelope.roundTrips = roundTrips;
-    return envelope;
+    return withOpeningLine(envelope);
   }
 
   // 5. Ensure in_progress. Prior status comes from gatherAllData in step 2 — no
@@ -2699,7 +2730,7 @@ async function runSingleIssue(issueNum, options) {
 
   const envelope = buildSuccessEnvelope(context, gates, autoTask, warnings);
   envelope.roundTrips = roundTrips;
-  return envelope;
+  return withOpeningLine(envelope);
 }
 
 // ─── Status Query ───
@@ -3046,7 +3077,7 @@ function planImplementation(options = {}, { type = 'standard', issue, issues = [
   const writeBrief = opts.writeBrief || ((p, text) => fs.writeFileSync(p, text));
   // #4542: no run state on this path, so the envelope carries the run's agent
   // count for Step 6's report, and each merge-back command passes it on.
-  const agents = { maxAgents: opts.maxAgents, source: opts.maxAgentsSource || 'flag', otherSessions: Number.isInteger(opts.maxAgentsOtherSessions) ? opts.maxAgentsOtherSessions : null };
+  const agents = { maxAgents: opts.maxAgents, source: opts.maxAgentsSource || 'flag', otherSessions: Number.isInteger(opts.maxAgentsOtherSessions) ? opts.maxAgentsOtherSessions : null, ...(opts.maxAgentsSizing ? { sizing: opts.maxAgentsSizing } : {}) };
   const agentCount = agentCountLine(agents);
   const built = buildImplementerRequests({ type, issue, order, members, tddChecklist, root: process.cwd(), briefContext, verificationMode, agents: agentCount ? agents : null });
   const requests = built.map((b) => {
@@ -3158,7 +3189,7 @@ async function runBatch(issueNums, options) {
   const errors = allFailed
     ? [{ code: 'ALL_MEMBERS_FAILED', message: `Every member of the selection failed: ${results.map((r) => `#${r.issueNum}`).join(', ')}.` }]
     : selection.error ? [selection.error] : [];
-  return {
+  return withOpeningLine({
     ok: errors.length === 0,
     version: SCHEMA_VERSION,
     results,
@@ -3166,7 +3197,7 @@ async function runBatch(issueNums, options) {
     warnings,
     ...(selection.concurrencyPlan ? { concurrencyPlan: selection.concurrencyPlan, concurrentRun: selection.concurrentRun } : {}),
     roundTrips: results.reduce((sum, r) => sum + (r.roundTrips || 0), 0) + (issueNums.length > 0 ? 1 : 0)
-  };
+  });
 }
 
 /**
@@ -3246,7 +3277,7 @@ function buildSchema() {
     context: {
       name: 'context',
       type: 'object',
-      description: 'Issue data (number, title, labels, body, state), branch/status data, frameworkCore and tddChecklist (#4493: Steps 2 and 2a — each { path } when usable, or { path: null, warning } with the line to relay; a null tddChecklist means the inline TDD cycle), unreviewed (true only under --unreviewed, #3537: the Review-State Gate is waived for this run; absent otherwise), implementation (#3882, #4527: how Step 3 implements when no concurrent plan owns the run — { path: "spawn", reason: "default", notice, requests, verificationMode, specialistNotice, agents, agentCount }; agents is the run\'s { maxAgents, source, otherSessions } and agentCount its Agents line, which Step 6\'s report prints and each onReturn merge-back command passes on as --max-agents/--agent-source/--other-sessions, so its halt report prints it too (#4542); requests holds one { issue, request, onReturn } for the one worked issue — a typed single issue, a one-member epic or branch tracker, or each member of a selection with fewer than two workable members — each request an idpf-implementer worktree spawn naming its brief at .tmp-brief-<N>.md (inline when the write failed, warned BRIEF_WRITE_FAILED) and carrying no model; nothing opts a run out of spawning; absent when a concurrent plan owns the run; only a session with no Agent tool implements inline: it passes --no-agent, which gives { path: "inline", reason: "no-agent-tool", notice } with no requests, builds no concurrent plan (every member worked one at a time) and waives the WorktreeCreate hook check). Every run first needs the WorktreeCreate hook and an open tracker for the branch (#4527): without either the preamble returns ok: false before any work — WORKTREE_HOOK_MISSING (register the hook; not checked under --no-agent) and/or NO_TRACKER (/create-branch or /switch-branch; checked under --no-agent too), type ("branch"/"epic"/"standard"), tracker number, framework config, sub-issues, skipped, and processing order. On every epic (#4529, Step 1b), flag or not: complexity { classification ("functional"|"restyle"), strictTDD, signals } — epic-complexity.js classifyEpic over every sub-issue title; a functional epic sets strictTDD. On every epic or branch tracker (#2622, Step 2c; flag or not since #4529): proposedOrder (the content-derived order, re-sorted topologically), orderDiffers (whether it differs from the order in effect) and orderRationale, beside processingOrder, never replacing it. On an epic or branch tracker with sub-issues, every status read, whose remaining sub-issues are all finished or qa-required (#4529): nothingToWork { roster ([{ number, title, status, reason ("done"|"in-review"|"qa-required"|"closed"), next? ("/qa #N" for qa-required) }]), report, next, epicCriteria (the epic\'s own criteria, for Step 4) } — no concurrencyPlan and no implementation: the run creates no worktree, spawns no agent and STOPs. On an epic or branch tracker (#3128): processingOrder is a topological sort of the **Depends on:** graph with declaredOrder (the **Processing Order:** section, else ascending) breaking ties, and dependencyGraph { edges, blockedBy, invalid } carries the graph; a cycle fails the preamble with DEPENDENCY_CYCLE before any status move; a dependency on a skipped qa-required member only warns (DEPENDS_ON_QA_REQUIRED) and the run goes on. in_review/done members satisfy their dependents. On an epic or branch tracker with two or more active members, --concurrent or not (#3126, #4527): concurrencyPlan { maxAgents (the run\'s agent count, sized once when the run starts — #4525), source ("flag"|"probe"|"default"), otherSessions (the other live sessions the count was sized against, null when not counted — #4535; the run state carries it with the count and source, as agentSource, and the end-of-run summary, the next-steps halt report and the merge-back halt report — its step passes them — name all three, #4542), layers (number[][], the uncapped schedule layers), dependsOn ({ N: number[] }: each member\'s in-plan dependencies, an overlapping or protected-path-contesting member ranked earlier included — #4528, no fixed groups), deferred, tail ([{ number, cause, reason }]: the run-last tail, run one at a time through an agent after every other member), members, worktreeBase { registered, layer, base } } — worktreeBase (#3568): layer names the first settings layer registering the hook (project, project-local, user) or null, and base is always "tracker tip" — a run with no settings layer (.claude/settings.json, .claude/settings.local.json, ~/.claude/settings.json) registering the WorktreeCreate hook worktree-create-hook.js is refused before any plan (#4527); an unreadable or malformed layer warns WORKTREE_HOOK_SETTINGS_UNREADABLE and counts as absent (#3224) — and concurrentRun { steps, total, templates, tasks, specialistNotice } (#3129; specialistNotice, #3501, is the one specialist notice of the run for the parent to report — a string when no specialist was loaded, else null) — the parent\'s step sequence from concurrent-orchestration.js, a worktree spawn request on each member\'s spawn step whose prompt names the member brief written to .tmp-brief-<N>.md at the root (request.briefPath; the brief is inline only when a write failed, warned BRIEF_WRITE_FAILED — #3280), and one task per member naming its layer or the tail. A step carries either instruction text or, for the per-member gate steps (gate-tier1, gate-tier2, gate-tier3, gate-outcome), a template id and params: its instruction is templates[template] with each {{key}} replaced by params[key] (instructionOf in concurrent-orchestration.js, #3280). concurrentRun.schedule is always "rolling" (#3274; every multi-issue run since #4528 — a member starts when an agent slot frees and every member it depends on has merged back, every member through an agent, a lone runnable one included, and the tail members one at a time after every other member, each with a tail-start step reporting its cause): steps are only what runs first, start names the members started, and stateFile (.tmp-rolling-<tracker>.json) holds the run state — after each member\'s merge-back, and after each batch\'s reports, run `node .claude/scripts/shared/lib/concurrent-orchestration.js next-steps --state <stateFile> [--merged N ...] [--passed N ...]` and execute the steps it prints, until done is true; a member the Review-State Gate stops, or whose worktree cannot be created, is reported with next-steps --stopped N / --not-started N[=<path>] and halts the run. --no-review turns every Tier 3 reviewer spawn into a review-skip step under --concurrent, and skips the sequential /work review otherwise (#3457); it applies in every mode and sets context.noReview. A resumed run (#3264): concurrencyPlan.finishOnly names members whose Refs #N commits reached the tracker through a merge — each gets a resume-finish step and its remaining steps, never a spawn; concurrencyPlan.held names members with a worktree kept from an earlier run (matched through the run ledger, concurrentRun.ledgerFile = .tmp-concurrent-<tracker>.json, which the record-spawn command in each spawn step onSpawned writes; a tracker-rooted run also reads the selection run\'s .tmp-concurrent-<tracker>-selection.json, with or without its own, warned SELECTION_LEDGER_READ — #4100) and heldBehind what depends on them — warned KEPT_WORKTREE with the merge-back command; a wt/* worktree no ledger names is warned UNMATCHED_WORKTREE. A .tmp-wt-* worktree on a wt/* branch that holds nothing — its branch an ancestor of the tracker HEAD, its tree clean, untracked files included — is reclaimable whether the ledger records it or not (#3714): warned RECLAIMABLE_WORKTREE instead of UNMATCHED_WORKTREE or KEPT_WORKTREE, never held, listed in concurrencyPlan.reclaimable ([{ branch, worktreePath, issue, recorded }]), and offered by a reclaim-offer step ahead of every spawn whose accept command is merge-back-gate.js reclaim (decline runs nothing). On a selection (--issues, several #N, or --status — #3681; --concurrent or not since #4527) with two or more workable members the batch envelope carries concurrencyPlan and concurrentRun at its top level, built the same way over the workable members (ok, not redirected) in selection order with **Depends on:** edges among them; concurrencyPlan adds tracker (the current branch\'s tracker, the merge-back target) and excluded ([{ number, reason, detail }]: reason "redirect" with the command, or the member\'s error code such as TREE_IN_BATCH). Its concurrentRun.steps open with one selection-review-gate step (step "2b-ii", members in plan order) before any spawn; nothing starts before the gate: the only other step is rolling-start, which runs next-steps with --excluded N for a member the gate excludes (#3846). Its state files are keyed <tracker>-selection (.tmp-concurrent-<tracker>-selection.json and .tmp-rolling-<tracker>-selection.json), never a tracker-rooted run\'s; the run state records selection (its members, #4100), so every halt report resumes it with /work --issues "<members>" and each gate step passes --selection. Fewer than two workable members → no plan: each member keeps its own one-request implementation, with no warning (#4526); a selection with no open tracker or no WorktreeCreate hook is refused before any member is read (NO_TRACKER, WORKTREE_HOOK_MISSING — #4527); a **Depends on:** cycle among members fails the batch with DEPENDENCY_CYCLE; it runs the rolling schedule as on an epic or branch tracker (#3846, #4528).'
+      description: 'Issue data (number, title, labels, body, state), branch/status data, frameworkCore and tddChecklist (#4493: Steps 2 and 2a — each { path } when usable, or { path: null, warning } with the line to relay; a null tddChecklist means the inline TDD cycle), unreviewed (true only under --unreviewed, #3537: the Review-State Gate is waived for this run; absent otherwise), implementation (#3882, #4527: how Step 3 implements when no concurrent plan owns the run — { path: "spawn", reason: "default", notice, requests, verificationMode, specialistNotice, agents, agentCount }; agents is the run\'s { maxAgents, source, otherSessions } (plus sizing on a probe count, #4634) and agentCount its Agents line, which Step 6\'s report prints and each onReturn merge-back command passes on as --max-agents/--agent-source/--other-sessions/--agent-sizing, so its halt report prints it too (#4542); requests holds one { issue, request, onReturn } for the one worked issue — a typed single issue, a one-member epic or branch tracker, or each member of a selection with fewer than two workable members — each request an idpf-implementer worktree spawn naming its brief at .tmp-brief-<N>.md (inline when the write failed, warned BRIEF_WRITE_FAILED) and carrying no model; nothing opts a run out of spawning; absent when a concurrent plan owns the run; only a session with no Agent tool implements inline: it passes --no-agent, which gives { path: "inline", reason: "no-agent-tool", notice } with no requests, builds no concurrent plan (every member worked one at a time) and waives the WorktreeCreate hook check). Every run first needs the WorktreeCreate hook and an open tracker for the branch (#4527): without either the preamble returns ok: false before any work — WORKTREE_HOOK_MISSING (register the hook; not checked under --no-agent) and/or NO_TRACKER (/create-branch or /switch-branch; checked under --no-agent too), type ("branch"/"epic"/"standard"), tracker number, framework config, sub-issues, skipped, and processing order. On every epic (#4529, Step 1b), flag or not: complexity { classification ("functional"|"restyle"), strictTDD, signals } — epic-complexity.js classifyEpic over every sub-issue title; a functional epic sets strictTDD. On every epic or branch tracker (#2622, Step 2c; flag or not since #4529): proposedOrder (the content-derived order, re-sorted topologically), orderDiffers (whether it differs from the order in effect) and orderRationale, beside processingOrder, never replacing it. On an epic or branch tracker with sub-issues, every status read, whose remaining sub-issues are all finished or qa-required (#4529): nothingToWork { roster ([{ number, title, status, reason ("done"|"in-review"|"qa-required"|"closed"), next? ("/qa #N" for qa-required) }]), report, next, epicCriteria (the epic\'s own criteria, for Step 4) } — no concurrencyPlan and no implementation: the run creates no worktree, spawns no agent and STOPs. On an epic or branch tracker (#3128): processingOrder is a topological sort of the **Depends on:** graph with declaredOrder (the **Processing Order:** section, else ascending) breaking ties, and dependencyGraph { edges, blockedBy, invalid } carries the graph; a cycle fails the preamble with DEPENDENCY_CYCLE before any status move; a dependency on a skipped qa-required member only warns (DEPENDS_ON_QA_REQUIRED) and the run goes on. in_review/done members satisfy their dependents. On an epic or branch tracker with two or more active members, --concurrent or not (#3126, #4527): concurrencyPlan { maxAgents (the run\'s agent count, sized once when the run starts — #4525), source ("flag"|"probe"|"default"), otherSessions (the other live sessions the count was sized against — since #4634 those with a run record — null when not counted — #4535; sizing, on a probe count, is the arithmetic the Agents line shows; the run state carries it with the count and source, as agentSource, and the end-of-run summary, the next-steps halt report and the merge-back halt report — its step passes them — name all three, #4542), layers (number[][], the uncapped schedule layers), dependsOn ({ N: number[] }: each member\'s in-plan dependencies, an overlapping or protected-path-contesting member ranked earlier included — #4528, no fixed groups), deferred, tail ([{ number, cause, reason }]: the run-last tail, run one at a time through an agent after every other member), members, worktreeBase { registered, layer, base } } — worktreeBase (#3568): layer names the first settings layer registering the hook (project, project-local, user) or null, and base is always "tracker tip" — a run with no settings layer (.claude/settings.json, .claude/settings.local.json, ~/.claude/settings.json) registering the WorktreeCreate hook worktree-create-hook.js is refused before any plan (#4527); an unreadable or malformed layer warns WORKTREE_HOOK_SETTINGS_UNREADABLE and counts as absent (#3224) — and concurrentRun { steps, total, templates, tasks, specialistNotice } (#3129; specialistNotice, #3501, is the one specialist notice of the run for the parent to report — a string when no specialist was loaded, else null) — the parent\'s step sequence from concurrent-orchestration.js, a worktree spawn request on each member\'s spawn step whose prompt names the member brief written to .tmp-brief-<N>.md at the root (request.briefPath; the brief is inline only when a write failed, warned BRIEF_WRITE_FAILED — #3280), and one task per member naming its layer or the tail. A step carries either instruction text or, for the per-member gate steps (gate-tier1, gate-tier2, gate-tier3, gate-outcome), a template id and params: its instruction is templates[template] with each {{key}} replaced by params[key] (instructionOf in concurrent-orchestration.js, #3280). concurrentRun.schedule is always "rolling" (#3274; every multi-issue run since #4528 — a member starts when an agent slot frees and every member it depends on has merged back, every member through an agent, a lone runnable one included, and the tail members one at a time after every other member, each with a tail-start step reporting its cause): steps are only what runs first, start names the members started, and stateFile (.tmp-rolling-<tracker>.json) holds the run state — after each member\'s merge-back, and after each batch\'s reports, run `node .claude/scripts/shared/lib/concurrent-orchestration.js next-steps --state <stateFile> [--merged N ...] [--passed N ...]` and execute the steps it prints, until done is true; a member the Review-State Gate stops, or whose worktree cannot be created, is reported with next-steps --stopped N / --not-started N[=<path>] and halts the run. --no-review turns every Tier 3 reviewer spawn into a review-skip step under --concurrent, and skips the sequential /work review otherwise (#3457); it applies in every mode and sets context.noReview. A resumed run (#3264): concurrencyPlan.finishOnly names members whose Refs #N commits reached the tracker through a merge — each gets a resume-finish step and its remaining steps, never a spawn; concurrencyPlan.held names members with a worktree kept from an earlier run (matched through the run ledger, concurrentRun.ledgerFile = .tmp-concurrent-<tracker>.json, which the record-spawn command in each spawn step onSpawned writes; a tracker-rooted run also reads the selection run\'s .tmp-concurrent-<tracker>-selection.json, with or without its own, warned SELECTION_LEDGER_READ — #4100) and heldBehind what depends on them — warned KEPT_WORKTREE with the merge-back command; a wt/* worktree no ledger names is warned UNMATCHED_WORKTREE. A .tmp-wt-* worktree on a wt/* branch that holds nothing — its branch an ancestor of the tracker HEAD, its tree clean, untracked files included — is reclaimable whether the ledger records it or not (#3714): warned RECLAIMABLE_WORKTREE instead of UNMATCHED_WORKTREE or KEPT_WORKTREE, never held, listed in concurrencyPlan.reclaimable ([{ branch, worktreePath, issue, recorded }]), and offered by a reclaim-offer step ahead of every spawn whose accept command is merge-back-gate.js reclaim (decline runs nothing). On a selection (--issues, several #N, or --status — #3681; --concurrent or not since #4527) with two or more workable members the batch envelope carries concurrencyPlan and concurrentRun at its top level, built the same way over the workable members (ok, not redirected) in selection order with **Depends on:** edges among them; concurrencyPlan adds tracker (the current branch\'s tracker, the merge-back target) and excluded ([{ number, reason, detail }]: reason "redirect" with the command, or the member\'s error code such as TREE_IN_BATCH). Its concurrentRun.steps open with one selection-review-gate step (step "2b-ii", members in plan order) before any spawn; nothing starts before the gate: the only other step is rolling-start, which runs next-steps with --excluded N for a member the gate excludes (#3846). Its state files are keyed <tracker>-selection (.tmp-concurrent-<tracker>-selection.json and .tmp-rolling-<tracker>-selection.json), never a tracker-rooted run\'s; the run state records selection (its members, #4100), so every halt report resumes it with /work --issues "<members>" and each gate step passes --selection. Fewer than two workable members → no plan: each member keeps its own one-request implementation, with no warning (#4526); a selection with no open tracker or no WorktreeCreate hook is refused before any member is read (NO_TRACKER, WORKTREE_HOOK_MISSING — #4527); a **Depends on:** cycle among members fails the batch with DEPENDENCY_CYCLE; it runs the rolling schedule as on an epic or branch tracker (#3846, #4528).'
     },
     gates: {
       name: 'gates',
@@ -3258,10 +3289,15 @@ function buildSchema() {
       type: 'object',
       description: 'Auto-generated task list. Standard: { source: "acceptance_criteria", items: [{ text, checked }], sectionFound }. sectionFound distinguishes "no acceptance-criteria section" (false) from "a section that parsed to nothing" (true); an empty items list alone cannot. Epic/Branch: { source: "sub_issues", items: [{ number, title }] }.'
     },
+    announce: {
+      name: 'announce',
+      type: 'string',
+      description: 'The line the run prints after Step 1, before any issue is worked (#4654), verbatim — on the envelope\'s top level, single-issue and batch alike: the same Agents: line (count, source, other sessions counted) the closing reports print for this run, or under --no-agent the inline notice, which names no count. Absent when the run works nothing: a refused run, a redirect or a tree with nothing to work.'
+    },
     warnings: {
       name: 'warnings',
       type: 'array',
-      description: 'Non-blocking warnings (e.g., NO_SUB_ISSUES, ALL_SUB_ISSUES_COMPLETE, DEPENDS_ON_INVALID, DEPENDS_ON_QA_REQUIRED). Each has code and message. REMOVED_FLAG (#4526) also carries flag: one per removed run-shape flag passed (--concurrent, --nonstop, --inline), whose message says it is no longer needed; the flag is dropped and the run continues as if it were absent. The agent count (#4525) adds AGENTS_CLAMPED (a typed --agents outside 1-8, held to the nearer limit), AGENTS_INVALID (a non-integer or missing --agents value; the count is sized from the machine), AGENT_COUNT_PROBE_FAILED (CPU and memory unreadable; the default of 3) and AGENT_COUNT_REGISTRY_UNAVAILABLE (the session registry unreadable; sized on CPU and memory alone).'
+      description: 'Non-blocking warnings (e.g., NO_SUB_ISSUES, ALL_SUB_ISSUES_COMPLETE, DEPENDS_ON_INVALID, DEPENDS_ON_QA_REQUIRED). Each has code and message. REMOVED_FLAG (#4526) also carries flag: one per removed run-shape flag passed (--concurrent, --nonstop, --inline), whose message says it is no longer needed; the flag is dropped and the run continues as if it were absent. The agent count (#4525) adds AGENTS_CLAMPED (a typed --agents outside 1-8, held to the nearer limit), AGENTS_INVALID (a non-integer or missing --agents value; the count is sized from the machine), AGENT_COUNT_PROBE_FAILED (CPU and memory unreadable; the default of 3), AGENT_COUNT_REGISTRY_UNAVAILABLE (the session registry unreadable; sized on CPU and memory alone) RUN_RECORD_UNWRITTEN (#4634: this run\'s record, .claude/.work-run-<pid>.json, could not be written, so other sessions will not count it) and RUN_RECORD_NOT_REMOVED (a run that ended at the preamble could not remove it).'
     }
   };
 }
@@ -3312,6 +3348,8 @@ function buildOptions(parsed) {
     options.maxAgentsSource = parsed.maxAgentsSource || 'flag';
     // #4535: null when the sessions were not counted.
     options.maxAgentsOtherSessions = Number.isInteger(parsed.maxAgentsOtherSessions) ? parsed.maxAgentsOtherSessions : null;
+    // #4634: the arithmetic of a sized count, for the Agents line.
+    if (parsed.maxAgentsSizing) options.maxAgentsSizing = parsed.maxAgentsSizing;
   }
   if (Array.isArray(parsed.parseWarnings) && parsed.parseWarnings.length > 0) {
     options.parseWarnings = parsed.parseWarnings;
@@ -3324,20 +3362,21 @@ function buildOptions(parsed) {
  * run, a typed `--agents` or not. concurrency-plan.js resolveAgentCount
  * decides: a typed whole number is used as typed (clamped to 1–8 with a
  * warning); otherwise the machine probe (machine-probe.js, #4523) and the
- * live-session count (peers-check.js countLiveSessions, #4524) size it, and a
- * failed probe gives the default of 3. Its warnings join the parse warnings,
+ * live-session count (peers-check.js countLiveSessions, #4524) size it — less
+ * the `maxAgents` each other running `/work` recorded (#4634) — and a failed
+ * probe gives the default of 3. Its warnings join the parse warnings,
  * after any REMOVED_FLAG notice, so every one is relayed. Nothing re-reads
  * the probe later in the run: the count rides in the options to buildPlan,
  * and from there in the run state the next-steps commands read.
  *
  * @param {object} parsed parseArgs output (its `agentsArg` is consumed)
- * @param {{probe?: object|Function, sessions?: object|Function}} [readers]
+ * @param {{probe?: object|Function, sessions?: object|Function, readRecord?: Function}} [readers]
  *   injectable; default to the two shared helpers, read through their
- *   modules at call time
+ *   modules at call time, and to each listed session's run record on disk
  * @returns {object} parsed without agentsArg, with maxAgents, maxAgentsSource
  *   ('flag'|'probe'|'default'), maxAgentsOtherSessions (the other live
- *   sessions a probe count subtracted, null when not counted — #4535) and
- *   parseWarnings
+ *   sessions a probe count subtracted, null when not counted — #4535),
+ *   maxAgentsSizing (a probe count's arithmetic, #4634) and parseWarnings
  */
 function resolveRunAgents(parsed, readers = {}) {
   const { agentsArg, ...rest } = parsed || {};
@@ -3345,12 +3384,58 @@ function resolveRunAgents(parsed, readers = {}) {
     flag: agentsArg,
     probe: readers.probe || (() => require('./lib/machine-probe.js').probeMachine()),
     sessions: readers.sessions || (() => require('./peers-check.js').countLiveSessions()),
+    readRecord: readers.readRecord,
   });
   const parseWarnings = [...(Array.isArray(rest.parseWarnings) ? rest.parseWarnings : []), ...resolved.warnings];
   const out = { ...rest, maxAgents: resolved.count, maxAgentsSource: resolved.source, maxAgentsOtherSessions: resolved.otherSessions };
+  if (resolved.sizing) out.maxAgentsSizing = resolved.sizing;
   if (parseWarnings.length > 0) out.parseWarnings = parseWarnings;
   else delete out.parseWarnings;
   return out;
+}
+
+/**
+ * Did the run end at the preamble (#4634)? A refused run, and one with nothing
+ * to work — every issue redirected, failed or finished — never reaches a
+ * Step 6 STOP of its own, so its record goes here.
+ */
+function endsAtPreamble(envelope) {
+  if (!envelope || !envelope.ok) return true;
+  if (envelope.concurrencyPlan) return false;
+  const contexts = envelope.results ? envelope.results.filter((r) => r.ok).map((r) => r.context) : [envelope.context];
+  return contexts.every((c) => !c || !!c.redirect || !!c.nothingToWork);
+}
+
+/**
+ * Run a preamble under this session's run record (#4634): written now that the
+ * agent count is resolved, so other sessions subtract it, and removed at once
+ * when the run ends here. A run that goes on removes it at its Step 6 STOP or
+ * halt (`merge-back-gate.js clear-run` and the gate halts).
+ *
+ * @param {{maxAgents: number}} options
+ * @param {() => Promise<object>} run - resolves to the preamble envelope
+ * @param {{cwd?: string, env?: object}} [io]
+ */
+async function runWithRunRecord(options, run, { cwd = process.cwd(), env = process.env } = {}) {
+  const record = writeWorkRunRecord({ cwd, env, maxAgents: options.maxAgents });
+  const notRemoved = (removal) => `The run record ${removal.path} could not be removed (${removal.reason}); other sessions count its agents until this session's next /work run or exit.`;
+  let result;
+  try {
+    result = await run();
+  } catch (err) {
+    // No envelope to carry the warning, so it goes to stderr ahead of the error.
+    const removal = removeWorkRunRecord({ cwd, env });
+    if (removal.reason) process.stderr.write(`RUN_RECORD_NOT_REMOVED: ${notRemoved(removal)}\n`);
+    throw err;
+  }
+  const warn = (code, message) => { result.warnings = [...(result.warnings || []), { code, message }]; };
+  if (endsAtPreamble(result)) {
+    const removal = removeWorkRunRecord({ cwd, env });
+    if (result && removal.reason) warn('RUN_RECORD_NOT_REMOVED', notRemoved(removal));
+  } else if (!record.written) {
+    warn('RUN_RECORD_UNWRITTEN', `The run record could not be written (${record.reason}); other sessions will not count this run's agents.`);
+  }
+  return result;
 }
 
 async function main() {
@@ -3381,21 +3466,21 @@ async function main() {
   const options = buildOptions(resolveRunAgents(parsed));
 
   if (parsed.mode === 'single') {
-    const result = withParseWarnings(await runSingleIssue(parsed.issues[0], options), options);
+    const result = withParseWarnings(await runWithRunRecord(options, () => runSingleIssue(parsed.issues[0], options)), options);
     process.stdout.write(JSON.stringify(result, null, 2) + '\n');
     process.exit(result.ok ? 0 : 1);
     return;
   }
 
   if (parsed.mode === 'batch') {
-    const result = withParseWarnings(await runBatch(parsed.issues, options), options);
+    const result = withParseWarnings(await runWithRunRecord(options, () => runBatch(parsed.issues, options)), options);
     process.stdout.write(JSON.stringify(result, null, 2) + '\n');
     process.exit(result.ok ? 0 : 1);
     return;
   }
 
   if (parsed.mode === 'status') {
-    const result = withParseWarnings(await runStatus(parsed.status, options), options);
+    const result = withParseWarnings(await runWithRunRecord(options, () => runStatus(parsed.status, options)), options);
     process.stdout.write(JSON.stringify(result, null, 2) + '\n');
     process.exit(result.ok ? 0 : 1);
     return;
@@ -3432,6 +3517,7 @@ module.exports = {
   buildOptions,
   resolveRunAgents,
   withParseWarnings,
+  runWithRunRecord,
   buildConcurrentRun,
   planImplementation,
   buildNothingToWork,

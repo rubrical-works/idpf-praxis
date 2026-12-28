@@ -38,7 +38,7 @@ Produce DTCG-compliant design tokens with pluggable adapter architecture, visual
 - **Discovery mode** uses pluggable adapters (Tailwind config, CSS custom properties, Sass variables, etc.) to extract tokens from existing code.
 - **Screenshot bootstrap** (`--from-screenshot`): multimodal extraction proposes candidates; the accept/reject/partial selection is applied before any disk write.
 - **Drift report** (`--diff`): each discovery adapter's `diff()` method is aggregated into a 4-category report (additions / removals / mismatches / broken aliases), with selective apply so you can accept drift entries one at a time.
-- **Token change propagation**: when tokens change, `findAffectedMockups` locates every screen in the catalog whose `tokenDependencies` overlap the changed keys, so you know exactly which mockups need regeneration.
+- **Token change propagation**: when tokens change, `findAffectedMockups` locates every screen in the catalog whose `tokenDependencies` overlap the changed keys, so you know exactly which mockups need regeneration. Screens and mockups in deprecated sets are not regenerated: a set marked with `Mockups/{Name}/.deprecated`, or inside `Mockups/Deprecated/`, is left as it is.
 - **Export mode** outputs tokens to framework-specific formats via export adapters (CSS variables, Tailwind, Style Dictionary, React Native).
 - **Theme mode** generates theme override files that layer on top of the base token set.
 - Integrates with `/mockups` (palette-to-CSS conversion, `tokenDependencies` upsert) and `/catalog-screens` (token usage discovery).

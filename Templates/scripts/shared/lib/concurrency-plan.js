@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.132.0
+ * @framework-script 0.133.0
  * concurrency-plan.js — Disjointness over declared scope, and the plan the
  * rolling schedule runs on every run of two or more members (#3126, #3274,
  * #4528)
@@ -51,8 +51,15 @@
  * nothing here touches gh or writes anything. The reads are the on-disk
  * check for a bare word, injectable as `exists`, and the concurrency block,
  * injectable as `concurrency`.
+ *
+ * The one exception is the agent count's run record (#4634):
+ * `.claude/.work-run-<pid>.json` in a session's working directory, which
+ * resolveAgentCount reads for each other live session, and a `/work` run
+ * writes and removes for its own.
  */
 
+const fs = require('fs');
+const path = require('path');
 const { parseDeclaredScope, matchesAny } = require('../scope-drift-check.js');
 
 /** The agent count when the machine probe fails (#4525), and buildPlan's cap when none is passed. */
@@ -213,6 +220,88 @@ function classifyAgentsValue(raw) {
   };
 }
 
+/** What the machine alone sizes: one agent per two cores and per 4 GiB free. */
+const machineAgentCounts = ({ cpuCores, freeGiB }) => ({ byCores: Math.floor(cpuCores / CORES_PER_AGENT), byMemory: Math.floor(freeGiB / GIB_PER_AGENT) });
+
+/**
+ * Where a `/work` run records its agent count (#4634), under the session's
+ * working directory: the registry gives each live session's pid and cwd but
+ * not what it is doing.
+ */
+const workRunRecordPath = (cwd, pid) => path.join(cwd, '.claude', `.work-run-${pid}.json`);
+
+/** The calling session's pid, from CLAUDE_PID; null when it names none. */
+function sessionPidOf(env) {
+  const raw = String((env && env.CLAUDE_PID) || '').trim();
+  return /^\d+$/.test(raw) && Number(raw) > 0 ? Number(raw) : null;
+}
+
+/**
+ * Record this session's running `/work` run (#4634), replacing any record an
+ * earlier run left: `{ pid, maxAgents, startedAt }`, written whole (a temp
+ * file renamed into place) so a reader never sees part of it. Never throws.
+ *
+ * @param {{cwd: string, env?: object, maxAgents: number, now?: () => number}} input
+ * @returns {{written: true, path: string}|{written: false, reason: string}}
+ */
+function writeWorkRunRecord({ cwd, env = process.env, maxAgents, now = Date.now } = {}) {
+  const pid = sessionPidOf(env);
+  if (pid === null) return { written: false, reason: 'CLAUDE_PID names no session process' };
+  const file = workRunRecordPath(cwd, pid);
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify({ pid, maxAgents, startedAt: now() }));
+    fs.renameSync(`${file}.tmp`, file);
+    return { written: true, path: file };
+  } catch (err) {
+    return { written: false, reason: err && err.message ? err.message : String(err) };
+  }
+}
+
+/**
+ * Remove this session's run record (#4634): the run reached its Step 6 STOP or
+ * halted. Never throws; `removed` is false when there was none.
+ *
+ * @returns {{removed: boolean, path: string|null, reason?: string}}
+ */
+function removeWorkRunRecord({ cwd, env = process.env } = {}) {
+  const pid = sessionPidOf(env);
+  if (pid === null) return { removed: false, path: null };
+  const file = workRunRecordPath(cwd, pid);
+  try {
+    fs.unlinkSync(file);
+    return { removed: true, path: file };
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return { removed: false, path: file };
+    return { removed: false, path: file, reason: err && err.message ? err.message : String(err) };
+  }
+}
+
+/**
+ * Read the run record a live session left (#4634).
+ *   `none`       — no record: the session is running no `/work` run. A record
+ *                  written before the session started belongs to an ended
+ *                  session that held the same pid, and reads as none.
+ *   `read`       — `maxAgents` is that run's cap.
+ *   `unreadable` — a record is there but cannot be read or parsed, or names no
+ *                  whole agent count of at least 1.
+ *
+ * @param {{cwd?: string|null, pid: number, sessionStartedAt?: number|null}} input
+ * @returns {{state: 'none'}|{state: 'read', maxAgents: number}|{state: 'unreadable'}}
+ */
+function readWorkRunRecord({ cwd, pid, sessionStartedAt = null } = {}) {
+  if (typeof cwd !== 'string' || cwd === '') return { state: 'none' };
+  let record;
+  try {
+    record = JSON.parse(fs.readFileSync(workRunRecordPath(cwd, pid), 'utf8'));
+  } catch (err) {
+    return { state: err && (err.code === 'ENOENT' || err.code === 'ENOTDIR') ? 'none' : 'unreadable' };
+  }
+  if (!record || !Number.isInteger(record.maxAgents) || record.maxAgents < 1) return { state: 'unreadable' };
+  if (Number.isFinite(sessionStartedAt) && Number.isFinite(record.startedAt) && record.startedAt < sessionStartedAt) return { state: 'none' };
+  return { state: 'read', maxAgents: record.maxAgents };
+}
+
 /**
  * Read an input given as a value or a function returning one. A function is
  * called once; a throw becomes `{ thrown: message }`.
@@ -237,24 +326,32 @@ function readInput(input) {
  *     number is used as typed, clamped to 1–8 with a warning, even when the
  *     probe would choose fewer — source `flag`. A non-integer or missing
  *     value is reported once and the count is sized as if it were absent.
- *   - Sized: `min(floor(cores / 2), floor(freeGiB / 4))` minus one per other
- *     live session, held within 1–8 — source `probe`. A registry the session
- *     count marks unavailable is reported, and the count is sized on CPU and
- *     memory alone.
+ *   - Sized: `min(floor(cores / 2), floor(freeGiB / 4))` less, for each other
+ *     live session with a run record, that record's `maxAgents` — the run's
+ *     cap, since it may reach it at any time — held within 1–8 — source
+ *     `probe` (#4634). A session with no record is idle and costs nothing; one
+ *     whose record cannot be read counts as one. A registry the session count
+ *     marks unavailable is reported, and the count is sized on CPU and memory
+ *     alone.
  *   - A failed probe: DEFAULT_MAX_AGENTS (3), source `default`, the failure
  *     reported — and an unavailable registry is still reported beside it.
  *
- * @param {{flag?: *, probe?: object|Function, sessions?: object|Function}} input
+ * @param {{flag?: *, probe?: object|Function, sessions?: object|Function, readRecord?: Function}} input
  *   `flag` is the raw `--agents` value: undefined when not typed, null when
- *   typed with no value.
+ *   typed with no value. `readRecord(session)` reads one listed session's run
+ *   record, as readWorkRunRecord returns it.
  * @returns {{count: number, source: 'flag'|'probe'|'default',
- *   otherSessions: number|null, warnings: Array<{code: string, message: string}>}}
+ *   otherSessions: number|null, warnings: Array<{code: string, message: string}>,
+ *   sizing?: {cpuCores: number, freeGiB: number, counted: Array<{pid: number, agents: number, unreadable?: boolean}>|null}}}
+ *   `sizing` (#4634), on a `probe` count only, is the arithmetic the run
+ *   report shows: the cores, the free memory (GiB, cut to one decimal) and
+ *   each session subtracted; `counted` is null when the registry was unread.
  *   `otherSessions` (#4535) is the number of other live sessions a `probe`
- *   count subtracted; null when sessions were not counted — a typed count,
+ *   count subtracted (#4634: those with a run record); null when sessions were not counted — a typed count,
  *   an unreadable registry or a failed probe — so the run report never
  *   claims a count that was not taken.
  */
-function resolveAgentCount({ flag, probe, sessions } = {}) {
+function resolveAgentCount({ flag, probe, sessions, readRecord = defaultReadSessionRecord } = {}) {
   const warnings = [];
   if (flag !== undefined) {
     const typed = classifyAgentsValue(flag);
@@ -269,22 +366,29 @@ function resolveAgentCount({ flag, probe, sessions } = {}) {
     const reason = (machine && (machine.reason || machine.thrown)) || 'no probe result';
     warnings.push({ code: 'AGENT_COUNT_PROBE_FAILED', message: `CPU cores and free memory could not be read (${reason}); the agent count is the default of ${DEFAULT_MAX_AGENTS}.` });
   }
-  const liveOk = !!(live && live.available === true && Number.isFinite(live.count));
+  const liveOk = !!(live && live.available === true && Array.isArray(live.sessions));
   if (!liveOk) {
     const reason = (live && (live.reason || live.thrown)) || 'no session count';
     warnings.push({ code: 'AGENT_COUNT_REGISTRY_UNAVAILABLE', message: `The session registry could not be read (${reason}); other live sessions are not counted, so the agent count is sized on CPU and memory alone.` });
   }
   if (!probeOk) return { count: DEFAULT_MAX_AGENTS, source: 'default', otherSessions: null, warnings };
   const freeGiB = machine.freeMemBytes / (1024 ** 3);
-  // Under CLAUDE_PID_UNSET countLiveSessions could not exclude the calling
-  // session and counted it: take it back out, so only other sessions count.
-  const selfCounted = liveOk && Array.isArray(live.warnings) && live.warnings.includes('CLAUDE_PID_UNSET');
-  const others = liveOk ? Math.max(0, live.count - (selfCounted ? 1 : 0)) : 0;
-  const sized = Math.min(Math.floor(machine.cpuCores / CORES_PER_AGENT), Math.floor(freeGiB / GIB_PER_AGENT))
-    - others;
-  const count = Math.min(MAX_AGENTS, Math.max(MIN_AGENTS, sized));
-  return { count, source: 'probe', otherSessions: liveOk ? others : null, warnings };
+  const counted = [];
+  for (const session of liveOk ? live.sessions : []) {
+    const record = readRecord(session);
+    if (record.state === 'read') counted.push({ pid: session.pid, agents: record.maxAgents });
+    else if (record.state === 'unreadable') counted.push({ pid: session.pid, agents: 1, unreadable: true });
+  }
+  const busy = counted.reduce((sum, c) => sum + c.agents, 0);
+  // Cut, not rounded, to one decimal: the report never shows more memory than was sized on.
+  const sizing = { cpuCores: machine.cpuCores, freeGiB: Math.floor(freeGiB * 10) / 10, counted: liveOk ? counted : null };
+  const { byCores, byMemory } = machineAgentCounts(sizing);
+  const count = Math.min(MAX_AGENTS, Math.max(MIN_AGENTS, Math.min(byCores, byMemory) - busy));
+  return { count, source: 'probe', otherSessions: liveOk ? counted.length : null, warnings, sizing };
 }
+
+/** resolveAgentCount's default `readRecord`: the listed session's own record. */
+const defaultReadSessionRecord = (session) => readWorkRunRecord({ cwd: session.cwd, pid: session.pid, sessionStartedAt: session.startedAt });
 
 function normalizePath(p) {
   return String(p).replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
@@ -307,7 +411,7 @@ const BARE_TOKEN = /^[A-Za-z0-9_-]+$/;
 /** Whether `token` names a file or directory under the project root (the preamble's cwd). */
 function existsInCheckout(token) {
   try {
-    return require('fs').existsSync(require('path').resolve(process.cwd(), token));
+    return fs.existsSync(path.resolve(process.cwd(), token));
   } catch (_) {
     return false;
   }
@@ -746,7 +850,7 @@ function tailInDependencyOrder(tailInfos, edges) {
  * groups, only an order.
  *
  * @param {{members?: object[], processingOrder?: number[], maxAgents?: number,
- *   source?: string, otherSessions?: number|null, protectedPatterns?: string[],
+ *   source?: string, otherSessions?: number|null, sizing?: object|null, protectedPatterns?: string[],
  *   dependencies?: {edges?: object, blockedBy?: object, invalid?: object}}} input
  *   `dependencies` is the preamble's `dependencyGraph` (#3128); omitted, every
  *   eligible member is in one layer.
@@ -772,7 +876,7 @@ function tailInDependencyOrder(tailInfos, edges) {
  *   depends on (#4278); members absent from Processing Order are appended in
  *   input order.
  */
-function buildPlan({ members: allMembers = [], processingOrder = [], maxAgents, source, otherSessions = null, protectedPatterns, dependencies, exists, resume } = {}) {
+function buildPlan({ members: allMembers = [], processingOrder = [], maxAgents, source, otherSessions = null, sizing = null, protectedPatterns, dependencies, exists, resume } = {}) {
   const cap = maxAgents === undefined ? DEFAULT_MAX_AGENTS : maxAgents;
   const capSource = maxAgents === undefined ? 'default' : (source || 'flag');
   // #3264: a member already merged on the tracker (a resumed run) is never
@@ -826,7 +930,7 @@ function buildPlan({ members: allMembers = [], processingOrder = [], maxAgents, 
   const tail = tailInDependencyOrder(ordered.filter((c) => c.disposition === 'tail'), edges)
     .map((c) => ({ number: c.number, cause: c.cause, reason: c.reason }));
 
-  return { maxAgents: cap, source: capSource, otherSessions: Number.isInteger(otherSessions) ? otherSessions : null, layers, dependsOn, deferred, tail, members: ordered, finishOnly, held, heldBehind };
+  return { maxAgents: cap, source: capSource, otherSessions: Number.isInteger(otherSessions) ? otherSessions : null, ...(sizing ? { sizing } : {}), layers, dependsOn, deferred, tail, members: ordered, finishOnly, held, heldBehind };
 }
 
 /**
@@ -969,6 +1073,10 @@ module.exports = {
   parseAgentsValue,
   classifyAgentsValue,
   resolveAgentCount,
+  machineAgentCounts,
+  readWorkRunRecord,
+  writeWorkRunRecord,
+  removeWorkRunRecord,
   MIN_AGENTS,
   MAX_AGENTS,
   declaredScopeOf,

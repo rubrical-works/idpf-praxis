@@ -1,5 +1,5 @@
 # /code-review Execution Reference
-**Version:** v0.132.0
+**Version:** v0.133.0
 **Source:** Reference/code-review-execution.md
 `/code-review` Workflow (Steps 2–12), hoisted out of the shell (#3230) on the `/work` (#2368) / `/review-issue` (#2737) shell + execution-reference pattern. The shell `CommandsSrc/code-review.md` keeps Prerequisites, Arguments, Step 1 parsing, Error Handling and closing cleanup.
 **Why a file, not a command call.** Skill does not return; a file is executed inline in the same turn and the caller continues — so `/prepare-release` and `/prepare-beta` run the diff review from their Branch Diff Review Gate (§ Release Review Gate) instead of asking for a second command.
@@ -95,6 +95,7 @@ Read each queued file; record per finding:
 | Recommendation | Fix |
 
 **Class, priority, severity from the rubric (#4342):** re-read the rubric once per run; match each finding to classes whose `categories` include its category (`--with` domain finding: every class) by `description`/`signals`; record the class `id`; the finding takes its `priority` and `severity`. Several match → earliest priority on the board's scale wins (`resolvePriority`, `.claude/scripts/shared/lib/priority-scale.js`), with that class's severity. None → class `fallback`, `fallback.priority`, severity `medium` (the gate asks), said in the report. Same classes as `/bug` Step 2c.
+**Ties between issue types (#4489):** each class and the fallback declares the `issueType` Step 8 files under. Several at the same earliest priority → record a class whose `issueType` is `bug` over one whose `issueType` is `enhancement`. Exception: `dev-only` says where a defect is, not what kind, so it wins a tie only for a `correctness` finding; a `maintainability` finding records `maintainability-risk` or its other matching class.
 `--with`: after standard review apply domain criteria, tag with domain; may escalate, never downgrade.
 **`--diff`:** whole file still read. `classifyFindingRange(ranges, file, startLine, endLine)` from `branch-diff.js`: range **entirely outside** the branch's changed ranges → tag `pre-existing`; inside/overlapping → `introduced`. Tag, never suppress.
 **Inline by default.** Without `--agents`, the main session reads and reviews every queued file itself and spawns no Agent.
@@ -111,10 +112,7 @@ Read each queued file; record per finding:
 **MANDATORY:** All issue creation goes through `.claude/scripts/shared/file-issue.js` (the `/bug`/`/enhancement` path). Never raw `gh pmu create` or `gh issue create` — no template or priority handling; the bare form files off the board.
 **One turn for the whole batch (#3049).** Do **not** invoke `/bug`/`/enhancement` per finding: `Skill` does not return and `/bug` STOPs, so a loop files one issue per turn (rule 02).
 
-| Finding Type | `type` |
-|-------------|--------|
-| Correctness/security defect | `bug` |
-| Missing error handling, refactoring, convention | `enhancement` |
+**Type is the class's (#4489):** each entry's `type` is the `issueType` of its finding's Step 6 class (`fallback.issueType` for class `fallback`), whatever the finding's category; a group of findings takes `bug` when any member's class is a bug class.
 
 **Priority is the class's (#4342):** each entry's `priority` is its finding's Step 6 class `priority`; a group takes the earliest on the board's scale (`resolvePriority`). No severity-to-priority table: severity drives the release gate, priority orders the board, both from the class. `file-issue.js` refuses a priority off the board's scale.
 
@@ -212,7 +210,7 @@ Then return to § Release Review Gate at its re-check; the review does not stop 
 After Step 6, `wideScanCandidates(findings, criteria)` (`.claude/scripts/shared/lib/code-review-shards.js`) → findings whose criterion is `wideScan`. For each, search every discovered file in the scan set (excludes honored) for other sites of the same pattern: Grep, read each hit to confirm. Record each site `{ path, startLine, endLine }` on the candidate's `sites`, including sites in files not reviewed this run — already refactor-approved files among them. Those files are not re-reviewed and their manifest entries are not created or changed. Candidates in different files that are one pattern merge into one proposal.
 **Under `--agents N`:** each request is `buildShardRequest({ ..., refactor: true })` — refactor criteria in place of the Step 5 criteria, no domain questions, candidates in its shard only. After `mergeShardResults()` the parent runs the all-files scan over the merged findings, since a reviewer never reads outside its shard.
 ### Refactor filing
-Step 8 as written, every call `file-issue.js --manifest .code-review-refactor-manifest.json` (`--check-duplicates`, `--enqueue`, filing, `--list`), so numbers land in the refactor manifest's `issueRefs`. A refactor proposal files as an `enhancement` whose `Files to modify:` lists every site Step 6b found. A noticed bug or security problem is offered alongside as a `bug`. Nothing is filed unless the user chooses it; skipping every entry is a complete answer.
+Step 8 as written, every call `file-issue.js --manifest .code-review-refactor-manifest.json` (`--check-duplicates`, `--enqueue`, filing, `--list`), so numbers land in the refactor manifest's `issueRefs`. A refactor proposal files as an `enhancement`, whatever class it matches, and its `Files to modify:` lists every site Step 6b found. A noticed correctness or security problem is offered alongside the proposals, typed by its Step 6 class as Step 8 says. Nothing is filed unless the user chooses it; skipping every entry is a complete answer.
 ### Refactor report
 `Construction/Code-Reviews/YYYY-MM-DD-refactor.md`: Step 9's sections, plus each proposal with criterion, sites (marking those in files not reviewed this run) and issue number, and a **Noticed bugs** section.
 ### Refactor manifest update

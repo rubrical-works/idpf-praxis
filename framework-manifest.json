@@ -1,7 +1,7 @@
 {
   "$schema": "./.claude/scripts/framework/manifest-schema.json",
   "name": "IDPF Framework",
-  "version": "0.132.0",
+  "version": "0.133.0",
   "description": "Interactive Development Process Frameworks for AI-assisted software development",
   "consumerCompatibility": {
     "praxisHubManager": {
@@ -499,6 +499,12 @@
           "env": "both"
         },
         {
+          "id": "secure-repo",
+          "file": "secure-repo.md",
+          "marker": "managed",
+          "env": "both"
+        },
+        {
           "id": "split-story",
           "file": "split-story.md",
           "marker": "managed",
@@ -617,6 +623,7 @@
           "review-preamble.js",
           "review-state.js",
           "scope-drift-check.js",
+          "secure-repo.js",
           "select-related-tests.js",
           "stats-collect.js",
           "statusline-check.js",
@@ -717,6 +724,7 @@
           "merge-driver-config.js",
           "minimize-byproducts.js",
           "mockup-brief.js",
+          "mockup-set-deprecation.js",
           "navigation-graph.js",
           "normalize-eol.js",
           "output.js",
@@ -1324,6 +1332,36 @@
           "description": "Screen specification schema for /catalog-screens and /mockups commands"
         },
         {
+          "name": "secure-repo-checks",
+          "source": ".claude/metadata/secure-repo-checks.json",
+          "description": "Analytical points the /secure-repo audit evaluates, each with its remediation (#4643)"
+        },
+        {
+          "name": "secure-repo-checks-schema",
+          "source": ".claude/metadata/secure-repo-checks-schema.json",
+          "description": "JSON Schema (Draft 2020-12) for secure-repo-checks.json (#4643)"
+        },
+        {
+          "name": "secure-repo-workflow-shapes",
+          "source": ".claude/metadata/secure-repo-workflow-shapes.json",
+          "description": "Closed lists of the shapes the three /secure-repo workflow checks (workflow-pull-request-target-checkout, workflow-run-checkout, workflow-script-injection) recognize as safe and as unsafe (#4692, #4690)"
+        },
+        {
+          "name": "secure-repo-workflow-shapes-schema",
+          "source": ".claude/metadata/secure-repo-workflow-shapes-schema.json",
+          "description": "JSON Schema (Draft 2020-12) for secure-repo-workflow-shapes.json (#4692)"
+        },
+        {
+          "name": "secure-repo-envelope-schema",
+          "source": ".claude/metadata/secure-repo-envelope-schema.json",
+          "description": "JSON Schema (Draft 2020-12) for the saved run envelope Construction/Security-Reviews/YYYY-MM-DD-<owner>-<repo>.json that /secure-repo compares with (#4649)"
+        },
+        {
+          "name": "secure-repo-threat-checks-schema",
+          "source": ".claude/metadata/secure-repo-threat-checks-schema.json",
+          "description": "JSON Schema (Draft 2020-12) for a project's Construction/Security-Reviews/threat-checks.json, read by /secure-repo (#4650)"
+        },
+        {
           "name": "shell-pattern-corrections",
           "source": ".claude/metadata/shell-pattern-corrections.json",
           "description": "Git Bash command-shape corrections emitted by shell-safety-hook.js only when the command matches (#2997)"
@@ -1479,8 +1517,8 @@
     "agents": {
       "source": ".claude/agents/idpf/",
       "target": ".claude/agents/idpf/",
-      "deploymentMode": "symlinked",
-      "description": "The six framework agent definitions (idpf-implementer, idpf-diff-reviewer, idpf-issue-reviewer, idpf-code-reviewer — #3495; idpf-uml-verifier — #4310; idpf-mockup-generator — #4424). Praxis Hub Manager creates a real .claude/agents/ in the project and inside it a junction (Windows) or directory symlink idpf/ to this folder in the installed framework_root_<version>, repointed in the upgrade transaction; agent discovery traverses the junction (proposal § 4, § 6 spike 1). The user's own agents stay at the top level. framework-dev.md is dev-only and stays outside this folder (#3509)."
+      "deploymentMode": "copied",
+      "description": "The six framework agent definitions (idpf-implementer, idpf-diff-reviewer, idpf-issue-reviewer, idpf-code-reviewer — #3495; idpf-uml-verifier — #4310; idpf-mockup-generator — #4424). Praxis Hub Manager copies the six definitions from the installed framework_root_<version> into a real .claude/agents/idpf/ in the project, so each project holds its own copy; agent discovery reads them there, and the user's own agents stay at the top level of .claude/agents/. Upgrade contract: an upgrade replaces each copy with the new version's definition, then re-applies the project's framework-config.json agents.<name> model and effort to the copy's frontmatter, so framework-config.json stays the record of the user's choice and a definition's body is never left stale. framework-dev.md is dev-only and stays outside this folder (#3509)."
     }
   },
   "deprecatedCommands": [

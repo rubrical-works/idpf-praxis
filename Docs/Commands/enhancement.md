@@ -45,7 +45,7 @@ Field values are read from the companion's board. Anything that does not resolve
 With `--prior-art`, the command searches the codebase, existing proposals, and issue history (including closed issues) **before** composing the body, so findings shape what gets written instead of annotating an already-wrong description.
 
 - The `--prior-art` token is recognized anywhere in the argument text and is removed from the title, so it never becomes part of the issue's name.
-- If no search surface can be resolved, the sweep is reported as incomplete rather than as a clean result.
+- If the sweep could search no code, because no search surface could be resolved or the only ones found were folders of decision records, it is reported as incomplete, with the reason, rather than as a clean result.
 - Findings that duplicate the request's scope are surfaced for a decision before the issue is created.
 
 ### The `reviewSweep` setting can refuse the flag

@@ -1,0 +1,433 @@
+{
+  "$schema": "./secure-repo-checks-schema.json",
+  "version": 1,
+  "threatSources": [
+    { "id": "github-advisory-database", "name": "GitHub Advisory Database", "url": "https://github.com/advisories?query=ecosystem%3Aactions" },
+    { "id": "github-changelog", "name": "GitHub changelog", "url": "https://github.blog/changelog/" },
+    { "id": "github-security-blog", "name": "GitHub security blog", "url": "https://github.blog/security/" },
+    {
+      "id": "cisa-known-exploited-vulnerabilities",
+      "name": "CISA Known Exploited Vulnerabilities catalog",
+      "url": "https://www.cisa.gov/sites/default/files/csv/known_exploited_vulnerabilities.csv"
+    },
+    { "id": "openssf-guidance", "name": "OpenSSF guidance", "url": "https://openssf.org/blog/" }
+  ],
+  "getAllowlist": [
+    "user",
+    "orgs/{org}",
+    "repos/{owner}/{repo}",
+    "repos/{owner}/{repo}/collaborators?affiliation=outside",
+    "repos/{owner}/{repo}/invitations",
+    "repos/{owner}/{repo}/keys",
+    "repos/{owner}/{repo}/codeowners/errors",
+    "repos/{owner}/{repo}/branches/{default_branch}",
+    "repos/{owner}/{repo}/rulesets",
+    "repos/{owner}/{repo}/actions/permissions",
+    "repos/{owner}/{repo}/actions/permissions/workflow",
+    "repos/{owner}/{repo}/contents/.github/workflows",
+    "repos/{owner}/{repo}/actions/runners",
+    "repos/{owner}/{repo}/actions/secrets",
+    "repos/{owner}/{repo}/secret-scanning/alerts?state=open&hide_secret=true",
+    "repos/{owner}/{repo}/dependabot/alerts?state=open",
+    "repos/{owner}/{repo}/hooks",
+    "repos/{owner}/{repo}/git/trees/{default_branch}?recursive=1",
+    "repos/{owner}/{repo}/activity?ref={default_branch}&activity_type=force_push&time_period=month"
+  ],
+  "checks": [
+    {
+      "id": "account-2fa-disabled",
+      "category": "A",
+      "severity": "high",
+      "apiSource": "user",
+      "condition": "`two_factor_authentication` is false for the authenticated account.",
+      "remediation": {
+        "kind": "manual",
+        "steps": [
+          "Turn on two-factor authentication for the account under Settings, Password and authentication."
+        ]
+      }
+    },
+    {
+      "id": "org-2fa-not-required",
+      "category": "A",
+      "severity": "high",
+      "apiSource": "orgs/{org}",
+      "condition": "`two_factor_requirement_enabled` is false, so members of the owning organization may sign in without a second factor.",
+      "remediation": {
+        "kind": "manual",
+        "steps": [
+          "Tell members and outside collaborators without two-factor authentication to turn it on, because requiring it removes their access until they do.",
+          "Require two-factor authentication under the organization's Settings, Authentication security."
+        ]
+      }
+    },
+    {
+      "id": "delete-branch-on-merge-off",
+      "category": "B",
+      "severity": "low",
+      "apiSource": "repos/{owner}/{repo}",
+      "condition": "`delete_branch_on_merge` is false, so merged branches stay on the repository.",
+      "remediation": {
+        "kind": "automated",
+        "apiCall": { "method": "PATCH", "path": "repos/{owner}/{repo}", "body": { "delete_branch_on_merge": true } },
+        "destructive": false,
+        "newValue": "`delete_branch_on_merge` true",
+        "perItem": false
+      }
+    },
+    {
+      "id": "outside-collaborator-write-access",
+      "category": "C",
+      "severity": "high",
+      "apiSource": "repos/{owner}/{repo}/collaborators?affiliation=outside",
+      "condition": "An outside collaborator of an organization-owned repository has write access or higher (`permissions.push` is true). GitHub documents this filter for organization-owned repositories only, so the check does not apply to a user-owned one.",
+      "remediation": {
+        "kind": "automated",
+        "apiCall": { "method": "DELETE", "path": "repos/{owner}/{repo}/collaborators/{username}" },
+        "destructive": true,
+        "newValue": "no access: the collaborator is removed",
+        "perItem": true
+      }
+    },
+    {
+      "id": "stale-pending-invitation",
+      "category": "C",
+      "severity": "medium",
+      "apiSource": "repos/{owner}/{repo}/invitations",
+      "condition": "A collaborator invitation is marked `expired` or was created more than 7 days ago.",
+      "remediation": {
+        "kind": "automated",
+        "apiCall": { "method": "DELETE", "path": "repos/{owner}/{repo}/invitations/{invitation_id}" },
+        "destructive": true,
+        "newValue": "no invitation: it is deleted",
+        "perItem": true
+      }
+    },
+    {
+      "id": "deploy-key-write-access",
+      "category": "C",
+      "severity": "high",
+      "apiSource": "repos/{owner}/{repo}/keys",
+      "condition": "A deploy key has `read_only` false, so its holder can push to the repository.",
+      "remediation": {
+        "kind": "automated",
+        "apiCall": { "method": "DELETE", "path": "repos/{owner}/{repo}/keys/{key_id}" },
+        "destructive": true,
+        "newValue": "no key: the deploy key is deleted",
+        "perItem": true
+      }
+    },
+    {
+      "id": "codeowners-errors",
+      "category": "C",
+      "severity": "medium",
+      "apiSource": "repos/{owner}/{repo}/codeowners/errors",
+      "condition": "`errors` is not empty, so some CODEOWNERS lines name no valid owner and request no review.",
+      "remediation": {
+        "kind": "manual",
+        "steps": [
+          "Correct each reported line in CODEOWNERS so that every owner exists and has write access."
+        ]
+      }
+    },
+    {
+      "id": "default-branch-unprotected",
+      "category": "D",
+      "severity": "high",
+      "apiSource": "repos/{owner}/{repo}/branches/{default_branch}",
+      "condition": "`protected` is false, so neither branch protection nor a ruleset covers the default branch.",
+      "remediation": {
+        "kind": "automated",
+        "apiCall": {
+          "method": "PUT",
+          "path": "repos/{owner}/{repo}/branches/{default_branch}/protection",
+          "body": {
+            "required_status_checks": null,
+            "enforce_admins": false,
+            "required_pull_request_reviews": null,
+            "restrictions": null
+          }
+        },
+        "destructive": false,
+        "newValue": "`protected` true: branch protection with no required status check or review, no push restriction and `enforce_admins` false",
+        "perItem": false
+      }
+    },
+    {
+      "id": "tag-ruleset-missing",
+      "category": "D",
+      "severity": "high",
+      "apiSource": "repos/{owner}/{repo}/rulesets",
+      "condition": "No ruleset with `target` tag and `enforcement` active restricts creation, update and deletion (`rules`) of every release tag: `v*` and each pattern a workflow's `on.push.tags` names, as matched by the ruleset's `conditions.ref_name`. Without one, anyone with write access can create, move or delete a tag that triggers deployment. Who may bypass the ruleset is not judged.",
+      "remediation": {
+        "kind": "manual",
+        "steps": [
+          "Create a tag ruleset that targets `v*` and every pattern a workflow's `on.push.tags` names, restricts creation, update and deletion, and is set to active.",
+          "Do not copy a pattern holding `+` or `?` into the ruleset, which reads them differently from a workflow. Target a wildcard on the text each of its tags starts with, such as `release-*` for `release-[0-9]+`, or All tags where a `/` or `**` follows that text, which such a wildcard does not cover.",
+          "Keep its bypass list to the people or apps that publish releases; this check does not judge the bypass list."
+        ]
+      }
+    },
+    {
+      "id": "workflow-token-permissive",
+      "category": "E",
+      "severity": "high",
+      "apiSource": "repos/{owner}/{repo}/actions/permissions/workflow",
+      "condition": "`default_workflow_permissions` is write, or `can_approve_pull_request_reviews` is true.",
+      "remediation": {
+        "kind": "automated",
+        "apiCall": {
+          "method": "PUT",
+          "path": "repos/{owner}/{repo}/actions/permissions/workflow",
+          "body": { "default_workflow_permissions": "read", "can_approve_pull_request_reviews": false }
+        },
+        "destructive": false,
+        "newValue": "`default_workflow_permissions` read, `can_approve_pull_request_reviews` false",
+        "perItem": false
+      }
+    },
+    {
+      "id": "actions-all-allowed",
+      "category": "E",
+      "severity": "medium",
+      "apiSource": "repos/{owner}/{repo}/actions/permissions",
+      "condition": "`enabled` is true and `allowed_actions` is all.",
+      "remediation": {
+        "kind": "manual",
+        "steps": [
+          "List the actions and reusable workflows the repository's workflows use.",
+          "Under Settings, Actions, General, allow only selected actions and name that list."
+        ]
+      }
+    },
+    {
+      "id": "workflow-pull-request-target-checkout",
+      "category": "E",
+      "severity": "critical",
+      "apiSource": "repos/{owner}/{repo}/contents/.github/workflows",
+      "condition": "A workflow triggered by `pull_request_target` checks out the pull request head.",
+      "remediation": {
+        "kind": "manual",
+        "steps": [
+          "Change the trigger to `pull_request`, or remove the checkout of the pull request head, so untrusted code never runs with the base repository's token and secrets."
+        ]
+      }
+    },
+    {
+      "id": "workflow-run-checkout",
+      "category": "E",
+      "severity": "critical",
+      "apiSource": "repos/{owner}/{repo}/contents/.github/workflows",
+      "condition": "A workflow triggered by `workflow_run` checks out the head of the run that triggered it.",
+      "remediation": {
+        "kind": "manual",
+        "steps": [
+          "Remove the `ref` or `repository` that names the head of the triggering run from the checkout, so untrusted code never runs with this repository's token and secrets.",
+          "Treat every artifact of the triggering run as untrusted data: never run it, and never let a script read it as a command."
+        ]
+      }
+    },
+    {
+      "id": "workflow-script-injection",
+      "category": "E",
+      "severity": "high",
+      "apiSource": "repos/{owner}/{repo}/contents/.github/workflows",
+      "condition": "A `run:` script interpolates an untrusted `github.event` value, such as a title, body or branch name.",
+      "remediation": {
+        "kind": "manual",
+        "steps": [
+          "Pass the value to the step through `env:` and read it as a quoted shell variable."
+        ]
+      }
+    },
+    {
+      "id": "workflow-unpinned-action",
+      "category": "E",
+      "severity": "medium",
+      "apiSource": "repos/{owner}/{repo}/contents/.github/workflows",
+      "condition": "A workflow uses a third-party action by tag or branch rather than a commit SHA.",
+      "remediation": {
+        "kind": "manual",
+        "steps": [
+          "Replace each tag or branch with the full commit SHA of the release in use, keeping the version in a comment."
+        ]
+      }
+    },
+    {
+      "id": "workflow-permissions-undeclared",
+      "category": "E",
+      "severity": "low",
+      "apiSource": "repos/{owner}/{repo}/contents/.github/workflows",
+      "condition": "A workflow has no top-level `permissions:` block, so its token takes the repository default.",
+      "remediation": {
+        "kind": "manual",
+        "steps": [
+          "Add a top-level `permissions:` block granting only what the workflow needs, starting from `contents: read`."
+        ]
+      }
+    },
+    {
+      "id": "self-hosted-runner-registered",
+      "category": "E",
+      "severity": "high",
+      "apiSource": "repos/{owner}/{repo}/actions/runners",
+      "condition": "A self-hosted runner is registered, which on a public repository lets a fork pull request run code on it.",
+      "remediation": {
+        "kind": "manual",
+        "steps": [
+          "Remove the runner, or confirm that no workflow a fork can trigger is able to run on it."
+        ]
+      }
+    },
+    {
+      "id": "secret-scanning-disabled",
+      "category": "F",
+      "severity": "high",
+      "apiSource": "repos/{owner}/{repo}",
+      "condition": "`security_and_analysis.secret_scanning.status` is disabled.",
+      "remediation": {
+        "kind": "automated",
+        "apiCall": {
+          "method": "PATCH",
+          "path": "repos/{owner}/{repo}",
+          "body": { "security_and_analysis": { "secret_scanning": { "status": "enabled" } } }
+        },
+        "destructive": false,
+        "newValue": "`security_and_analysis.secret_scanning.status` enabled",
+        "perItem": false
+      }
+    },
+    {
+      "id": "push-protection-disabled",
+      "category": "F",
+      "severity": "high",
+      "apiSource": "repos/{owner}/{repo}",
+      "condition": "`security_and_analysis.secret_scanning_push_protection.status` is disabled.",
+      "remediation": {
+        "kind": "automated",
+        "apiCall": {
+          "method": "PATCH",
+          "path": "repos/{owner}/{repo}",
+          "body": { "security_and_analysis": { "secret_scanning_push_protection": { "status": "enabled" } } }
+        },
+        "destructive": false,
+        "newValue": "`security_and_analysis.secret_scanning_push_protection.status` enabled",
+        "perItem": false
+      }
+    },
+    {
+      "id": "dependabot-security-updates-disabled",
+      "category": "F",
+      "severity": "medium",
+      "apiSource": "repos/{owner}/{repo}",
+      "condition": "`security_and_analysis.dependabot_security_updates.status` is disabled.",
+      "remediation": {
+        "kind": "automated",
+        "apiCall": { "method": "PUT", "path": "repos/{owner}/{repo}/automated-security-fixes" },
+        "destructive": false,
+        "newValue": "`security_and_analysis.dependabot_security_updates.status` enabled",
+        "perItem": false
+      }
+    },
+    {
+      "id": "secret-scanning-alerts-open",
+      "category": "F",
+      "severity": "critical",
+      "apiSource": "repos/{owner}/{repo}/secret-scanning/alerts?state=open&hide_secret=true",
+      "condition": "At least one secret scanning alert is open.",
+      "remediation": {
+        "kind": "manual",
+        "steps": [
+          "Revoke and rotate each exposed secret with the service that issued it.",
+          "Close the alert as revoked once the old secret no longer works."
+        ]
+      }
+    },
+    {
+      "id": "dependabot-alerts-open",
+      "category": "F",
+      "severity": "high",
+      "apiSource": "repos/{owner}/{repo}/dependabot/alerts?state=open",
+      "condition": "At least one Dependabot alert is open.",
+      "remediation": {
+        "kind": "manual",
+        "steps": [
+          "Update each affected dependency to a patched version, or dismiss the alert with a stated reason."
+        ]
+      }
+    },
+    {
+      "id": "webhook-tls-verification-disabled",
+      "category": "G",
+      "severity": "high",
+      "apiSource": "repos/{owner}/{repo}/hooks",
+      "condition": "A webhook has `config.insecure_ssl` set to 1.",
+      "remediation": {
+        "kind": "automated",
+        "apiCall": {
+          "method": "PATCH",
+          "path": "repos/{owner}/{repo}/hooks/{hook_id}/config",
+          "body": { "insecure_ssl": "0" }
+        },
+        "destructive": false,
+        "newValue": "`insecure_ssl` 0",
+        "perItem": true
+      }
+    },
+    {
+      "id": "webhook-without-secret",
+      "category": "G",
+      "severity": "medium",
+      "apiSource": "repos/{owner}/{repo}/hooks",
+      "condition": "An active webhook has no `config.secret`, so its receiver cannot verify who sent a delivery.",
+      "remediation": {
+        "kind": "manual",
+        "steps": [
+          "Set a random secret on the webhook and have the receiver verify the `X-Hub-Signature-256` header."
+        ]
+      }
+    },
+    {
+      "id": "sensitive-file-in-tree",
+      "category": "H",
+      "severity": "critical",
+      "apiSource": "repos/{owner}/{repo}/git/trees/{default_branch}?recursive=1",
+      "condition": "The default branch tracks a file whose name marks it as sensitive, such as `.env`, a private key or a credential file.",
+      "remediation": {
+        "kind": "manual",
+        "steps": [
+          "Rotate every credential the file holds, because it stays in the history.",
+          "Remove the file from the repository and add its name to `.gitignore`."
+        ]
+      }
+    },
+    {
+      "id": "stale-token-secret",
+      "category": "I",
+      "severity": "medium",
+      "apiSource": "repos/{owner}/{repo}/actions/secrets",
+      "condition": "An Actions secret with `TOKEN` or `PAT` as a word in its name, a likely cross-repository credential, was last updated more than 365 days ago.",
+      "remediation": {
+        "kind": "manual",
+        "steps": [
+          "Issue a new token limited to the repositories and permissions the workflow needs, with an expiry date.",
+          "Update the secret, then revoke the old token."
+        ]
+      }
+    },
+    {
+      "id": "default-branch-force-pushed",
+      "category": "J",
+      "severity": "medium",
+      "apiSource": "repos/{owner}/{repo}/activity?ref={default_branch}&activity_type=force_push&time_period=month",
+      "condition": "The default branch was force-pushed in the past month.",
+      "remediation": {
+        "kind": "manual",
+        "steps": [
+          "Confirm with the account that made each force push that it was intended, and restore any commit it dropped.",
+          "Block force pushes on the default branch with branch protection or a ruleset."
+        ]
+      }
+    }
+  ]
+}

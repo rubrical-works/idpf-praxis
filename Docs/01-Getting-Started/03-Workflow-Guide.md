@@ -541,7 +541,7 @@ Each acceptance criterion goes through this cycle. You'll see progress as it wor
 | Choose | When |
 |---|---|
 | `/work <epic>` | The stories are reviewed, and you will read them together at the end |
-| `/work <epic> --agents N` | The same run with at most N agents at once. Without it the count is sized from your machine — its CPU cores and free memory, less one per other live Claude Code session, held within 1–8; `--agents 1` works one story at a time, still each through its own agent |
+| `/work <epic> --agents N` | The same run with at most N agents at once. Without it the count is sized from your machine — its CPU cores and free memory, less the agent cap of each other live Claude Code session running `/work` (one whose run record cannot be read counts as one), held within 1–8; `--agents 1` works one story at a time, still each through its own agent |
 | `/work <story>`, one story at a time | You want to read each story before the next one starts: each single-issue run STOPs when its story reaches `in_review` |
 
 Stories with disjoint `**Files to modify:**` blocks — a backlog from `/create-backlog` usually has them — are what let a run use more than one agent. If the plan finds nothing safe to run side by side, every story still runs one at a time through its own agent and says why, so an epic run costs nothing over working the stories by hand.

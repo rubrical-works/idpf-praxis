@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.132.0
+ * @framework-script 0.133.0
  * @description Duplicate check for `/code-review` Step 8 (#3516): classify each
  * approved finding against open `bug` and `enhancement` issues before it is
  * filed, as `new`, `duplicate` or `related`.
@@ -106,24 +106,33 @@ function namesPath(text, file) {
 // When /work Step 4g or the Merge-Back Review Gate cannot resolve a
 // correctness finding, merge-back-gate.js files it with a marker naming the
 // file, criterion, line range and the /code-review categories the criterion
-// maps to (review-criterion-classes.json). A /code-review finding with the
-// same file, a matching criterion or category, and a line range touching the
-// filed one is `already-filed`: reported, never filed again.
+// maps to (review-criterion-classes.json). An issue filed for a group of
+// nearby findings carries one marker per finding (#4705). A /code-review
+// finding with the same file, a matching criterion or category, and a line
+// range touching the filed one is `already-filed`: reported, never filed again.
 
-const FINDING_MARKER = /<!--\s*review-finding:\s*(\{[^\n]*?\})\s*-->/;
+const FINDING_MARKER = /<!--\s*review-finding:\s*(\{[^\n]*?\})\s*-->/g;
 
-/** The gate's review-finding marker in an issue body, or null. */
-function parseFindingMarker(body) {
-  const m = String(body || '').match(FINDING_MARKER);
-  if (!m) return null;
+/** One marker's payload, or null when it is not a readable finding. */
+function readMarker(json) {
   try {
-    const p = JSON.parse(m[1]);
+    const p = JSON.parse(json);
     if (!p || typeof p.file !== 'string' || typeof p.criterion !== 'string') return null;
     const lines = Array.isArray(p.lines) && p.lines.length === 2 && p.lines.every(Number.isInteger) ? p.lines : null;
     return { from: Number.isInteger(p.from) ? p.from : null, file: p.file, criterion: p.criterion, lines, categories: Array.isArray(p.categories) ? p.categories.map(String) : [] };
   } catch (_e) {
     return null;
   }
+}
+
+/** Every readable review-finding marker the gate wrote in an issue body, in order (#4705). */
+function parseFindingMarkers(body) {
+  return [...String(body || '').matchAll(FINDING_MARKER)].map((m) => readMarker(m[1])).filter(Boolean);
+}
+
+/** The first review-finding marker in an issue body, or null. */
+function parseFindingMarker(body) {
+  return parseFindingMarkers(body)[0] || null;
 }
 
 /** A /code-review category or criterion id, compared lowercased with spaces as hyphens. */
@@ -157,14 +166,16 @@ function alreadyFiled(entry, issues) {
   // not, and never match on file and criterion alone.
   const fileLevel = rawLines === undefined || rawLines === null || String(rawLines).trim() === '';
   if (!file || !category || (!range && !fileLevel)) return null;
-  for (const issue of Array.isArray(issues) ? issues : []) {
-    const mk = parseFindingMarker(issue.body);
-    if (!mk || normalizePath(mk.file) !== file) continue;
-    const criterionMatch = normalizeCategory(mk.criterion) === category || mk.categories.map(normalizeCategory).includes(category);
-    if (!criterionMatch) continue;
+  const matches = (mk) => {
+    if (normalizePath(mk.file) !== file) return false;
+    if (normalizeCategory(mk.criterion) !== category && !mk.categories.map(normalizeCategory).includes(category)) return false;
     // Either side naming no line (a file-level finding) matches on file and
     // criterion alone; two ranges must touch.
-    if (mk.lines && range && (range[1] < mk.lines[0] || range[0] > mk.lines[1])) continue;
+    return !(mk.lines && range && (range[1] < mk.lines[0] || range[0] > mk.lines[1]));
+  };
+  for (const issue of Array.isArray(issues) ? issues : []) {
+    const mk = parseFindingMarkers(issue.body).find(matches);
+    if (!mk) continue;
     const where = mk.lines ? `${mk.file}:${mk.lines[0]}${mk.lines[1] !== mk.lines[0] ? `-${mk.lines[1]}` : ''}` : `${mk.file} (no line)`;
     return {
       classification: 'already-filed',
@@ -280,6 +291,7 @@ module.exports = {
   titleTerms,
   similarity,
   parseFindingMarker,
+  parseFindingMarkers,
   parseLineRange,
   classifyEntry,
   searchOpenIssues,

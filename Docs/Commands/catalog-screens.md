@@ -23,6 +23,7 @@ Discover and catalog UI screen elements from application source code — or from
 ## Key Behaviors
 
 - Fully interactive: uses `AskUserQuestion` throughout to guide scope (create new / update existing / re-scan / **initialize full catalog**), mockup set selection, discovery method (auto-scan, specific directory, manual entry, or screenshot input), screen selection, and element enrichment.
+- **Deprecated mockup sets:** a deprecated set (marked with `Mockups/{Name}/.deprecated`, or inside `Mockups/Deprecated/`) is neither listed nor offered as a set to add specs to, and its name is refused for a new set. Mark and unmark sets with `/mockups`.
 - Supports React/Next.js, Electron, Vue, vanilla HTML, and React Native. For Electron bridge patterns and other delegation layers, traces through to the actual DOM-rendering code rather than trusting the wrapper API shape.
 - Element fields are defined by `.claude/metadata/screen-spec-schema.json` — all fields (including `dataTestId`, `ariaLabel`, `conditionalRender`, `stateBinding`, etc.) come from that schema.
 - **Initialize full screen catalog** (brownfield): bulk-discovers screens from project source and seeds `Mockups/screen-catalog.json`, writing one placeholder spec per screen at `Mockups/Catalog/Specs/{Name}.json` (marked `placeholder: true`, never overwriting an existing file) so validation passes on a fresh project, then renders the navigation graph.

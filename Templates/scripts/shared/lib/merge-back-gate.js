@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.132.0
+ * @framework-script 0.133.0
  * merge-back-gate.js — The Merge-Back Review Gate for concurrent `/work`
  * (#3130, PRD Concurrent-Work Story 1.13)
  *
@@ -1352,16 +1352,18 @@ function runTier1({
   // #4088: in a Praxis Hub Manager project a hub-linked path is a link into
   // the hub every project on the machine shares. The worktree may hold it as
   // a plain directory, so the commit succeeds there and the merge then writes
-  // through the main checkout's link. Refused here, before any merge; the
+  // through the main checkout's link. The copied agent definitions are in the
+  // set too (#4633). Refused here, before any merge; the
   // layout and the set are read in the main checkout (`root`), from
   // deployment data (worktree-links.js hubLinkedPaths). Self-hosted: empty.
   // `literal` (#4256): these are files the commits touched, never globs, so a
   // file name holding `[` or `{` is compared as the path it is.
-  const hubLinked = require('./worktree-links.js').hubLinkedPaths({ root, paths: scope.touched, literal: true }).hits;
+  const worktreeLinks = require('./worktree-links.js');
+  const hubLinked = worktreeLinks.hubLinkedPaths({ root, paths: scope.touched, literal: true }).hits;
   if (hubLinked.length > 0) {
     failures.push({
       check: 'hub-linked-path',
-      message: `Hub-linked path(s) changed by the member: ${hubLinked.map((h) => `${h.path} (under ${h.linkedDir})`).join(', ')}. In this Praxis Hub Manager project these are links into the shared hub, so the merge would write into every project's framework. Nothing is merged: revert them on the branch and file the change upstream (a companion filing, /bug --target or /enhancement --target).`,
+      message: `Hub-linked path(s) changed by the member: ${hubLinked.map((h) => `${h.path} (under ${h.linkedDir})`).join(', ')}. ${worktreeLinks.refusalReason({ root, hits: hubLinked })} Nothing is merged: revert them on the branch and file the change upstream (a companion filing, /bug --target or /enhancement --target).`,
     });
   }
 
@@ -1814,7 +1816,13 @@ function rootRelative(root, p) {
  * user's grant, so it is reported apart and never halts or fails a tier.
  */
 const HOST_WRITTEN_PATHS = Object.freeze(['.claude/settings.local.json']);
-const isHostWritten = (p) => HOST_WRITTEN_PATHS.includes(String(p).replace(/\\/g, '/'));
+// #4634: a session's /work run record comes and goes while other runs check the
+// tree, so it is treated as host-written too.
+const WORK_RUN_RECORD = /^\.claude\/\.work-run-\d+\.json(\.tmp)?$/;
+const isHostWritten = (p) => {
+  const file = String(p).replace(/\\/g, '/');
+  return HOST_WRITTEN_PATHS.includes(file) || WORK_RUN_RECORD.test(file);
+};
 
 /**
  * The uncommitted tracker paths a concurrent run would inherit (#3277): every
@@ -1977,7 +1985,7 @@ function dirMayHoldRunPath(dir, runPath) {
  * host-written paths, and sibling implementers' tier1 run records.
  * @returns {{ok: boolean, outsideContract: string[], hostWritten?: string[], external?: string[], runWorktrees?: {appeared: string[], removed: string[]}, runRecords?: string[]}}
  */
-function checkReviewerTree({ before = '', after = '', issue, outputPath = `.tmp-gate-${issue}-tier3.json`, siblings = [], runPaths, runWorktrees, ownClassifications } = {}) {
+function checkReviewerTree({ before = '', after = '', issue, outputPath = `.tmp-gate-${issue}-tier3.json`, siblings = [], runPaths, runWorktrees, ownClassifications, gateWrites = { vouched: [], altered: [] }, root = process.cwd() } = {}) {
   const lines = (s) => String(s).split(/\r?\n/).filter((l) => l.trim() !== '');
   const prior = new Set(lines(before));
   const allowed = new Set([outputPath, `.tmp-gate-${issue}-tree-before.txt`]);
@@ -1995,6 +2003,13 @@ function checkReviewerTree({ before = '', after = '', issue, outputPath = `.tmp-
   const siblingIds = siblings.map((m) => String(m).replace(/\D/g, '')).filter(Boolean);
   const siblingLog = new RegExp(`^Construction/Code-Reviews/\\d{4}-\\d{2}-\\d{2}-work-review-(?:${siblingIds.join('|') || '(?!)'})\\.md$`);
   for (const l of lines(after)) { const q = porcelainPath(l); if (siblingLog.test(q)) allowed.add(q); }
+  // #4729: what an earlier run of this review wrote (gateWritesTrust()). A new
+  // directory is listed as `dir/`: allowed only when every file in it is.
+  for (const p of gateWrites.vouched) allowed.add(p);
+  for (const l of lines(after)) {
+    const q = porcelainPath(l);
+    if (q.endsWith('/') && gateWrites.vouched.some((p) => p.startsWith(q)) && holdsOnly(root, q, allowed)) allowed.add(q);
+  }
   // #3729: only a directory line (`dir/`) can be a ledgered worktree.
   const ledgered = new Set((runWorktrees || []).map(normalizeDir));
   const isRunWorktree = (p) => p.endsWith('/') && ledgered.has(normalizeDir(p));
@@ -2015,14 +2030,78 @@ function checkReviewerTree({ before = '', after = '', issue, outputPath = `.tmp-
   // A new untracked or ignored directory is listed as `dir/`; it is inside
   // the run when any run path could name a file in it (#3293).
   const inRun = (p) => (p.endsWith('/') ? runPaths.some((r) => dirMayHoldRunPath(p, String(r))) : scopeDrift.matchesAny(p, runPaths));
-  const outsideContract = scoped ? rest.filter(inRun) : rest;
-  const external = scoped ? rest.filter((p) => !inRun(p)) : [];
+  // A gate file changed since the gate wrote it fails in either mode.
+  const altered = new Set(gateWrites.altered);
+  const outsideContract = [...new Set([...(scoped ? rest.filter(inRun) : rest), ...altered])].sort();
+  const external = scoped ? rest.filter((p) => !inRun(p) && !altered.has(p)) : [];
   return {
     ok: outsideContract.length === 0, outsideContract,
     ...(hostWritten.length ? { hostWritten } : {}), ...(external.length ? { external } : {}),
     ...(appeared.length || removed.length ? { runWorktrees: { appeared, removed } } : {}),
     ...(runRecords.length ? { runRecords } : {}),
   };
+}
+
+/** Whether every file under `dir` (root-relative, `a/b/`) is one of `allowed`; an unreadable one is not. */
+function holdsOnly(root, dir, allowed) {
+  try {
+    return require('fs').readdirSync(path.join(root, dir), { withFileTypes: true })
+      .every((e) => (e.isDirectory() ? holdsOnly(root, `${dir}${e.name}/`, allowed) : e.isFile() && allowed.has(`${dir}${e.name}`)));
+  } catch (_e) {
+    return false;
+  }
+}
+
+/** The sha256 of a regular file under `root`, else null. */
+function fileSha(root, file) {
+  const fs = require('fs');
+  try {
+    const abs = path.join(root, file);
+    return fs.lstatSync(abs).isFile() ? sha256(fs.readFileSync(abs, 'utf8')) : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+/**
+ * The `--gate-wrote <path>=<sha256>` entries (#4729): the files an earlier run
+ * of this review wrote, as its halt named them, vouched for as
+ * `--classifications-sha` vouches for that file, since the reviewer shares the
+ * root. Only this member's fix record and review logs can be named; any other
+ * path is ignored, so the tree check judges it as usual.
+ *
+ *   content as named      → `vouched`: its new status line passes
+ *   changed or removed    → `altered`: fails the check, a scoped one too
+ *
+ * Detected: a write to a named file after the gate took its hash. Not detected:
+ * a write between the gate's own write and that hash, and, as for any path, a
+ * write to a file the snapshot already listed when no entry names it. Without
+ * the option the gate's new files fail a strict check like any other.
+ */
+function gateWritesTrust(root, issue, entries = []) {
+  const log = new RegExp(`^Construction/Code-Reviews/\\d{4}-\\d{2}-\\d{2}-work-review-${issue}\\.md$`);
+  const vouched = [];
+  const altered = [];
+  for (const entry of entries) {
+    const at = entry.lastIndexOf('=');
+    const file = entry.slice(0, at);
+    if (at < 1 || (file !== fixRecordFile(issue) && !log.test(file))) continue;
+    (fileSha(root, file) === entry.slice(at + 1).toLowerCase() ? vouched : altered).push(file);
+  }
+  return { vouched, altered };
+}
+
+/**
+ * A halt, or a failed post, leaves the review to be run again: its result then
+ * names what the gate wrote, and the option that vouches for it (#4729).
+ */
+function withGateWrote(result, root, wrote) {
+  const e = result.envelope;
+  if (!e || (e.action !== 'halt' && !e.postError)) return result;
+  const gateWrote = [...wrote].sort().map((file) => ({ file, sha256: fileSha(root, file) })).filter((w) => w.sha256);
+  if (!gateWrote.length) return result;
+  const line = `  The gate wrote these; re-running this review, add: ${gateWrote.map((w) => `--gate-wrote ${w.file}=${w.sha256}`).join(' ')}`;
+  return { ...result, envelope: { ...e, gateWrote, report: [e.report, line].filter(Boolean).join('\n') } };
 }
 
 /** A top-level tier1 run record (#4158, #4173) — test-runner.js TIER1_RECORD_FILE, read at call time (the two modules require each other). */
@@ -2111,7 +2190,7 @@ function runningMemberScope({ root, issue, scopeOf, readBody }) {
  * itself through `parseReview`. Each failure fails Tier 3 the way an
  * unreadable review does.
  */
-function evaluateTier3({ issue, outputPath = `.tmp-gate-${issue}-tier3.json`, exists, text, treeBefore, treeBeforeIntact = true, treeAfter, siblings = [], runPaths, runWorktrees, schema, root, ownClassifications } = {}) {
+function evaluateTier3({ issue, outputPath = `.tmp-gate-${issue}-tier3.json`, exists, text, treeBefore, treeBeforeIntact = true, treeAfter, siblings = [], runPaths, runWorktrees, schema, root, ownClassifications, gateWrites } = {}) {
   const fail = (error, message, extra = {}) => ({ tier: 3, skipped: false, ok: false, verdict: null, findings: [], error, errors: [message], ...extra });
   // The snapshot is the trust anchor for every check below (#3220): changed
   // after it was taken, it proves nothing, so nothing else is read.
@@ -2128,7 +2207,7 @@ function evaluateTier3({ issue, outputPath = `.tmp-gate-${issue}-tier3.json`, ex
   if (priorLines.some((l) => porcelainPath(l) === outputPath)) {
     return fail('tier-3-stale-output', `${outputPath} already existed before the reviewer started, so it may be an earlier cycle's review. Clear it with tree-snapshot --clear before the spawn.`);
   }
-  const tree = checkReviewerTree({ before: treeBefore, after: treeAfter, issue, outputPath, siblings, runPaths, runWorktrees, ownClassifications });
+  const tree = checkReviewerTree({ before: treeBefore, after: treeAfter, issue, outputPath, siblings, runPaths, runWorktrees, ownClassifications, gateWrites, root });
   if (!tree.ok) {
     return fail('tier-3-wrote-outside-contract',
       `The working tree changed outside the reviewer's contract during the review: ${tree.outsideContract.join(', ')}. `
@@ -2145,54 +2224,57 @@ function evaluateTier3({ issue, outputPath = `.tmp-gate-${issue}-tier3.json`, ex
 }
 
 /**
- * The review text with each finding's valid `impact` removed, and those
- * values by finding index (#4021). Text that is not one JSON object with a
- * findings array is returned unchanged, for the validator to judge.
+ * The review text with `key` lifted off every finding that carries it with a
+ * value `lifts` accepts, and `values`, by finding index, those of them that
+ * `keeps` accepts, for parseReview to put back after validation. Text that is
+ * not one JSON object with a findings array is returned unchanged, for the
+ * validator to judge.
  */
-function liftImpacts(text) {
-  const impacts = new Map();
+function liftFindingField(text, key, { lifts = () => true, keeps = () => true } = {}) {
+  const values = new Map();
   let doc;
-  try { doc = JSON.parse(String(text)); } catch (_e) { return { text, impacts }; }
-  if (!doc || typeof doc !== 'object' || !Array.isArray(doc.findings)) return { text, impacts };
+  try { doc = JSON.parse(String(text)); } catch (_e) { return { text, values }; }
+  if (!doc || typeof doc !== 'object' || !Array.isArray(doc.findings)) return { text, values };
   let changed = false;
   const findings = doc.findings.map((f, i) => {
-    if (!f || typeof f !== 'object' || (f.impact !== 'low' && f.impact !== 'normal')) return f;
-    const { impact, ...rest } = f;
-    impacts.set(i, impact);
+    if (!f || typeof f !== 'object' || f[key] === undefined || !lifts(f[key])) return f;
+    const rest = { ...f };
+    delete rest[key];
+    if (keeps(f[key])) values.set(i, f[key]);
     changed = true;
     return rest;
   });
-  return changed ? { text: JSON.stringify({ ...doc, findings }), impacts } : { text, impacts };
+  return { text: changed ? JSON.stringify({ ...doc, findings }) : text, values };
 }
 
 /**
- * The review text with every finding's string `title` lifted off, and the
- * titles within FINDING_TITLE_MAX by finding index (#4371). Validation then
- * never sees a title: the installed diff-review output schema declares no
- * `findings[].title` and closes the finding items, while the upstream one
- * caps it at FINDING_TITLE_MAX, so a lifted review reads the same under both.
- * A title within the cap is put back after validation; a longer one is
- * dropped, never clipped, and findingTitle() names the finding by its
- * construction. A non-string title is left in place, for the validator to
- * judge. Text that is not one JSON object with a findings array is returned
- * unchanged.
+ * The `impact` values a reviewer may give a finding (#4021), as the diff-review
+ * output schema lists them. One list: what is lifted past the schema, what
+ * decides the floor and what the review log shows must not differ (#4720).
  */
-function liftTitles(text) {
-  const titles = new Map();
-  let doc;
-  try { doc = JSON.parse(String(text)); } catch (_e) { return { text, titles }; }
-  if (!doc || typeof doc !== 'object' || !Array.isArray(doc.findings)) return { text, titles };
-  let changed = false;
-  const findings = doc.findings.map((f, i) => {
-    if (!f || typeof f !== 'object' || typeof f.title !== 'string') return f;
-    const rest = { ...f };
-    delete rest.title;
-    if (f.title.length <= FINDING_TITLE_MAX) titles.set(i, f.title);
-    changed = true;
-    return rest;
-  });
-  return changed ? { text: JSON.stringify({ ...doc, findings }), titles } : { text, titles };
-}
+const REVIEWER_IMPACTS = Object.freeze(['low', 'normal', 'high']);
+
+/**
+ * The per-finding fields the gate reads itself, lifted off before schema
+ * validation whatever the installed diff-review output schema says of them.
+ *
+ * `title` (#4371): a string is lifted; the upstream schema caps it at
+ * FINDING_TITLE_MAX, so a lifted review reads the same under both. One within
+ * the cap is put back; a longer one is dropped, never clipped, and
+ * findingTitle() names the finding by its construction.
+ *
+ * `impact` (#4021): a REVIEWER_IMPACTS value is lifted and put back.
+ *
+ * `sites` (#4716): any value is lifted and put back as written. What an entry
+ * is worth is reportedSite()'s to judge, never a reason to re-review.
+ *
+ * Any other `title` or `impact` value is left in place, for the validator to judge.
+ */
+const LIFTED_FIELDS = {
+  title: { lifts: (v) => typeof v === 'string', keeps: (v) => v.length <= FINDING_TITLE_MAX },
+  impact: { lifts: (v) => REVIEWER_IMPACTS.includes(v) },
+  sites: {},
+};
 
 /**
  * Parse and validate the reviewer's final message. Anything that is not one
@@ -2207,16 +2289,14 @@ function parseReview(text, { issue, schema, root = process.cwd() } = {}) {
   const fail = (errors) => ({ tier: 3, skipped: false, ok: false, verdict: null, findings: [], errors });
   // One validator for every framework role's return (#3499): an empty reply,
   // prose, or a schema-invalid document is this reviewer's error.
-  // #4021: a per-finding `impact` ('low' | 'normal') is lifted off before
-  // validation and put back after. The imported diff-review output schema has
-  // no such field yet (requested upstream); without this, a reviewer that
-  // gives one fails the document, and the gate's reviewer path is unreachable.
-  // Any other `impact` value is left in place, so the schema still rejects it.
-  // #4371: a string `title` is lifted the same way, whatever the installed
-  // schema says of it; one within FINDING_TITLE_MAX is put back, a longer
-  // one dropped, never clipped.
-  const lifted = liftTitles(text);
-  const { text: body, impacts } = liftImpacts(lifted.text);
+  // The fields LIFTED_FIELDS names are lifted off before validation and put
+  // back after: a schema with no such field would otherwise fail the document.
+  let body = text;
+  const lifted = Object.entries(LIFTED_FIELDS).map(([key, rule]) => {
+    const out = liftFindingField(body, key, rule);
+    body = out.text;
+    return [key, out.values];
+  });
   const checked = require('./subagent-result.js').validateResult({ role: 'idpf-diff-reviewer', text: body, schema, root });
   // #4371: a document that fails the schema is the review file's problem,
   // never the code's — tagged, so the outcome re-reviews it.
@@ -2227,8 +2307,7 @@ function parseReview(text, { issue, schema, root = process.cwd() } = {}) {
   }
   const findings = (doc.findings || []).map((f, i) => ({
     ...f,
-    ...(lifted.titles.has(i) ? { title: lifted.titles.get(i) } : {}),
-    ...(impacts.has(i) ? { impact: impacts.get(i) } : {}),
+    ...Object.fromEntries(lifted.filter(([, values]) => values.has(i)).map(([key, values]) => [key, values.get(i)])),
   }));
   return { tier: 3, skipped: false, ok: true, verdict: doc.verdict, findings, budget: doc.budget, errors: [] };
 }
@@ -2299,11 +2378,11 @@ const CRITERION_CLASSES_SCHEMA = path.join('.claude', 'metadata', 'review-criter
  * unparseable or invalid file returns `ok: false` with the error and empty
  * sets, so every non-pass finding is unclassified — fix-first, reported.
  *
- * @returns {{ok: boolean, error?: string, correctness: Set<string>, process: Set<string>, codeReviewCategories: Map<string, string[]>}}
+ * @returns {{ok: boolean, error?: string, correctness: Set<string>, process: Set<string>, codeReviewCategories: Map<string, string[]>, filedOverSites: Set<string>}}
  */
 function loadCriterionClasses(root = process.cwd()) {
   const fs = require('fs');
-  const empty = (error) => ({ ok: false, error, correctness: new Set(), process: new Set(), codeReviewCategories: new Map(), phrases: new Map() });
+  const empty = (error) => ({ ok: false, error, correctness: new Set(), process: new Set(), codeReviewCategories: new Map(), phrases: new Map(), filedOverSites: new Set() });
   let data;
   let schema;
   try {
@@ -2327,12 +2406,13 @@ function loadCriterionClasses(root = process.cwd()) {
   const impact = data.impact
     ? { proseExtensions: [...data.impact.proseExtensions], lineComments: data.impact.lineComments.map((c) => ({ ...c })), blockComments: data.impact.blockComments.map((c) => ({ ...c })) }
     : NO_IMPACT_RULE;
-  const out = { ok: true, correctness: new Set(), process: new Set(), codeReviewCategories: new Map(), phrases: new Map(), impact };
+  const out = { ok: true, correctness: new Set(), process: new Set(), codeReviewCategories: new Map(), phrases: new Map(), filedOverSites: new Set(), impact };
   for (const c of data.criteria) {
     if (out.correctness.has(c.id) || out.process.has(c.id)) return empty(`${CRITERION_CLASSES_FILE.replace(/\\/g, '/')} lists ${c.id} twice`);
     out[c.class].add(c.id);
     out.codeReviewCategories.set(c.id, Array.isArray(c.codeReviewCategories) ? [...c.codeReviewCategories] : []);
     if (typeof c.phrase === 'string' && c.phrase.trim()) out.phrases.set(c.id, c.phrase.trim());
+    if (c.filedOverSites === true) out.filedOverSites.add(c.id);
   }
   return out;
 }
@@ -2584,7 +2664,8 @@ function scanCommentLine(line, state, b, quotes, lineComments, regex, ext = '') 
 
 /**
  * A finding's impact (#4021): the reviewer's own `impact` field when the Tier 3
- * document carries one, otherwise the parent-side rule of
+ * document carries one — `high` is never `low`, whatever its file or line
+ * (#4720) — otherwise the parent-side rule of
  * review-criterion-classes.json `impact` — a prose file, or a cited line that
  * is wholly comment text in its file's own syntax and whose comment block does
  * not immediately precede the code it documents (#4265, `documentsCode`), is
@@ -2592,7 +2673,7 @@ function scanCommentLine(line, state, b, quotes, lineComments, regex, ext = '') 
  * or null.
  */
 function findingImpact(finding, { rule, fileLines } = {}) {
-  if (finding && (finding.impact === 'low' || finding.impact === 'normal')) return { impact: finding.impact, source: 'reviewer' };
+  if (finding && REVIEWER_IMPACTS.includes(finding.impact)) return { impact: finding.impact, source: 'reviewer' };
   const r = rule || NO_IMPACT_RULE;
   const file = finding && finding.file ? String(finding.file).replace(/\\/g, '/') : '';
   const ext = path.posix.extname(file).toLowerCase();
@@ -2690,7 +2771,7 @@ const nextFailNote = (cycle, limit, last) => (cycle < limit ? 'a further fail bu
  *   fix   — a normal correctness finding the cycle can reach, no cycle spent:
  *           in the declared scope, or in its own file outside it (#4021) —
  *           named in `expandedScope` — unless that file is always-protected
- *           or another running member declares it (those wait in `toFile`);
+ *           or another running member declares it (those are in `toFile`, filed by this review, #4729);
  *   file  — the fallback: a finding the cycle cannot reach is filed
  *           `outsideScope`, one it reached but did not clear `stillFlagged`.
  * A normal finding the reviewer marks `outsideScope: true` — outside the
@@ -2702,8 +2783,9 @@ const nextFailNote = (cycle, limit, last) => (cycle < limit ? 'a further fail bu
  * can clear it (#3999), so it is never fixed and never filed — when the
  * review carries the plan's `restamp` note (#4243); without one it is
  * dispositioned like any other finding.
- * Low-impact findings never trigger the cycle and are never filed. The order
- * is fixed — no prompt chooses between fix and file.
+ * Low-impact findings never trigger the cycle and are never filed. "Normal"
+ * above is every finding that is not low, a reviewer's `high` included
+ * (#4720). The order is fixed — no prompt chooses between fix and file.
  *
  * `protectedPaths` (`[{pattern}]`; null when unreadable — nothing expands),
  * `peerScopes` (the paths the other running members declare; null when any
@@ -2752,6 +2834,34 @@ function correctnessDisposition({ tier3, classes, fixCycles = 0, reviewCycles = 
   };
 }
 
+/**
+ * The findings a review that does not admit files or logs at once (#4729):
+ * those no fix cycle takes — outside the acceptance criteria, outside the
+ * scope the cycle can reach, or low impact, flagged `outsideScope` or not
+ * (#4731) — as `{ toFile, notFiled }`. Read from the warn findings whatever
+ * the verdict: a `fail` finding is always fixed, so it is never one of them.
+ * `options` are correctnessDisposition()'s.
+ */
+function heldAtReview({ tier3, classes, root = process.cwd(), ...options } = {}) {
+  const none = { toFile: [], notFiled: [] };
+  if (!tier3 || tier3.skipped || tier3.ok === false) return none;
+  const warns = (tier3.findings || []).filter((f) => f && f.status === 'warn');
+  if (!warns.length) return none;
+  const disp = correctnessDisposition({ ...options, root, classes: classes || loadCriterionClasses(root), tier3: { ...tier3, verdict: 'warn', findings: warns }, fixCycles: 0 });
+  return { toFile: disp.toFile, notFiled: disp.notFiled };
+}
+
+/** A decision that does not admit, carrying its held findings (#4729), if any. */
+const withHeld = (decision, held) => (held.toFile.length || held.notFiled.length ? { ...decision, held } : decision);
+
+/** The fix message's split for a review with no correctness disposition: held findings are named apart (#4729). */
+const heldLines = (tier1, tier3, held) => {
+  // A low-impact one (`notFiled`) is logged, so it is not the cycle's either.
+  const apart = new Set([...held.toFile, ...held.notFiled].map((t) => t.finding));
+  if (!apart.size) return { fix: findingLines(tier1, tier3), filed: [] };
+  return dispositionLines(tier1, { toFix: (tier3.findings || []).filter((f) => !apart.has(f)), toFile: held.toFile });
+};
+
 /** The comment's `### Left to the parent's restamp` section, or none (#4233). */
 const restampLines = (restamp = []) => (restamp.length
   ? ['', "### Left to the parent's restamp", RESTAMP_NOTE, ...restamp.map((r) => `- ${mdAt(r.finding)} — ${String(r.finding.evidence || '').replace(/\n/g, ' ')}`)]
@@ -2766,13 +2876,13 @@ const lowImpactLines = (notFiled = []) => (notFiled.length
  * A correctness fix cycle's message lines (#4159), from the disposition's
  * split rather than every finding: `fix` holds the Tier 1 failures and the
  * `toFix` findings, for the fix instruction; `filed` names each `toFile`
- * finding with its reason under a line saying it is filed, not fixed — so the
+ * finding with its reason under a line saying it is filed or logged, not fixed, so the
  * implementer never spends the cycle on an outside-the-ACs finding.
  */
 function dispositionLines(tier1, disp) {
   const fix = findingLines(tier1, { findings: disp.toFix || [] });
   const filed = (disp.toFile || []).map(({ finding: f, reason }) => `- ${EMOJI[f.status] || f.status} ${f.criterion} ${at(f)} — ${f.evidence} — filed, not fixed: ${reason}`);
-  return { fix, filed: filed.length ? ['Filed as bugs, not fixed — leave these unchanged in this cycle:', ...filed] : [] };
+  return { fix, filed: filed.length ? ['Filed or logged, not fixed — leave these unchanged in this cycle:', ...filed] : [] };
 }
 
 /** The fix message's lines naming each path the cycle may expand into (#4021). */
@@ -2883,6 +2993,8 @@ function decideOutcome({ member = {}, tier1, tier3, fixCycles = 0, reviewCycles 
     return { action: 'merge', issue, fixCycles: cycles, ...correctnessFields, comment: { issue, body: formatFindingsComment({ issue, tier1, tier3, fixCycles: cycles, notFiled: correctnessFields.notFiled, restamp: correctnessFields.restamp }) } };
   }
   const findings = findingLines(tier1, tier3);
+  // #4729: what no fix cycle takes is filed or logged by this review.
+  const held = heldAtReview({ tier3, classes, root, declaredScope: (tier1 && tier1.scope && tier1.scope.declaredScope) || [], protectedPaths, peerScopes, fileLines, linesRoot: lineRoot });
   // #4117: a Tier 1 that failed only for an environmental reason, already
   // retried once inside runTier1, is not a finding in the member's code: it
   // halts on the environment and never spends — or reaches — the fix cycle.
@@ -2896,14 +3008,14 @@ function decideOutcome({ member = {}, tier1, tier3, fixCycles = 0, reviewCycles 
       ...addedLinesOf(added, addedNotStarted),
       `  Resume: once the condition clears (memory, file handles, a crashed runtime), re-run tier1 and outcome for #${issue} with the same --fix-cycles, or ${resumeOf(epic, selection, added, restored)}.`,
     ].join('\n');
-    return { action: 'halt', issue, attributedTo: 'environment', fixCycles: cycles, worktreeKept: member.worktreePath, findings, report };
+    return withHeld({ action: 'halt', issue, attributedTo: 'environment', fixCycles: cycles, worktreeKept: member.worktreePath, findings, report }, held);
   }
   if (tier1 && tier1.ok && isReviewerProcessFailure(tier3)) {
     if (reviewRetries === 0) {
       // The stray paths travel as data (#3226), so the parent can report and
       // clear them before re-snapshotting — never absorb them into the baseline.
       const stray = tier3.error === 'tier-3-wrote-outside-contract' && Array.isArray(tier3.outsideContract) ? { outsideContract: [...tier3.outsideContract] } : {};
-      const message = `Re-review: ${reviewerFailureLead(issue, tier3)}; re-spawn the reviewer once with the same request (its prompt, and its model and effort when present), the fix cycle unspent.`;
+      const message = `Re-review: ${reviewerFailureLead(issue, tier3)}; re-spawn the reviewer once with the same request (its prompt and description, and its model and effort when present), the fix cycle unspent.`;
       return { action: 're-review', issue, fixCycles: cycles, reviewRetry: 1, error: tier3.error, findings, message, ...stray };
     }
     const schemaInvalid = tier3.error === 'tier-3-schema-invalid';
@@ -2925,21 +3037,21 @@ function decideOutcome({ member = {}, tier1, tier3, fixCycles = 0, reviewCycles 
   // not a code defect — re-reviewed with the paths declared, no cycle spent.
   const recovered = scopeRecoveryPaths({ tier1, tier3, protectedPaths, peerScopes, recordedScope, root });
   if (recovered.length) {
-    return { action: 're-review', issue, fixCycles: cycles, scopeRecovery: true, expandedScope: recovered, findings };
+    return withHeld({ action: 're-review', issue, fixCycles: cycles, scopeRecovery: true, expandedScope: recovered, findings }, held);
   }
   if (cycles < limit) {
     // #4159: a correctness warn lists what the cycle fixes; filed findings are named apart.
-    const split = disp && disp.action === 'fix' ? dispositionLines(tier1, disp) : { fix: findings, filed: [] };
+    const split = disp && disp.action === 'fix' ? dispositionLines(tier1, disp) : heldLines(tier1, tier3, held);
     const message = [
       `Merge-Back Review findings for #${issue} — fix cycle ${cycles + 1} of ${limit}`,
       ...split.fix,
-      ...(disp ? [`The verdict is warn, but ${disp.toFix.length} finding${disp.toFix.length === 1 ? ' is' : 's are'} on a correctness criterion: fix ${disp.toFix.length === 1 ? 'it' : 'them'} before merge (#3907).`] : []),
+      ...(disp && disp.toFix.length ? [`The verdict is warn, but ${disp.toFix.length} finding${disp.toFix.length === 1 ? ' is' : 's are'} on a correctness criterion: fix ${disp.toFix.length === 1 ? 'it' : 'them'} before merge (#3907).`] : []),
       ...expansionLines(correctnessFields.expandedScope),
       ...unclassifiedLines(correctnessFields.unclassified),
       `Fix these in your worktree (${member.worktreePath}) and commit each fix as \`Refs #${issue} — <what>\`. Do not push, do not merge, do not move the issue. Reply when done; every tier re-runs once, and ${nextFailNote(cycles + 1, limit, 'a second fail halts the run')}.`,
       ...split.filed,
     ].join('\n');
-    return { action: 'send-findings', issue, to: member.agent, worktreePath: member.worktreePath, fixCycle: cycles + 1, rerunAllTiers: true, findings, ...correctnessFields, message };
+    return withHeld({ action: 'send-findings', issue, to: member.agent, worktreePath: member.worktreePath, fixCycle: cycles + 1, rerunAllTiers: true, findings, ...correctnessFields, message }, held);
   }
   const report = [
     `Halted: Merge-Back Review Gate failed for #${issue} after ${cyclesSpent(cycles)}${resumedFromCompaction ? ' (resumed after compaction — the resumed re-run was the cycle)' : ''}.`,
@@ -2950,7 +3062,7 @@ function decideOutcome({ member = {}, tier1, tier3, fixCycles = 0, reviewCycles 
     ...addedLinesOf(added, addedNotStarted),
     `  Resume: fix in the kept worktree, then ${resumeOf(epic, selection, added, restored)}.`,
   ].join('\n');
-  return { action: 'halt', issue, worktreeKept: member.worktreePath, findings, report };
+  return withHeld({ action: 'halt', issue, worktreeKept: member.worktreePath, findings, report }, held);
 }
 
 /**
@@ -3225,6 +3337,8 @@ function decideReviewOutcome({ issue, tier3, fixCycles = 0, reviewCycles = 1, re
   if (tier3.verdict === 'pass' || (tier3.verdict === 'warn' && disp && disp.action !== 'fix')) {
     return { action: 'proceed', issue, verdict: tier3.verdict, fixCycles, ...correctnessFields, comment: { issue, body: formatReviewComment({ issue, tier3, fixCycles, notFiled: correctnessFields.notFiled, restamp: correctnessFields.restamp }) } };
   }
+  // #4729: what no fix cycle takes is filed or logged by this review.
+  const held = heldAtReview({ tier3, classes, root, declaredScope, protectedPaths, peerScopes, fileLines });
   if (disp && disp.action === 'fix') {
     // #4159: only the toFix findings sit under the fix instruction; filed ones are named apart.
     const split = dispositionLines(null, disp);
@@ -3237,12 +3351,12 @@ function decideReviewOutcome({ issue, tier3, fixCycles = 0, reviewCycles = 1, re
       `Fix each in a \`Refs #${issue} — <what>\` commit, re-run the sweep, then re-review; a correctness finding the re-review still flags is filed as a bug, and a fail halts before in_review.`,
       ...split.filed,
     ].join('\n');
-    return { action: 'fix', issue, fixCycle: fixCycles + 1, rereview: true, findings: findingLines(null, tier3), ...correctnessFields, message };
+    return withHeld({ action: 'fix', issue, fixCycle: fixCycles + 1, rereview: true, findings: findingLines(null, tier3), ...correctnessFields, message }, held);
   }
   const findings = findingLines(null, tier3);
   if (isReviewerProcessFailure(tier3)) {
     if (reviewRetries === 0) {
-      const message = `Re-review: ${reviewerFailureLead(issue, tier3)}; re-spawn the reviewer once with the same request (its prompt, and its model and effort when present), the fix cycle unspent.`;
+      const message = `Re-review: ${reviewerFailureLead(issue, tier3)}; re-spawn the reviewer once with the same request (its prompt and description, and its model and effort when present), the fix cycle unspent.`;
       return { action: 're-review', issue, fixCycles, reviewRetry: 1, error: tier3.error, findings, message };
     }
     return {
@@ -3251,13 +3365,14 @@ function decideReviewOutcome({ issue, tier3, fixCycles = 0, reviewCycles = 1, re
     };
   }
   if (fixCycles < limit) {
-    const message = [`Work Review findings for #${issue} — fix cycle ${fixCycles + 1} of ${limit}`, ...findings, `Fix each in a \`Refs #${issue} — <what>\` commit, re-run the sweep, then re-review; ${nextFailNote(fixCycles + 1, limit, 'a second fail halts before in_review')}.`].join('\n');
-    return { action: 'fix', issue, fixCycle: fixCycles + 1, rereview: true, findings, restamp: correctnessFields.restamp, message };
+    const split = heldLines(null, tier3, held);
+    const message = [`Work Review findings for #${issue} — fix cycle ${fixCycles + 1} of ${limit}`, ...split.fix, `Fix each in a \`Refs #${issue} — <what>\` commit, re-run the sweep, then re-review; ${nextFailNote(fixCycles + 1, limit, 'a second fail halts before in_review')}.`, ...split.filed].join('\n');
+    return withHeld({ action: 'fix', issue, fixCycle: fixCycles + 1, rereview: true, findings, restamp: correctnessFields.restamp, message }, held);
   }
-  return {
+  return withHeld({
     action: 'halt', issue, findings,
     report: [`Halted before in_review: the review of #${issue} failed again after ${cyclesSpent(fixCycles)}.`, '  Findings (file:line):', ...findings.map((l) => `  ${l}`), `  Resume: fix, commit Refs #${issue}, then /work ${issue}.`].join('\n'),
-  };
+  }, held);
 }
 
 // ─── Correctness fix cycle: record and filing fallback (#3907) ───
@@ -3275,13 +3390,15 @@ const fixRecordFile = (n) => `.tmp-gate-${n}-fix-record.json`;
 const sameFinding = (a, b) => !!(a && b && a.criterion === b.criterion && String(a.file || '') === String(b.file || ''));
 /** Whether two findings carry the same reviewer `outsideScope` flag (#4160). */
 const sameOutsideScope = (a, b) => (a.outsideScope === true) === (b.outsideScope === true);
-
+/** Whether two findings say the same thing, whitespace aside (#4722). */
+const sameEvidence = (a, b) => String(a.evidence || '').replace(/\s+/g, ' ').trim() === String(b.evidence || '').replace(/\s+/g, ' ').trim();
 /**
  * Pair each earlier finding with at most one later finding on the same
- * criterion and file — the nearest line first, since a fix moves lines — so
- * two findings of one criterion in one file are never conflated. Flag-aware
- * (#4160): a pair whose reviewer `outsideScope` flags differ ranks after
- * every same-flag pair, so it forms only when no same-flag partner is left.
+ * criterion and file, so two findings of one criterion in one file are never
+ * conflated. A pair with the same evidence ranks first, so a repeat in the same
+ * words is never lost to a nearer or same-flag finding (#4722); then flag-aware
+ * (#4160): a pair whose reviewer `outsideScope` flags differ ranks after every
+ * same-flag pair; then the nearest line, since a fix moves lines.
  * Returns a Map from the earlier finding to its later match (absent: no match).
  */
 function pairFindings(earlier = [], later = []) {
@@ -3291,10 +3408,11 @@ function pairFindings(earlier = [], later = []) {
     if (!sameFinding(e, l)) return;
     const a = lineOf(e);
     const b = lineOf(l);
+    const textMismatch = sameEvidence(e, l) ? 0 : 1;
     const flagMismatch = sameOutsideScope(e, l) ? 0 : 1;
-    candidates.push({ i, j, flagMismatch, d: a === null || b === null ? Number.MAX_SAFE_INTEGER : Math.abs(a - b) });
+    candidates.push({ i, j, textMismatch, flagMismatch, d: a === null || b === null ? Number.MAX_SAFE_INTEGER : Math.abs(a - b) });
   }));
-  candidates.sort((x, y) => x.flagMismatch - y.flagMismatch || x.d - y.d || x.i - y.i || x.j - y.j);
+  candidates.sort((x, y) => x.textMismatch - y.textMismatch || x.flagMismatch - y.flagMismatch || x.d - y.d || x.i - y.i || x.j - y.j);
   const usedE = new Set();
   const usedL = new Set();
   const out = new Map();
@@ -3306,6 +3424,127 @@ function pairFindings(earlier = [], later = []) {
   }
   return out;
 }
+
+/** Lines between two findings of one file; further than any where either has no line or they differ. */
+const lineApart = (a, b) => (normFile(a.file) === normFile(b.file) && Number.isInteger(a.line) && Number.isInteger(b.line) ? Math.abs(a.line - b.line) : Number.MAX_SAFE_INTEGER);
+
+/**
+ * pairFindings() of a fix cycle's findings (`earlier`) with a later review's,
+ * once the records have taken theirs (#4729). `repeatsOf(f)` names the records
+ * f repeats. A record takes f — no cycle finding is then paired with it — only
+ * where it fits f better than each of them, one finding per record. Doubt goes
+ * to the cycle finding: one still flagged is never listed as fixed.
+ */
+function pairBesideRecords(earlier, later, repeatsOf) {
+  const fitsBetter = (r, p, f) => {
+    // `p` restates `r`: one finding under both.
+    if ((p.restates || []).includes(r.id) || isRecordOf(r, p)) return false;
+    if (sameEvidence(p, f) !== sameEvidence(r, f)) return sameEvidence(r, f);
+    if ((lineApart(p, f) === 0) !== (lineApart(r, f) === 0)) return lineApart(r, f) === 0;
+    return !sameOutsideScope(p, f) || lineApart(r, f) < lineApart(p, f);
+  };
+  const claims = later.flatMap((f) => repeatsOf(f)
+    .filter((r) => earlier.every((p) => !sameFinding(p, f) || fitsBetter(r, p, f)))
+    .map((r) => ({ r, f })));
+  claims.sort((x, y) => lineApart(x.r, x.f) - lineApart(y.r, y.f));
+  const used = new Set();
+  const taken = new Set();
+  for (const { r, f } of claims) {
+    if (used.has(r) || taken.has(f)) continue;
+    used.add(r);
+    taken.add(f);
+  }
+  return pairFindings(earlier, later.filter((f) => !taken.has(f)));
+}
+
+// ─── Findings already filed or logged (#4729) ───
+//
+// A finding has no ID, so the fix record keeps each filed or logged one's
+// criterion, file, line, evidence and where it went, under an `id` and the
+// stamp of the review that raised it. A re-run of that review files and logs
+// nothing twice. A later review's finding is a repeat only on a checked word:
+// the same file, criterion and wording, or the parent session's `repeatOf`.
+// Line distance proves nothing: everything else is filed or logged, naming any
+// record near it. A missed repeat costs a duplicate, a false one a bug.
+
+/** The stamp of one review: a re-run reads the same review file, a later review another. */
+const reviewStamp = (tier3) => sha256(JSON.stringify([(tier3 && tier3.range) || null,
+  ((tier3 && tier3.findings) || []).map((f) => [f.criterion, f.file || null, f.line === undefined ? null : f.line, f.status, f.evidence])])).slice(0, 16);
+
+/** Whether `record` records this very finding (#4722: the evidence tells two at one line apart). */
+const isRecordOf = (record, f) => record.criterion === f.criterion && String(record.file || '') === String(f.file || '')
+  && record.line === lineOrNull(f.line) && sameEvidence(record, f);
+
+/** A record's name in the fix record, which a classification's `repeatOf` gives. */
+const recordId = (review, f) => `rec-${sha256(JSON.stringify([review || null, f.criterion, f.file || null, lineOrNull(f.line), f.evidence || ''])).slice(0, 8)}`;
+
+const findingKey = (f) => JSON.stringify([f.criterion, f.file || null, lineOrNull(f.line), f.evidence || '']);
+
+/** Whether `f` says what `record` says, of its file and criterion: a repeat wherever it now sits. */
+const inSameWords = (record, f) => record.criterion === f.criterion && normFile(record.file) === normFile(f.file) && sameEvidence(record, f);
+
+/** Whether `f` lies within GROUP_LINE_WINDOW lines of `record` in its file: named with it, never a repeat for that. */
+const isNear = (record, f) => !!normFile(f.file) && normFile(record.file) === normFile(f.file)
+  && Number.isInteger(record.line) && Number.isInteger(f.line) && Math.abs(record.line - f.line) <= GROUP_LINE_WINDOW;
+
+/** Whether a classification entry gives a `repeatOf`; whether it quotes `evidence` (a blank one quotes none). */
+const claimsRepeat = (c) => !!c && typeof c === 'object' && c.repeatOf !== undefined && c.repeatOf !== null;
+const quotesEvidence = (c) => c.evidence !== undefined && c.evidence !== null && String(c.evidence).trim() !== '';
+
+/** The records a `repeatOf` names: by `id`, or a filed one by its issue number. */
+function recordsNamed(records, value) {
+  const number = /^#?\d+$/.test(String(value)) ? Number(String(value).replace('#', '')) : null;
+  return records.filter((r) => (number === null ? r.id === value : r.number === number));
+}
+
+/**
+ * The classifications' `repeatOf` entries (#4729) against `findings`, this
+ * review's, and `earlier`, the records of earlier reviews: `named` maps a
+ * findingKey to the records it repeats, `refused` says why each other entry
+ * was not honored. An entry applies to one finding, the one at its criterion,
+ * file and line — picked by its `evidence` where it gives one, and it must
+ * where two sit there. Anything uncertain is refused: the finding is then
+ * filed or logged like any other.
+ */
+function repeatsByClassification(classifications, findings, earlier) {
+  const claims = new Map();
+  const refused = [];
+  for (const c of Array.isArray(classifications) ? classifications : []) {
+    if (!claimsRepeat(c)) continue;
+    const refuse = (why) => refused.push(`repeatOf ${JSON.stringify(c.repeatOf)} for ${findingAt(c)} not honored: ${why}`);
+    const here = findings.filter((f) => f.criterion === c.criterion && normFile(f.file) === normFile(c.file) && lineOrNull(f.line) === lineOrNull(c.line));
+    const meant = quotesEvidence(c) ? here.filter((f) => sameEvidence(f, c)) : here;
+    const records = ['string', 'number'].includes(typeof c.repeatOf) ? recordsNamed(earlier, c.repeatOf) : [];
+    if (!here.length) refuse('it matches no finding of this review');
+    else if (!meant.length) refuse('its `evidence` is that of no finding there');
+    else if (meant.length > 1) refuse('it matches more than one finding; give the `evidence` of the one it means');
+    else if (!records.length) refuse('it names no record of an earlier review');
+    else {
+      const key = findingKey(meant[0]);
+      claims.set(key, [...(claims.get(key) || []), { records, refuse }]);
+    }
+  }
+  const named = new Map();
+  for (const [key, list] of claims) {
+    // Two entries naming different records for one finding settle nothing.
+    if (new Set(list.map((x) => JSON.stringify(x.records.map(recordRef)))).size > 1) list.forEach((x) => x.refuse('the entries for that finding name different records'));
+    else named.set(key, list[0].records);
+  }
+  return { named, refused };
+}
+
+const numberText = (n) => (Number.isInteger(n) ? `#${n}` : '(number not reported — check the board)');
+/** Where a record went, as a finding naming it says it: the issue, or the log file. */
+const recordRef = (r) => ({ criterion: r.criterion, file: r.file, line: r.line, ...(r.log ? { log: r.log } : { number: r.number }) });
+const refText = (r) => `${r.log ? `the log entry in \`${r.log}\`` : numberText(r.number)} (${findingAt(r)})`;
+
+/** The comment's section naming each repeat beside what it repeats, or none (#4729). */
+const repeatLines = (repeats = []) => (repeats.length
+  ? ['', '### Repeats of findings already filed or logged',
+    'None was filed or logged again: each has the file, criterion and words of the recorded finding, or the parent session\'s classification names it.',
+    ...repeats.map((r) => `- ${mdAt(r)} — ${String(r.evidence || '').replace(/\n/g, ' ')} — repeat of ${r.of.map(refText).join(', ')}`)]
+  : []);
+
 const findingAt = (f) => `${f.criterion} ${at(f)}`;
 const mdAt = (f) => `${f.criterion} \`${f.file || '(no file)'}\`${f.line === null || f.line === undefined ? '' : `:${f.line}`}`;
 
@@ -3395,22 +3634,373 @@ function findingTitle({ finding, phrase = null, name = null }) {
   return title;
 }
 
+// ─── Every site of a cross-site finding (#4705) ───
+//
+// A finding carries one file and line. Its other sites are the reviewer's
+// `sites` (#4716) or, for a finding with no such field, those read from the
+// free-text evidence. Which criteria are filed over every site is data:
+// `filedOverSites` in review-criterion-classes.json.
+
+/** The `:line` or `:start-end` of a reference. */
+const LINE_NUMBER = /:(\d+)[-–]?(\d*)/g;
+
+/** A line number ending a text: what follows it is a column, not a reference. */
+const ENDS_IN_LINE_NUMBER = /:\d+[-–]?\d*$/;
+
+/** The path token ending a text, and any quotes or `**` closing after it; an apostrophe between letters is part of the path. */
+const PATH_TOKEN = /(?<![\p{L}\p{M}\p{N}_$@+.\-/\\()[\]])((?:[\p{L}\p{M}\p{N}_$@+.\-/\\()[\]]|(?<=[\p{L}\p{N}])['’](?=[\p{L}\p{N}]))+)((?:`|"|'|\*\*)*)$/u;
+
+/** A markdown link's text, before the parentheses holding its path. */
+const LINK_TEXT = /^\[?[^[\]()]*\](?=\()/;
+
+/** `token` from after its last bracket or parenthesis left open: that one is the sentence's, a closed pair a route segment's. */
+function afterUnclosed(token) {
+  const open = [];
+  for (let i = 0; i < token.length; i++) {
+    if (token[i] === '(' || token[i] === '[') open.push(i);
+    else if (token[i] === ')' || token[i] === ']') open.pop();
+  }
+  return open.length ? token.slice(open[open.length - 1] + 1) : token;
+}
+
+/** Whether the parenthesis opening `text` is the one its last character closes. */
+function isWrappedInParentheses(text) {
+  if (!text.startsWith('(') || !text.endsWith(')')) return false;
+  let depth = 0;
+  for (let i = 0; i < text.length - 1; i++) {
+    if (text[i] === '(') depth++;
+    else if (text[i] === ')' && --depth === 0) return false;
+  }
+  return true;
+}
+
+/** `name` without the parentheses around the whole of it. */
+function withoutParentheses(name) {
+  let inner = name;
+  while (isWrappedInParentheses(inner)) inner = inner.slice(1, -1);
+  return inner;
+}
+
+/** `token` without the sentence's brackets: a markdown link's text, one left open, a closing one it never opened, parentheses around the whole. */
+function unwrapped(token) {
+  const count = (text, re) => (text.match(re) || []).length;
+  let name = afterUnclosed(token).replace(LINK_TEXT, '');
+  while (/[)\]]$/.test(name) && count(name, /[)\]]/g) > count(name, /[([]/g)) name = name.slice(0, -1);
+  return withoutParentheses(name);
+}
+
+/** The text inside the double quotes, backticks or `**` that `text` ends with — the innermost, parentheses around them aside — or null. */
+function closedSpan(text) {
+  let rest = text;
+  let span = null;
+  for (;;) {
+    const bare = rest.replace(/\)+$/, '');
+    const mark = /(\*\*|"|`)$/.exec(bare)?.[1];
+    if (!mark) return span;
+    const end = bare.length - mark.length;
+    const open = bare.lastIndexOf(mark, end - mark.length);
+    const inner = open < 0 ? '' : bare.slice(open + mark.length, end);
+    if (!inner || inner !== inner.trim()) return span;
+    span = rest = inner;
+  }
+}
+
+/**
+ * The path text of a reference whose line number stands inside the delimiters
+ * closing in `after`, or null. It is one word: text holding a space there is a
+ * phrase or a command (`see a.js:2`), not a delimited path.
+ */
+function enclosingSpan(before, after) {
+  const mark = /^(\*\*|"|`)/.exec(after.replace(/^:\d+/, '').replace(/^\)+/, ''))?.[1];
+  const open = mark ? before.lastIndexOf(mark) : -1;
+  if (open < 0) return null;
+  const inner = before.slice(open + mark.length);
+  return inner && !/\s/.test(inner) ? inner : null;
+}
+
+/**
+ * The `path` text of a delimited reference, spaces included, `before` its colon
+ * and `after` its line number, and whether the span is a `phrase` whatever is on
+ * disk: one holding another reference, a time or a URL. Null when undelimited.
+ */
+function delimitedPath(before, after) {
+  const span = closedSpan(before) ?? enclosingSpan(before, after);
+  if (span === null) return null;
+  return { path: withoutParentheses(span.replace(LINK_TEXT, '')), phrase: /:\d|:\/\//.test(span) };
+}
+
+/** A path with forward slashes and no leading ./ */
+const repoPath = (f) => normFile(f).replace(/^(?:\.\/)+/, '');
+
+/** Files commonly kept with no extension: each, delimited, is a site even where the root does not hold it yet, as on a member branch. */
+const EXTENSIONLESS_FILE = /^(?:Dockerfile|Containerfile|Makefile|Jenkinsfile|Procfile|Rakefile|Gemfile|Vagrantfile|Brewfile|Justfile|Caddyfile|CODEOWNERS|LICENSE|NOTICE|README)$/;
+
+/** A last label that makes a bare dotted name, unless a dotfile, a host (`api.github.com:443`); none is a common source file extension. */
+const HOST_SUFFIX = /\.(?:com|net|org|io|ai|co|gov|edu|local|localhost|internal|lan|cloud|uk|de|fr|eu|us|jp|cn|nl)$/i;
+
+/** Whether `file`, a name read from a finding's evidence, is a file inside `root`; a path leaving it is never looked at. */
+function isFileUnder(root, file) {
+  const base = path.resolve(root);
+  const abs = path.resolve(base, file);
+  if (!abs.startsWith(base + path.sep)) return false;
+  try {
+    return require('fs').statSync(abs).isFile();
+  } catch (_e) {
+    return false;
+  }
+}
+
+/**
+ * Whether the path of a delimited reference, which the root need not hold, names
+ * a file. With a directory, its last name holds a letter. A bare name is a file
+ * the root holds, a known extensionless one, a dotfile, or has an extension that
+ * does not make it a host.
+ */
+function isSitePath(file, root) {
+  if (file.includes('/')) return /\/[^/]*\p{L}[^/]*$/u.test(file);
+  return EXTENSIONLESS_FILE.test(file) || (/\.[A-Za-z]\w*$/.test(file) && (file.startsWith('.') || !HOST_SUFFIX.test(file))) || isFileUnder(root, file);
+}
+
+// A path may hold a space or another character PATH_TOKEN does not, so a token
+// can be the tail of a name. A delimited path is read whole, unless only a path
+// it ends with is on disk; an undelimited one is listed only as a file the root
+// holds, never guessed from its words (#4711).
+
+/**
+ * Where a path may begin: at a word, or just after the bracket or markup that
+ * opens one inside a word (`](docs/My Guide.md`) — but not after a quote or
+ * apostrophe a letter runs into, which is part of a name.
+ */
+const PATH_START = /(?<=^|[ \t([<`*]|(?<![\p{L}\p{M}\p{N}_])["'])[^ \t]/gu;
+
+/** How far before a reference, in characters, the start of its path is looked for. */
+const PATH_REACH = 1024;
+
+/** A character that carries a name on, so a token right after it is that name's tail. */
+const GLUED = /(?:[}~%#&]|[\p{L}\p{M}\p{N}_]["'’])$/u;
+
+/** A drive letter, which a path beginning with a separator has lost. */
+const DRIVE = /(?<![\p{L}\p{N}])[A-Za-z]:$/u;
+
+/**
+ * Whether a directory precedes the word after `text`: of the words before it,
+ * back to one that ends a name or a clause (an extension, a line number,
+ * punctuation) or is a URL, one holds a separator (`docs/My `, `docs/old My `).
+ * A whole word in parentheses ends nothing: a name may hold one (`My (v2)`).
+ */
+function followsDirectory(text) {
+  // The lookbehind keeps a long run of openers that does not end the text from backtracking.
+  const words = text.replace(/(?<![([<`*"'])[([<`*"']+$/, '').replace(/(?<=[ \t])\([^()]*\)(?=[ \t])/g, '').split(/[ \t]+/);
+  if (words.pop() !== '') return false;
+  while (words.length) {
+    const word = words.pop();
+    if (word.includes('://') || /\.[A-Za-z]\w*$|:\d[\d\-–]*$|[,;:.!?)\]}>"'’`*]$/.test(word)) return false;
+    if (/[/\\]/.test(word)) return true;
+  }
+  return false;
+}
+
+/**
+ * The token of an undelimited reference ending `prefix` as `name`, and the
+ * `paths` it may stand for, longest first: that token begun at each earlier
+ * place a path may begin, then the token itself unless what precedes it shows it
+ * to be the tail of a name. The tail of an absent spaced path that is itself a
+ * file is listed: nothing tells `My Guide.md` from prose naming `Guide.md`. Of
+ * them, `short` may be a shortened path: not one a directory precedes. (Nor
+ * can `My store.js` be told from `and store.js`.) Null when there is no token.
+ */
+function undelimitedReference(text) {
+  // A markdown link's `(<target>)` is read as `(target)`, its closing bracket no part of the path.
+  const prefix = text.replace(/\]\(<([^<>]+)>\)$/, ']($1)');
+  const match = PATH_TOKEN.exec(prefix);
+  if (!match) return null;
+  const [, token, closer] = match;
+  const name = unwrapped(token);
+  if (!name || name.startsWith('//')) return null;
+  const start = token.lastIndexOf(name);
+  const before = prefix.slice(0, match.index + start);
+  // As written, too: a closing bracket taken for the sentence's may be the name's own (`Guide (v2)`).
+  const written = token.slice(start);
+  const paths = [];
+  const short = new Set();
+  const add = (from, ...names) => {
+    const inDirectory = followsDirectory(before.slice(Math.max(0, from - PATH_REACH), from));
+    for (const each of names) {
+      const file = repoPath(`${before.slice(from)}${each}`);
+      paths.push(file);
+      if (!inDirectory) short.add(file);
+    }
+  };
+  for (const { index } of before.matchAll(PATH_START)) {
+    if (before.length - index <= PATH_REACH) add(index, ...new Set([written, name]));
+  }
+  // A quote or ** closing after a name a space precedes opened further back, around the whole path.
+  const cut = GLUED.test(before) || (closer && /[ \t]$/.test(before)) || (/^[/\\]/.test(name) && DRIVE.test(before));
+  if (!cut) add(before.length, name);
+  return { name: repoPath(name), paths, short };
+}
+
+/**
+ * A delimited path as `name`, and the `paths` it may stand for: itself, then,
+ * where it holds a space, the paths it ends with — one that is a file, or a
+ * shortened one written in full, makes the words before it a phrase
+ * (`` `see lib/a.js`:3 ``). Those are `short` as in an undelimited reference.
+ */
+function delimitedReference(span) {
+  const name = repoPath(span);
+  const ending = /\s/.test(name) ? undelimitedReference(span) : null;
+  return { name, paths: [name, ...(ending?.paths || [])], short: new Set([name, ...(ending?.short || [])]) };
+}
+
+/**
+ * The reference whose line number stands between `before` and `after`, as its
+ * `name`, the `paths` it may stand for, those of them that may be `short`ened
+ * ones, and whether it `isDelimited` — one path, listed though the root lacks it.
+ * Null when nothing there is one.
+ */
+function referenceAt(before, after) {
+  const delimited = delimitedPath(before, after);
+  const isDelimited = delimited !== null && !delimited.phrase;
+  let written;
+  if (delimited === null) written = undelimitedReference(before);
+  // A phrase is read as undelimited: it is listed as the file it ends with, never whole.
+  else written = delimited.phrase ? undelimitedReference(delimited.path) : delimitedReference(delimited.path);
+  return written && { ...written, isDelimited };
+}
+
+/**
+ * Every `path:line` reference in a finding's evidence, as `{ file, lines }`, the
+ * file as repoPath() writes it; `unlisted` counts those naming no file under the
+ * root that are none of the sites listed, `anchor` among them. A shortened path
+ * (`store.js`) that ends exactly one path the finding names in full is that
+ * path, unless the root holds a file by the short name itself.
+ */
+function evidenceReferences(evidence, root, anchorFile, anchor) {
+  const found = [];
+  for (const line of String(evidence || '').split('\n')) {
+    for (const { 0: number, 1: start, 2: end, index } of line.matchAll(LINE_NUMBER)) {
+      const prefix = line.slice(0, index);
+      if (ENDS_IN_LINE_NUMBER.test(prefix)) continue;
+      const reference = referenceAt(prefix, line.slice(index + number.length));
+      const lines = `${start}${end && end !== start ? `-${end}` : ''}`;
+      if (reference) found.push({ ...reference, lines });
+    }
+  }
+  // The anchor's file is the finding's own word, not a guess: held even where the root lacks it, as on a member branch.
+  const held = (file) => file === anchorFile || isFileUnder(root, file);
+  // Every name written, listed or not: one absent from the root still makes a short name ambiguous.
+  const named = [anchorFile, ...found.map(({ name, paths, isDelimited }) => paths.find(held) || (!isDelimited && paths[paths.length - 1]) || name)];
+  const inFull = (file) => {
+    const longer = [...new Set(named.filter((n) => n.endsWith(`/${file}`)))];
+    return longer.length === 1 && !held(file) ? longer[0] : file;
+  };
+  /** The paths `reference` may stand for, each that may be a shortened one written in full. */
+  const resolved = ({ paths, short }) => paths.map((p) => (short.has(p) ? inFull(p) : p));
+  const refs = [];
+  const absent = [];
+  for (const reference of found) {
+    const { name, isDelimited, lines } = reference;
+    let file = resolved(reference).find(held);
+    // A delimited path with nothing of it on disk is listed as written.
+    if (!file && isDelimited && !name.startsWith('//') && isSitePath(name, root)) file = inFull(name);
+    if (file) refs.push({ file, lines });
+    // Only a name that reads as a file was one: not a time, or a host and port.
+    else if (!isDelimited && isSitePath(name, root)) absent.push(reference);
+  }
+  const listed = new Set([anchor, ...refs.map((r) => `${r.file}:${r.lines}`)]);
+  const unlisted = absent.filter((reference) => !resolved(reference).some((p) => listed.has(`${p}:${reference.lines}`))).length;
+  return { refs, unlisted };
+}
+
+/**
+ * A `sites` entry (#4716) as `file:line`, or null when it is not one: the file a
+ * relative path, holding nothing that would break out of the code span it is
+ * written in, and the line a positive whole number. The entry is the
+ * reviewer's, so nothing about its shape is assumed. The file is only ever
+ * written into the issue, never opened.
+ */
+function reportedSite(entry) {
+  const { file, line } = entry || {};
+  if (typeof file !== 'string' || !Number.isSafeInteger(line) || line < 1) return null;
+  // Checked as it will be written: a leading `./` dropped can uncover a root or a drive.
+  const name = repoPath(file.trim());
+  // win32 counts a leading separator too, so it covers POSIX and UNC; a drive letter alone is drive-relative.
+  if (!name || path.win32.isAbsolute(name) || /^[A-Za-z]:/.test(name) || /[`\p{Cc}\u2028\u2029]/u.test(name)) return null;
+  return `${name}:${line}`;
+}
+
+/**
+ * A finding's `sites` as `file:line` texts, and what the filed note says of
+ * them: that none was valid, where none was, and how many entries are not
+ * listed. A value that is no array holds no entry.
+ */
+function reportedSites(sites) {
+  const entries = Array.isArray(sites) ? sites : [];
+  const listed = entries.map(reportedSite).filter(Boolean);
+  const invalid = entries.length - listed.length;
+  let note = `sites reported by the reviewer${listed.length ? '' : '; no valid site was reported'}`;
+  if (invalid) {
+    const [noun, verb] = invalid === 1 ? ['entry', 'is'] : ['entries', 'are'];
+    note += `; ${invalid} \`sites\` ${noun} ${verb} invalid and ${verb} not listed`;
+  }
+  return { listed, note };
+}
+
+/** The `path:line` sites a finding's evidence names, and what the filed note says of them. */
+function evidenceSites(evidence, root, anchorFile, anchor) {
+  const { refs, unlisted } = evidenceReferences(evidence, root, anchorFile, anchor);
+  const listed = refs.map((r) => `${r.file}:${r.lines}`);
+  let more = listed.some((s) => s !== anchor) ? '' : '; the evidence named no other site';
+  if (unlisted) {
+    const [noun, verb] = unlisted === 1 ? ['reference', 'is'] : ['references', 'are'];
+    more = `; ${unlisted} ${noun} in the evidence named no file under the root and ${verb} not listed`;
+  }
+  return { listed, note: `sites read from the evidence${more}` };
+}
+
+/**
+ * The scope and acceptance criterion of a filedOverSites finding, over its
+ * anchor and its other sites: the reviewer's `sites` (#4716), else every one its
+ * evidence names. Their note says which of the two the sites came from and what
+ * was left out: invalid `sites` entries, or evidence references naming no file
+ * under the root.
+ */
+function siteClauses(finding, root) {
+  const anchorFile = repoPath(finding.file);
+  const anchor = at({ file: anchorFile, line: finding.line });
+  const { listed, note: said } = finding.sites !== undefined
+    ? reportedSites(finding.sites)
+    : evidenceSites(finding.evidence, root, anchorFile, anchor);
+  const sites = [...new Set([anchor, ...listed])].map((s) => `\`${s}\``).join(', ');
+  const note = ` (${said})`;
+  return {
+    inScope: `The ${finding.criterion} finding at ${sites}${note}`,
+    acceptanceCriteria: [`The \`${finding.criterion}\` finding is fixed at every site it names — ${sites} — with a test that fails without the fix${note}`],
+  };
+}
+
 /**
  * The file-issue.js entry for one finding the fix cycle did not resolve.
  * `phrase` and `name` lead its title; either left undefined is read from
- * `root` (#4039). A reviewer-written `finding.title` replaces that title
- * (#4324); the body keeps the criterion id, file:line and evidence either way.
+ * `root` (#4039), as is `overSites` — whether the scope and acceptance criterion
+ * cover every site of the finding (#4705, siteClauses). A reviewer-written
+ * `finding.title` replaces that title (#4324); the body keeps the criterion id,
+ * file:line and evidence either way.
+ *
+ * `branch` is the member branch the finding's code is on (#4729), named in the
+ * description when given.
  *
  * `priority` is the filing decision's (#4340, decideFiling): the rubric class
  * priority, or the file threshold for a raised or unclassified finding. It is
  * never defaulted here — an entry without one is refused by file-issue.js,
  * never filed at a guessed level. `severity` is the class's, when it has one.
  */
-function buildFindingBug({ issue, finding, reason, categories = [], phrase, name, priority, severity = 'medium', root = process.cwd() }) {
+function buildFindingBug({ issue, finding, reason, categories = [], phrase, name, overSites, priority, severity = 'medium', root = process.cwd(), branch = null }) {
   const where = at(finding);
   const evidence = finding.evidence || '(no evidence recorded)';
   const lead = phrase === undefined ? (loadCriterionClasses(root).phrases.get(finding.criterion) || null) : phrase;
   const named = name === undefined ? (loadCriterionNames(root).get(finding.criterion) || null) : name;
+  const everySite = overSites === undefined ? loadCriterionClasses(root).filedOverSites.has(finding.criterion) : overSites;
   return {
     type: 'bug',
     title: findingTitle({ finding, phrase: lead, name: named }),
@@ -3422,6 +4012,7 @@ function buildFindingBug({ issue, finding, reason, categories = [], phrase, name
         '',
         `**Evidence:** ${evidence}`,
         '',
+        ...(branch ? [`**Code:** on member branch \`${branch}\`, not merged when this was filed (#4729).`, ''] : []),
         formatFindingMarker({ issue, finding, categories }),
       ].join('\n'),
       stepsToReproduce: `Read \`${where}\` against the evidence: ${evidence}`,
@@ -3430,8 +4021,71 @@ function buildFindingBug({ issue, finding, reason, categories = [], phrase, name
       inScope: `The ${finding.criterion} finding at ${where}`,
       outOfScope: `Other findings of the #${issue} review`,
       acceptanceCriteria: [`The \`${finding.criterion}\` finding at \`${where}\` is fixed, with a test that fails without the fix`],
+      ...(everySite ? siteClauses(finding, root) : {}),
     },
     source: { file: finding.file || null, lines: Number.isInteger(finding.line) ? String(finding.line) : '', severity, category: finding.criterion },
+  };
+}
+
+// ─── One issue per group of nearby findings (#4705) ───
+//
+// One defect reported under two criteria, at nearby lines of one function, is
+// one issue: the findings one outcome call files are grouped by file and line.
+
+/** Findings of one file this many lines apart or closer are filed as one issue: the distance #4101 suggests for its lookup. A finding this near an earlier record names it (#4729). */
+const GROUP_LINE_WINDOW = 15;
+
+/**
+ * `items` (each `{ finding }`) grouped by file and line: an item joins a group
+ * when it is within GROUP_LINE_WINDOW lines of any finding already in it, so a
+ * chain of near findings is one group. A finding with no file or no line is
+ * near nothing and is its own group. Members keep the order of `items`, and
+ * groups that of their first member.
+ */
+function groupByProximity(items) {
+  const fileOf = (t) => repoPath(t.finding.file);
+  const placed = [];
+  const groups = [];
+  items.forEach((t, i) => {
+    if (fileOf(t) && Number.isInteger(t.finding.line)) placed.push({ i, file: fileOf(t), line: t.finding.line });
+    else groups.push([i]);
+  });
+  // Sorted by file and line, the nearest earlier finding is the previous one.
+  placed.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line));
+  placed.forEach((p, k) => {
+    const prev = placed[k - 1];
+    if (prev && prev.file === p.file && p.line - prev.line <= GROUP_LINE_WINDOW) groups[groups.length - 1].push(p.i);
+    else groups.push([p.i]);
+  });
+  return groups.map((g) => g.sort((a, b) => a - b)).sort((a, b) => a[0] - b[0]).map((g) => g.map((i) => items[i]));
+}
+
+/** The member of a group whose priority is highest on the board's `scale`; the first of equals. */
+function leadOf(group, scale) {
+  const ps = require('./priority-scale.js');
+  return group.reduce((best, t) => (ps.isAtOrAbove(best.priority, t.priority, scale) ? best : t));
+}
+
+/**
+ * The one file-issue.js entry of a group, from each member's own
+ * buildFindingBug() entry: the title, priority and source are the lead's, and
+ * every member's description (with its marker), steps, behaviors, scope and
+ * acceptance criteria follow one another.
+ */
+function mergeFindingBugs(entries, lead) {
+  if (entries.length === 1) return lead;
+  const each = (key, joiner) => [...new Set(entries.map((e) => e.fields[key]))].join(joiner);
+  return {
+    ...lead,
+    fields: {
+      ...lead.fields,
+      description: each('description', '\n\n'),
+      stepsToReproduce: each('stepsToReproduce', '\n'),
+      expectedBehavior: each('expectedBehavior', '\n'),
+      actualBehavior: each('actualBehavior', '\n'),
+      inScope: each('inScope', '; '),
+      acceptanceCriteria: entries.flatMap((e) => e.fields.acceptanceCriteria),
+    },
   };
 }
 
@@ -3507,14 +4161,17 @@ const lineOrNull = (n) => (Number.isInteger(n) ? n : null);
 
 /**
  * The parent session's classification for `finding`, matched on criterion,
- * file and line, as `{ entry }`, `{ malformed: detail }` or `{}` (none). A
+ * file and line — and `evidence`, where the entry gives it — as `{ entry }`,
+ * `{ malformed: detail }` or `{}` (none). A
  * classifications value that is not an array is malformed for every finding.
  */
 function classificationOf(finding, classifications) {
   if (classifications === undefined || classifications === null) return {};
   if (!Array.isArray(classifications)) return { malformed: (classifications && classifications.why) || 'the classifications are not a list' };
-  const hit = classifications.find((c) => c && typeof c === 'object' && c.criterion === finding.criterion
+  const hits = classifications.filter((c) => c && typeof c === 'object' && c.criterion === finding.criterion
     && normFile(c.file) === normFile(finding.file) && lineOrNull(c.line) === lineOrNull(finding.line));
+  // #4729: one quoting another finding's `evidence` classes not this one.
+  const hit = hits.find((c) => quotesEvidence(c) && sameEvidence(c, finding)) || hits.find((c) => !quotesEvidence(c));
   if (!hit) return {};
   if (typeof hit.class !== 'string' || !hit.class.trim()) return { malformed: 'no class id' };
   if (typeof hit.signal !== 'string' || !hit.signal.trim()) return { malformed: `class ${hit.class} carries no matched signal` };
@@ -3546,7 +4203,7 @@ function decideFiling({ toFile = [], notFiled = [], classifications, rubric, isD
   const log = [];
   for (const t of toFile) {
     const f = t.finding;
-    const impact = ['low', 'normal', 'high'].includes(f.impact) ? f.impact : null;
+    const impact = REVIEWER_IMPACTS.includes(f.impact) ? f.impact : null;
     const base = { ...t, impact };
     const atThreshold = (why, extra = {}) => file.push({ ...base, ...extra, priority: threshold, filingReason: why });
     const c = classificationOf(f, classifications);
@@ -3598,8 +4255,10 @@ const logRowKey = (row) => row.split(' | ').slice(0, 3).join(' | ');
  * re-review, a re-run after a failed post): its rows are kept, merged with
  * this review's — a row for the same finding replaced, never duplicated.
  */
-function formatReviewLog({ issue, today, threshold, entries = [], priorText = '' }) {
-  const rows = entries.map((e) => `| ${cellOf(e.finding.criterion)} | ${cellOf(`${e.finding.file || '(no file)'}${Number.isInteger(e.finding.line) ? `:${e.finding.line}` : ''}`)} | ${cellOf(e.finding.evidence)} | ${cellOf(e.classId)} | ${cellOf(e.classPriority)} | ${cellOf(e.signal)} | ${cellOf(e.impact)} | ${cellOf(`${e.why}; ${e.reason}`)} |`);
+function formatReviewLog({ issue, today, threshold, entries = [], priorText = '', branch = null }) {
+  // As the filed issue does (#4729): the code is on a branch not yet merged.
+  const unmerged = branch ? `; on member branch \`${branch}\`, not merged when logged` : '';
+  const rows = entries.map((e) => `| ${cellOf(e.finding.criterion)} | ${cellOf(`${e.finding.file || '(no file)'}${Number.isInteger(e.finding.line) ? `:${e.finding.line}` : ''}`)} | ${cellOf(e.finding.evidence)} | ${cellOf(e.classId)} | ${cellOf(e.classPriority)} | ${cellOf(e.signal)} | ${cellOf(e.impact)} | ${cellOf(`${e.why}; ${e.reason}${unmerged}`)} |`);
   const keys = new Set(rows.map(logRowKey));
   const kept = String(priorText || '').split(/\r?\n/)
     .filter((l) => l.startsWith('| ') && !l.startsWith('| Criterion |') && !keys.has(logRowKey(l)));
@@ -3743,7 +4402,7 @@ function reconcileFixCycles({ given = null, recorded = 0 } = {}) {
  * Stamp a fix decision — review-outcome's `fix` (#4223) or outcome's
  * `send-findings` (#4250) — onto the fix record: its `fixCycle` and the
  * invocation id. A fail verdict's fix writes no record of its own
- * (settleCorrectness writes one only for correctness findings), so one is
+ * (settleCorrectness writes one only for correctness and held findings), so one is
  * created, its `head` the ref the caller reviews (the member branch for
  * outcome); an existing record keeps its other fields (`filed`,
  * `expandedScope`) and takes the stamp. `workRoot` is the run root the
@@ -4094,215 +4753,194 @@ function markPostedAfterPost(root, issue, posted, decision) {
 const defaultFileIssues = (entries, deps) => require('../file-issue.js').fileIssues(entries, deps);
 
 /**
- * Carry a gate decision through the #3907 record and fallback. On a fix
- * action, writes the fix record. On an admitting action (`proceed`/`merge`),
- * files every `toFile` finding, then adds the record section to the comment
- * and `correctnessReport` + `report` to the result — or returns a `halt`
- * when a filing failed, since an unfiled finding must never merge silently.
- * Any other action passes through unchanged.
+ * Carry a gate decision through the #3907 record and fallback.
  *
- * #4340: before filing, `toFile` and the low-impact `notFiled` go through
- * decideFiling() with the parent session's `classifications` against the
- * rubric (`rubric`, else readFilingRubric() under `root` — `rubricPath` for a
- * test). Only the at-or-above and raised findings are filed, each at its
- * decided priority; the rest are written to reviewLogPath(issue, `today`)
- * under `root` — only when there is one — and listed in the comment and the
- * report. A rubric that cannot be read halts the filing, as a failed filing
- * does: no finding is filed at a guessed level. `isDeployed(file)` is the
- * manifest check (default deployedPerManifest under `root`).
+ * Every review files or logs what it will not fix (#4729): an admitting one
+ * (`proceed`/`merge`) all of `toFile` and `notFiled`, any other its `held`
+ * findings. A repeat of one the fix record shows filed or logged by an earlier
+ * review — the same file, criterion and words, or named so by `repeatOf` — is
+ * named beside it, never filed or logged again; any other finding near a record
+ * is filed or logged, naming it. On a
+ * fix action the other correctness findings are written to the record; on an
+ * admitting one the record's table goes into the comment with
+ * `correctnessReport` + `report`. A filing that failed returns a `halt`, since
+ * an unfiled finding must never pass silently.
+ *
+ * #4340: before filing, the findings go through decideFiling() with the parent
+ * session's `classifications` against the rubric (`rubric`, else
+ * readFilingRubric() under `root` — `rubricPath` for a test). Only the
+ * at-or-above and raised findings are filed, one issue per group of nearby
+ * findings (#4705) at the highest priority decided in the group; the rest are
+ * written to reviewLogPath(issue, `today`) under `root` — only when there is
+ * one — and listed in the comment and the report. A rubric that cannot be read
+ * halts the filing, as a failed filing does: no finding is filed at a guessed
+ * level. `branch` is the member branch the findings' code is on, named in each
+ * issue filed for it. `isDeployed(file)` is the manifest check (default
+ * deployedPerManifest under `root`). `onWrite(path)` is told each file it
+ * writes, root-relative.
  */
-function settleCorrectness({ issue, decision, tier3, root = process.cwd(), git, head = 'HEAD', fileIssues = defaultFileIssues, classes, classifications, rubric, rubricPath, today = new Date().toISOString().slice(0, 10), isDeployed } = {}) {
+function settleCorrectness({ issue, decision, tier3, root = process.cwd(), git, head = 'HEAD', branch = null, fileIssues = defaultFileIssues, classes, classifications, rubric, rubricPath, today = new Date().toISOString().slice(0, 10), isDeployed, onWrite = () => {} } = {}) {
+  if (decision.skipped) return decision;
   const fs = require('fs');
   const recordPath = path.join(root, fixRecordFile(issue));
-  if (decision.action === 'fix' || decision.action === 'send-findings') {
-    if (!(decision.correctness || []).length) return decision;
-    let reviewedHead = null;
-    try { reviewedHead = String(git(['rev-parse', head]) || '').trim() || null; } catch (_e) { reviewedHead = null; }
-    // The reason travels with the finding (#4157), so the post-cycle filing
-    // never relabels an outside-the-ACs finding as outside the declared scope.
-    // Matched on the line too: an outside-AC finding can share its criterion
-    // and file with an in-AC one, and must not mark it (#4157 review).
-    // #4356: a finding held in toFile until the review admits keeps the
-    // parent's rubric class, and a low-impact one its floor, so a later
-    // cycle files or logs it even when the re-review does not repeat it.
-    const findings = decision.correctness.map((f) => {
-      const t = (decision.toFile || []).find((x) => sameFinding(x.finding, f) && x.finding.line === f.line);
-      const c = t ? classificationOf(f, classifications) : {};
-      const low = (decision.notFiled || []).find((n) => sameFinding(n.finding, f) && n.finding.line === f.line);
-      return {
-        ...f, outOfScope: !!t, ...(t && t.reason ? { fileReason: t.reason } : {}),
-        ...(c.entry ? { classification: c.entry } : {}),
-        ...(low ? { lowImpact: { source: low.source, ...(low.why ? { why: low.why } : {}) } } : {}),
-      };
-    });
-    // Numbers an earlier filing halt kept stay in the record (#3907 review).
-    const priorRecord = readFixRecord(root, issue) || {};
-    const kept = priorRecord.filed;
-    // #4356 review: an outside-scope finding an earlier fix decision deferred,
-    // which this re-review did not repeat, is still unfiled — carried into
-    // the record, so the cycle that finally admits files or logs it.
-    const priorList = Array.isArray(priorRecord.findings) ? priorRecord.findings : [];
-    const stillPaired = pairFindings(priorList, decision.correctness);
-    findings.push(...priorList.filter((p) => (p.outOfScope === true || p.outsideScope === true) && !stillPaired.has(p)));
-    // #4021: the paths this cycle may expand into; Tier 1's re-run reads them.
-    // #4117: a path an earlier scope-declared recovery carried stays carried.
-    const expandedScope = [...new Set([
-      ...(Array.isArray(priorRecord.expandedScope) ? priorRecord.expandedScope : []),
-      ...(Array.isArray(decision.expandedScope) ? decision.expandedScope : []),
-    ])];
-    fs.writeFileSync(recordPath, JSON.stringify({ issue, reviewedHead, head, findings, ...(expandedScope.length ? { expandedScope } : {}), ...(Array.isArray(kept) && kept.length ? { filed: kept } : {}) }, null, 2) + '\n');
-    return { ...decision, fixRecord: fixRecordFile(issue) };
-  }
-  if (decision.action !== 'proceed' && decision.action !== 'merge') return decision;
-  if (decision.skipped) return decision;
-
+  const fixing = decision.action === 'fix' || decision.action === 'send-findings';
+  const admitting = decision.action === 'proceed' || decision.action === 'merge';
+  const due = admitting ? { toFile: decision.toFile || [], notFiled: decision.notFiled || [] } : decision.held || { toFile: [], notFiled: [] };
+  const correctness = fixing ? decision.correctness || [] : [];
   const prior = readFixRecord(root, issue);
-  // The earlier finding a filing's reason comes from is the one the comment
-  // table pairs it with — pairFindings, one-to-one — so two findings sharing
-  // criterion and file keep their own reasons and the table agrees (#4157).
-  // The pairing is flag-aware, and the reason carries over only between
-  // findings whose reviewer outsideScope flags match: a still-flagged in-AC
-  // finding never inherits an outside-AC finding's reason (#4160).
-  const priorFindings = (prior && prior.findings) || [];
-  const nonPass = ((tier3 && tier3.findings) || []).filter((x) => x.status !== 'pass');
-  const paired = pairFindings(priorFindings, nonPass);
-  const priorOfNow = new Map([...paired].map(([p, now]) => [now, p]));
-  const priorOf = (finding) => priorOfNow.get(finding)
-    || priorFindings.find((p) => ![...paired.keys()].includes(p) && sameFinding(p, finding) && p.line === finding.line) || null;
-  const current = (decision.toFile || []).map((t) => {
-    const was = priorOf(t.finding);
-    return was && was.outOfScope && sameOutsideScope(was, t.finding) ?{ ...t, reason: was.fileReason || FILE_REASONS.outsideScope } : t;
-  });
-  // #4356: an outside-scope finding is never fixed by design, so a re-review
-  // that does not repeat it has not resolved it. The earlier finding itself
-  // joins the filing set — filed or logged at its recorded class — and the
-  // table below pairs it with its own row.
-  const isOutside = (p) => p.outOfScope === true || p.outsideScope === true;
-  const handledNow = (p) => paired.has(p) || [...(decision.toFile || []), ...(decision.notFiled || [])].some((x) => priorOf(x.finding) === p);
-  const unrepeated = priorFindings.filter((p) => isOutside(p) && !handledNow(p));
-  const candidates = [...current, ...unrepeated.filter((p) => p.outOfScope).map((p) => ({ finding: p, reason: p.fileReason || FILE_REASONS.outsideScope }))];
-  // #4340: classified against the rubric's file threshold — filed, or logged.
-  const notFiledList = [
-    ...(decision.notFiled || []),
-    ...unrepeated.filter((p) => !p.outOfScope && p.lowImpact).map((p) => ({ finding: p, source: p.lowImpact.source, ...(p.lowImpact.why ? { why: p.lowImpact.why } : {}) })),
-  ];
-  // The class the parent gave a deferred finding at the fix decision stands
-  // when this pass's classifications do not name it (#4356). The fix record
-  // carries no --classifications-sha, so a recalled class can only file: one
-  // below the file threshold is dropped and the finding files at the
-  // threshold, never logged on an unvouched word (#4356 review).
-  const recalled = unrepeated.filter((p) => p.classification).map((p) => ({ criterion: p.criterion, file: p.file, line: p.line, ...p.classification }));
-  const recallInto = (rub) => {
-    if (!recalled.length || !rub || !rub.ok) return;
-    const ps = require('./priority-scale.js');
-    const filing = recalled.filter((r) => {
-      const c = rub.classes.get(r.class);
-      return c && ps.isAtOrAbove(c.priority, rub.threshold, rub.scale);
-    });
-    if (!filing.length) return;
-    if (classifications === undefined || classifications === null) classifications = filing;
-    else if (Array.isArray(classifications)) classifications = [...classifications, ...filing];
-  };
+  const listOf = (key) => (prior && Array.isArray(prior[key]) ? prior[key] : []);
+  const records = [...listOf('filed'), ...listOf('logged')];
+  const claiming = Array.isArray(classifications) && classifications.some(claimsRepeat);
+  if (!admitting && !correctness.length && !due.toFile.length && !due.notFiled.length && !records.length && !claiming) return decision;
+
   const cls = classes || loadCriterionClasses(root);
+  const stamp = reviewStamp(tier3);
+  const earlier = records.filter((r) => r.review !== stamp);
+  const recorded = (f) => records.some((r) => r.review === stamp && isRecordOf(r, f));
+  const unique = (list) => [...new Map(list.map((x) => [findingKey(x), x])).values()];
+  const raised = records.length || claiming ? unique([...classifyFindings((tier3 && tier3.findings) || [], cls).correctness, ...due.toFile.map((t) => t.finding)]) : [];
+  const claimed = repeatsByClassification(classifications, raised, earlier);
+  // The records `f` repeats; none where this very review recorded it.
+  const repeatOf = (f) => {
+    if (recorded(f)) return [];
+    const same = earlier.filter((r) => inSameWords(r, f));
+    return same.length ? same : claimed.named.get(findingKey(f)) || [];
+  };
+  const repeats = raised.map((f) => ({ criterion: f.criterion, file: f.file || null, line: lineOrNull(f.line), evidence: f.evidence || '', of: repeatOf(f).map(recordRef) }))
+    .filter((r) => r.of.length);
+  // A finding filed or logged near a record names it, in `key`'s own words.
+  const withNear = (x, key) => {
+    const near = earlier.filter((r) => isNear(r, x.finding)).map(recordRef);
+    return near.length ? { ...x, near, [key]: `${x[key]}; near ${near.map(refText).join(', ')}` } : x;
+  };
+
+  const classOf = (x) => ({ ...(x.classId ? { classId: x.classId } : {}), ...(x.classPriority ? { classPriority: x.classPriority } : {}), ...(x.signal ? { signal: x.signal } : {}) });
+  const asItem = (r) => ({ ...r, finding: { criterion: r.criterion, file: r.file, line: r.line, evidence: r.evidence } });
+
+  // A re-run after a halt: what this review recorded is not filed or logged again.
+  const unused = listOf('filed').filter((r) => r.review === stamp);
+  const loggedAgain = listOf('logged').filter((r) => r.review === stamp).map(asItem);
+  // Each entry is taken by the one due finding it records, as a filed number is.
+  const unusedLogged = listOf('logged').filter((r) => r.review === stamp);
+  const relogged = new Map(); // record -> this review's finding
+  const takeLogged = (f) => {
+    const i = unusedLogged.findIndex((r) => isRecordOf(r, f));
+    if (i !== -1) relogged.set(unusedLogged.splice(i, 1)[0], f);
+    return i !== -1;
+  };
+  const reused = [];
+  const pending = due.toFile.filter((t) => {
+    if (repeatOf(t.finding).length || takeLogged(t.finding)) return false;
+    const i = unused.findIndex((r) => isRecordOf(r, t.finding));
+    if (i === -1) return true;
+    const [record] = unused.splice(i, 1);
+    reused.push({ ...t, ...classOf(record), ...(record.near ? { near: record.near } : {}), ...(record.warning ? { warning: record.warning } : {}), reason: record.reason || t.reason, filingReason: record.filingReason, priority: record.priority, number: record.number, ok: true, record });
+    return false;
+  });
+  const pendingLow = due.notFiled.filter((n) => !repeatOf(n.finding).length && !takeLogged(n.finding));
+
+  // #4340: classified against the rubric's file threshold — filed, or logged.
   let filingRubric = null;
-  let toFile = candidates;
+  let toFile = [];
   let logged = [];
-  if (candidates.length || notFiledList.length) {
+  if (pending.length || pendingLow.length) {
     filingRubric = rubric || readFilingRubric({ root, rubricPath });
-    if (!filingRubric.ok && candidates.length) {
+    if (!filingRubric.ok && pending.length) {
       const report = [
-        `Halted: #${issue} has correctness finding${candidates.length === 1 ? '' : 's'} to file or log, and the priority rubric could not be read (${filingRubric.error}) — no finding is filed at a guessed priority (#4340).`,
-        ...candidates.map((t) => `  - ${findingAt(t.finding)} — ${t.reason}`),
+        ...(decision.report ? [decision.report] : []),
+        `Halted: #${issue} has correctness finding${pending.length === 1 ? '' : 's'} to file or log, and the priority rubric could not be read (${filingRubric.error}) — no finding is filed at a guessed priority (#4340).`,
+        ...pending.map((t) => `  - ${findingAt(t.finding)} — ${t.reason}`),
         '  Resume: fix the board\'s .gh-pmu.json fields.priority or the rubric, then re-run the outcome step.',
       ].join('\n');
       return { action: 'halt', issue, attributedTo: 'filing', findings: decision.findings || findingLines(null, tier3), filed: [], report };
     }
-    const usable = filingRubric.ok ? filingRubric : { scale: [], threshold: null, classes: new Map() };
-    recallInto(filingRubric);
     const split = decideFiling({
-      toFile: candidates, notFiled: notFiledList, classifications, rubric: usable,
+      toFile: pending, notFiled: pendingLow, classifications,
+      rubric: filingRubric.ok ? filingRubric : { scale: [], threshold: null, classes: new Map() },
       isDeployed: isDeployed || ((f) => deployedPerManifest(f, root)), securityCriteria: securityCriteriaOf(cls),
     });
-    toFile = split.file;
-    logged = split.log.map((l) => (notFiledList.some((n) => n.finding === l.finding) ? { ...l, lowImpact: true } : l));
+    toFile = split.file.map((t) => withNear(t, 'filingReason'));
+    logged = split.log.map((l) => withNear(pendingLow.some((n) => n.finding === l.finding) ? { ...l, lowImpact: true } : l, 'why'));
   }
-  const categoriesOf = (criterion) => (cls.codeReviewCategories && cls.codeReviewCategories.get(criterion)) || [];
 
-  // A filing made by an earlier, halted run of this step is in the record's
-  // `filed` list: it is reused, never filed again (#3907 review).
-  const alreadyFiledList = ((prior && prior.filed) || []).map((x) => ({ ...x }));
-  const reuse = (t) => {
-    const i = alreadyFiledList.findIndex((x) => !x.used && x.criterion === t.finding.criterion && String(x.file || '') === String(t.finding.file || '') && x.line === (Number.isInteger(t.finding.line) ? t.finding.line : null));
-    if (i === -1) return null;
-    alreadyFiledList[i].used = true;
-    return alreadyFiledList[i];
+  const recordOf = (x) => ({ id: recordId(stamp, x.finding), criterion: x.finding.criterion, file: x.finding.file || null, line: lineOrNull(x.finding.line), evidence: x.finding.evidence || '', ...(x.near ? { near: x.near } : {}) });
+  const lists = { filed: listOf('filed'), logged: listOf('logged'), repeats: unique([...listOf('repeats'), ...repeats]) };
+  // Writes `base` with every number, log entry and repeat so far.
+  const persist = (base) => {
+    const record = { ...base };
+    for (const [key, list] of Object.entries(lists)) if (list.length) record[key] = list;
+    fs.writeFileSync(recordPath, JSON.stringify(record, null, 2) + '\n');
+    onWrite(fixRecordFile(issue));
   };
-  const numberText = (n) => (Number.isInteger(n) ? `#${n}` : '(number not reported — check the board)');
+  const priorFindings = (prior && prior.findings) || [];
+  const nonPass = ((tier3 && tier3.findings) || []).filter((x) => x.status !== 'pass');
+  const priorBase = prior || { issue, reviewedHead: null, head, findings: [] };
+  const filedEntry = (f) => ({ number: f.number, criterion: f.finding.criterion, file: f.finding.file, line: f.finding.line, reason: f.reason, priority: f.priority, filingReason: f.filingReason, ...classOf(f), ...(f.near ? { near: f.near } : {}), ...(f.warning ? { warning: f.warning } : {}) });
+  const loggedEntry = (l) => ({ criterion: l.finding.criterion, file: l.finding.file, line: l.finding.line, reason: l.reason, why: l.why, ...classOf(l), ...(l.near ? { near: l.near } : {}), log: l.log || reviewLog }); // the file holding it; an earlier day's is not this one's
 
   let filed = [];
-  // Writes the record with every number filed so far: the earlier ones kept,
-  // this run's successes added. Both the filing halt and a clean filing call
-  // it, so no re-run ever files a finding twice (#3907 review, #3913).
-  const persistFiled = () => {
-    const record = { ...(prior || { issue, reviewedHead: null, head, findings: [] }) };
-    record.filed = [
-      ...((prior && prior.filed) || []),
-      ...filed.filter((f) => f.ok && !f.reused).map((f) => ({ criterion: f.finding.criterion, file: f.finding.file || null, line: Number.isInteger(f.finding.line) ? f.finding.line : null, number: f.number })),
-    ];
-    fs.writeFileSync(recordPath, JSON.stringify(record, null, 2) + '\n');
-  };
   if (toFile.length) {
-    const reused = toFile.map((t) => reuse(t));
-    const pending = toFile.map((t, i) => ({ t, i })).filter(({ i }) => !reused[i]);
+    // #4705: one issue per group of nearby findings.
+    const groups = groupByProximity(toFile);
+    const leads = groups.map((g) => leadOf(g, filingRubric.scale));
     const names = loadCriterionNames(root);
     const phraseOf = (criterion) => (cls.phrases && cls.phrases.get(criterion)) || null;
-    const entries = pending.map(({ t }) => buildFindingBug({
+    const categoriesOf = (criterion) => (cls.codeReviewCategories && cls.codeReviewCategories.get(criterion)) || [];
+    const bugOf = (t) => buildFindingBug({
       issue, finding: t.finding, reason: `${t.reason}; ${t.filingReason}`, priority: t.priority, severity: t.severity || 'medium',
-      categories: categoriesOf(t.finding.criterion), phrase: phraseOf(t.finding.criterion), name: names.get(t.finding.criterion) || null, root,
-    }));
-    let result = { ok: true, results: [] };
-    if (entries.length) {
-      try {
-        // Body files go to the OS temp dir, never the root a sibling reviewer
-        // is watching (#3907; the parent-scratch rule of --concurrent). The
-        // board whose scale checks each priority is the project's (#4340).
-        // #4587: an entry built from a review finding has had neither judged
-        // gate applied, so the call gives the override reason, never a
-        // gatesApplied declaration.
-        result = fileIssues(entries, { cwd: require('os').tmpdir(), projectDir: root, gatesSkipped: 'merge-back rubric filing: gates not judged' });
-      } catch (e) {
-        result = { ok: false, results: entries.map((_e, index) => ({ index, ok: false, number: null, error: String(e && e.message ? e.message : e).split('\n')[0] })) };
-      }
+      categories: categoriesOf(t.finding.criterion), phrase: phraseOf(t.finding.criterion), name: names.get(t.finding.criterion) || null, root, branch,
+      overSites: !!(cls.filedOverSites && cls.filedOverSites.has(t.finding.criterion)),
+    });
+    const entries = groups.map((g, k) => {
+      const bugs = g.map(bugOf);
+      return mergeFindingBugs(bugs, bugs[g.indexOf(leads[k])]);
+    });
+    let result;
+    try {
+      // Body files go to the OS temp dir, never the root a sibling reviewer
+      // is watching (#3907; the parent-scratch rule of --concurrent). The
+      // board whose scale checks each priority is the project's (#4340).
+      // #4587: an entry built from a review finding has had neither judged
+      // gate applied, so the call gives the override reason, never a
+      // gatesApplied declaration.
+      result = fileIssues(entries, { cwd: require('os').tmpdir(), projectDir: root, gatesSkipped: 'merge-back rubric filing: gates not judged' });
+    } catch (e) {
+      result = { ok: false, results: entries.map((_e, index) => ({ index, ok: false, number: null, error: String(e && e.message ? e.message : e).split('\n')[0] })) };
     }
-    filed = toFile.map((t, i) => {
-      if (reused[i]) return { ...t, ok: true, number: reused[i].number, reused: true };
-      const r = (result.results || []).find((x) => x.index === pending.findIndex((p) => p.i === i)) || {};
+    filed = toFile.map((t) => {
+      const k = groups.findIndex((g) => g.includes(t));
+      const r = (result.results || []).find((x) => x.index === k) || {};
+      // A grouped finding carries its issue's priority, and says when that is not its own (#4705).
+      const { priority } = leads[k];
+      const raisedTo = priority === t.priority ? {} : { filingReason: `${t.filingReason}; one issue with the findings near it, at ${priority}` };
       // ok with no number is file-issue.js's "created, number not parsed":
       // the issue exists, so it is filed — re-filing would duplicate it.
-      return { ...t, ok: !!r.ok, number: Number.isInteger(r.number) ? r.number : null, error: r.ok ? null : (r.error || 'not filed'), warning: r.ok && !Number.isInteger(r.number) ? (r.warning || 'filed, but no issue number was reported') : null };
+      return { ...t, ...raisedTo, priority, ok: !!r.ok, number: Number.isInteger(r.number) ? r.number : null, error: r.ok ? null : (r.error || 'not filed'), warning: r.ok && !Number.isInteger(r.number) ? (r.warning || 'filed, but no issue number was reported') : null };
     });
-    const failed = filed.filter((f) => !f.ok);
-    if (failed.length) {
-      // Persist what did file, so the resumed step files only the rest.
-      persistFiled();
-      const report = [
-        `Halted: #${issue} has correctness finding${failed.length === 1 ? '' : 's'} the fix cycle did not resolve, and filing ${failed.length === 1 ? 'it' : 'them'} through file-issue.js failed — an unfiled finding is never admitted (#3907).`,
-        ...failed.map((f) => `  - ${findingAt(f.finding)} — ${f.reason}: ${f.error}`),
-        ...filed.filter((f) => f.ok).map((f) => `  - filed ${numberText(f.number)}: ${findingAt(f.finding)} (kept in ${fixRecordFile(issue)}; not filed again)`),
-        `  Resume: re-run the outcome step — it files only what is left — or fix ${failed.length === 1 ? 'it' : 'them'} first.`,
-      ].join('\n');
-      return { action: 'halt', issue, attributedTo: 'filing', findings: decision.findings || findingLines(null, tier3), filed: filed.filter((f) => f.ok).map((f) => ({ number: f.number, criterion: f.finding.criterion, file: f.finding.file, line: f.finding.line })), report };
-    }
+    lists.filed = [...lists.filed, ...filed.filter((f) => f.ok).map((f) => ({ ...recordOf(f), number: f.number, priority: f.priority, reason: f.reason, filingReason: f.filingReason, ...classOf(f), ...(f.warning ? { warning: f.warning } : {}), review: stamp }))];
     // Recorded before anything else can throw — the review log write below —
     // so a re-run reuses these numbers instead of filing duplicates (#4340
-    // review). persistFiled() rebuilds from the prior record, so the second
-    // call further down writes the same list.
-    if (filed.some((f) => f.ok && !f.reused)) persistFiled();
+    // review), a partial failure's included.
+    if (filed.some((f) => f.ok)) persist(priorBase);
+    const failed = filed.filter((f) => !f.ok);
+    if (failed.length) {
+      const done = [...reused, ...filed.filter((f) => f.ok)];
+      const report = [
+        ...(decision.report ? [decision.report] : []),
+        `Halted: #${issue} has correctness finding${failed.length === 1 ? '' : 's'} that no fix cycle resolves, and filing ${failed.length === 1 ? 'it' : 'them'} through file-issue.js failed — an unfiled finding is never admitted (#3907).`,
+        ...failed.map((f) => `  - ${findingAt(f.finding)} — ${f.reason}: ${f.error}`),
+        ...done.map((f) => `  - filed ${numberText(f.number)}: ${findingAt(f.finding)} (kept in ${fixRecordFile(issue)}; not filed again)`),
+        `  Resume: re-run the outcome step — it files only what is left — or fix ${failed.length === 1 ? 'it' : 'them'} first.`,
+      ].join('\n');
+      return { action: 'halt', issue, attributedTo: 'filing', findings: decision.findings || findingLines(null, tier3), filed: done.map((f) => ({ number: f.number, criterion: f.finding.criterion, file: f.finding.file, line: f.finding.line })), report };
+    }
   }
 
   // #4340: the logged findings go to the review's log file — written only
   // when there is one, merged into what an earlier review of the issue that
-  // day left there — and to the comment and the report below.
+  // day left there — and to the comment and the report below. A review that
+  // does not admit writes it too; the parent commits it only once one admits,
+  // or it would join the range under review.
   let reviewLog = null;
   if (logged.length) {
     reviewLog = reviewLogPath(issue, today);
@@ -4310,69 +4948,131 @@ function settleCorrectness({ issue, decision, tier3, root = process.cwd(), git, 
     let priorText = '';
     try { priorText = fs.readFileSync(logFile, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
     fs.mkdirSync(path.dirname(logFile), { recursive: true });
-    fs.writeFileSync(logFile, formatReviewLog({ issue, today, threshold: filingRubric && filingRubric.ok ? filingRubric.threshold : null, entries: logged, priorText }));
+    fs.writeFileSync(logFile, formatReviewLog({ issue, today, threshold: filingRubric && filingRubric.ok ? filingRubric.threshold : null, entries: logged, priorText, branch }));
+    onWrite(reviewLog);
+    lists.logged = [...lists.logged, ...logged.map((l) => ({ ...recordOf(l), reason: l.reason, why: l.why, ...classOf(l), ...(l.impact ? { impact: l.impact } : {}), ...(l.lowImpact ? { lowImpact: true } : {}), log: reviewLog, review: stamp }))];
   }
-  const belowThreshold = logged.filter((l) => !l.lowImpact);
-  const filedResult = (fl) => `filed ${numberText(fl.number)} (${fl.reason}) at ${fl.priority} — ${fl.filingReason}`;
+
+  const current = [...reused, ...filed];
+  const repeatReport = (r) => `Repeat, not filed again: ${findingAt(r)} — ${r.evidence} — of ${r.of.map(refText).join(', ')}`;
+  const reportLinesOf = ({ filed: f, logged: l, repeats: again }) => [
+    ...f.map((x) => `Correctness finding filed ${numberText(x.number)} at ${x.priority}: ${findingAt(x)} — ${x.reason}; ${x.filingReason}`),
+    ...l.map((x) => `Correctness finding logged, not filed: ${findingAt(x)} — ${x.why} (${x.log})`),
+    ...again.map(repeatReport),
+    ...claimed.refused,
+  ];
+
+  if (!admitting) {
+    if (correctness.length) {
+      let reviewedHead = null;
+      try { reviewedHead = String(git(['rev-parse', head]) || '').trim() || null; } catch (_e) { reviewedHead = null; }
+      // #4729: the held findings are recorded above as filed or logged; the
+      // record's findings are the rest, what the fix cycle is to resolve.
+      const apart = new Set([...due.toFile, ...due.notFiled].map((t) => t.finding));
+      // #4021: the paths this cycle may expand into; Tier 1's re-run reads them.
+      // #4117: a path an earlier scope-declared recovery carried stays carried.
+      const expandedScope = [...new Set([...listOf('expandedScope'), ...(Array.isArray(decision.expandedScope) ? decision.expandedScope : [])])];
+      // Which restate a record: as the cycle finding each pairs with did, else
+      // by what it repeats. A later review's pairing reads it.
+      const restated = new Map([...pairBesideRecords(priorFindings, nonPass, repeatOf)].map(([p, f]) => [f, p.restates]));
+      const marked = (f) => {
+        // Unpaired, it restates a record no other finding here sits nearer to.
+        const nearest = (r) => !nonPass.some((o) => lineApart(r, o) < lineApart(r, f) && repeatOf(o).includes(r));
+        const ids = restated.has(f) ? restated.get(f) : repeatOf(f).filter(nearest).map((r) => r.id).filter(Boolean);
+        return ids && ids.length ? { ...f, restates: ids } : f;
+      };
+      persist({ issue, reviewedHead, head, findings: correctness.filter((f) => !apart.has(f)).map(marked), ...(expandedScope.length ? { expandedScope } : {}) });
+    } else if (logged.length || repeats.length) {
+      persist(priorBase);
+    }
+    const out = correctness.length ? { ...decision, fixRecord: fixRecordFile(issue) } : decision;
+    if (!reviewLog && loggedAgain.length) reviewLog = loggedAgain[loggedAgain.length - 1].log;
+    const now = { filed: current.map(filedEntry), logged: [...loggedAgain, ...logged].map(loggedEntry), repeats };
+    if (!now.filed.length && !now.logged.length && !now.repeats.length && !claimed.refused.length) return out;
+    return { ...out, correctnessReport: { ...now, reviewLog }, report: [decision.report, ...reportLinesOf(now)].filter(Boolean).join('\n') };
+  }
+
+  // The admitting comment names the whole run's: what earlier reviews filed
+  // and logged, then this one's.
+  const reusedRecords = new Set(reused.map((f) => f.record));
+  const earlierFiled = listOf('filed').filter((r) => !reusedRecords.has(r)).map(asItem);
+  const earlierLogged = listOf('logged').filter((r) => !relogged.has(r)).map(asItem);
+  // This review's own, whichever run recorded each, in the order the decision
+  // names them: a re-run's table and lists are then the first run's.
+  const dueOrder = new Map([...due.toFile, ...due.notFiled].map((t, i) => [t.finding, i]));
+  const inDueOrder = (list) => [...list].sort((a, b) => dueOrder.get(a.finding) - dueOrder.get(b.finding));
+  const ownFiled = inDueOrder(current);
+  const ownLogged = inDueOrder([...[...relogged].map(([r, finding]) => ({ ...r, finding })), ...logged]);
+  const allLogged = [...earlierLogged, ...ownLogged];
+  const belowThreshold = allLogged.filter((l) => !l.lowImpact);
+  const filedResult = (fl) => `filed ${numberText(fl.number)}${fl.reason ? ` (${fl.reason})` : ''}${fl.priority ? ` at ${fl.priority}` : ''}${fl.filingReason ? ` — ${fl.filingReason}` : ''}`;
+  const loggedResult = (lg) => `logged (${lg.reason}) — ${lg.why}`;
 
   // Each earlier finding pairs with at most one re-review finding (nearest
-  // line, `paired` above), so two findings of one criterion in one file stay two rows.
+  // line), so two findings of one criterion in one file stay two rows. A
+  // re-raise that is plainly a record's is not the still-flagged form of one
+  // the fix cycle had (#4729).
+  const paired = pairBesideRecords(priorFindings, nonPass, repeatOf);
   const rows = [];
   const fixed = [];
-  const filedShown = new Set();
-  const loggedShown = new Set();
+  const shown = new Set();
   for (const p of priorFindings) {
     // #4356: an outside-scope finding is never fixed by the cycle, so no
     // commit is credited to it and it is never listed as fixed.
-    const outside = isOutside(p);
+    const outside = p.outsideScope === true;
     const commits = outside ? [] : fixingCommits({ git, issue, from: prior.reviewedHead, head, file: p.file });
     const now = paired.get(p);
-    let fl = filed.find((x) => x.finding === (now || p)) || null;
-    // A finding filed with no re-review match (outside scope at the first
-    // review) pairs with its own earlier finding.
-    if (!fl && !now) fl = filed.find((x) => !filedShown.has(x) && !nonPass.includes(x.finding) && sameFinding(x.finding, p) && x.finding.line === p.line) || null;
-    if (fl) filedShown.add(fl);
-    const lg = fl ? null : (now ? belowThreshold.find((x) => x.finding === now) : logged.find((x) => x.finding === p)) || null;
-    if (lg) loggedShown.add(lg);
+    let fl = (now && ownFiled.find((x) => x.finding === now)) || null;
+    // #4722: the issue filed for the re-review's wording does not hold this
+    // row's evidence, so the row names none; that finding gets its own row.
+    const reworded = !!fl && !sameEvidence(fl.finding, p);
+    if (reworded) fl = null;
+    // A low-impact one too: the row says what became of it.
+    const lg = (!fl && now && ownLogged.find((x) => x.finding === now)) || null;
+    if (fl || lg) shown.add(fl || lg);
+    const again = now ? repeatOf(now) : [];
     let result = now ? 'still flagged' : (outside ? 'not fixed — outside scope, not repeated by the re-review' : 'resolved');
-    if (fl) result = `${now ? 'still flagged' : 'not fixed'} → ${filedResult(fl)}`;
-    else if (lg) result = `${now ? 'still flagged' : 'not fixed'} → logged (${lg.reason}) — ${lg.why}`;
+    if (reworded) result = 'still flagged in different words — see the re-review\'s own row';
+    if (again.length) result = `still flagged${sameEvidence(now, p) ? '' : ' in different words'} → repeat of ${again.map(recordRef).map(refText).join(', ')}, not filed again`;
+    else if (fl) result = `still flagged → ${filedResult(fl)}`;
+    else if (lg) result = `still flagged → ${loggedResult(lg)}`;
     rows.push({ finding: p, commits, result });
-    if (!fl && !now && !outside) fixed.push({ criterion: p.criterion, file: p.file, line: p.line, commits });
+    if (!now && !outside) fixed.push({ criterion: p.criterion, file: p.file, line: p.line, commits });
   }
-  for (const fl of filed) {
-    if (filedShown.has(fl)) continue;
-    rows.push({ finding: fl.finding, commits: [], result: filedResult(fl) });
-  }
-  for (const lg of belowThreshold) {
-    if (loggedShown.has(lg)) continue;
-    rows.push({ finding: lg.finding, commits: [], result: `logged (${lg.reason}) — ${lg.why}` });
-  }
+  for (const fl of earlierFiled) rows.push({ finding: fl.finding, commits: [], result: `not fixed → ${filedResult(fl)}` });
+  for (const lg of earlierLogged) rows.push({ finding: lg.finding, commits: [], result: `not fixed → ${loggedResult(lg)}` });
+  for (const fl of ownFiled) if (!shown.has(fl)) rows.push({ finding: fl.finding, commits: [], result: filedResult(fl) });
+  for (const lg of ownLogged) if (!lg.lowImpact && !shown.has(lg)) rows.push({ finding: lg.finding, commits: [], result: loggedResult(lg) });
+
   // The record outlives this call (#3913): it is removed by clearFixRecord()
   // only once the comment carrying its table is posted, so a failed post
   // re-runs with the filed numbers and the prior-findings rows intact.
-  if (prior || filed.some((f) => f.ok && !f.reused)) persistFiled();
+  if (prior || current.length || logged.length) persist(priorBase);
   const unclassified = decision.unclassified || [];
   const section = formatFixCycleRecord(rows, unclassified);
-  const classOf = (x) => ({ ...(x.classId ? { classId: x.classId } : {}), ...(x.classPriority ? { classPriority: x.classPriority } : {}), ...(x.signal ? { signal: x.signal } : {}) });
+  if (!reviewLog && allLogged.length) reviewLog = allLogged[allLogged.length - 1].log;
   const correctnessReport = {
     fixed,
-    filed: filed.map((f) => ({ number: f.number, criterion: f.finding.criterion, file: f.finding.file, line: f.finding.line, reason: f.reason, priority: f.priority, filingReason: f.filingReason, ...classOf(f), ...(f.warning ? { warning: f.warning } : {}) })),
-    logged: logged.map((l) => ({ criterion: l.finding.criterion, file: l.finding.file, line: l.finding.line, reason: l.reason, why: l.why, ...classOf(l) })),
+    filed: [...earlierFiled, ...ownFiled].map(filedEntry),
+    logged: allLogged.map(loggedEntry),
+    repeats: lists.repeats,
     reviewLog,
     unclassified,
   };
   const reportLines = [
     ...fixed.map((f) => `Correctness finding fixed: ${findingAt(f)}${f.commits.length ? ` (${f.commits.map((c) => c.slice(0, 8)).join(', ')})` : ''}`),
-    ...correctnessReport.filed.map((f) => `Correctness finding filed ${numberText(f.number)} at ${f.priority}: ${findingAt(f)} — ${f.reason}; ${f.filingReason}`),
-    ...correctnessReport.logged.map((l) => `Correctness finding logged, not filed: ${findingAt(l)} — ${l.why} (${reviewLog})`),
+    ...reportLinesOf(correctnessReport),
     ...unclassifiedLines(unclassified),
   ];
   const out = { ...decision, correctnessReport };
   if (reportLines.length) out.report = [decision.report, ...reportLines].filter(Boolean).join('\n');
   if (decision.comment) {
-    const lowOnly = reviewLog && !belowThreshold.length ? ['', `Low-impact findings logged to \`${reviewLog}\` (#4340).`] : [];
-    const extra = [...(section ? ['', section] : []), ...loggedLines(belowThreshold, reviewLog), ...lowOnly];
+    const logPaths = [...new Set(allLogged.map((l) => l.log || reviewLog))].join('`, `');
+    const lowOnly = reviewLog && !belowThreshold.length ? ['', `Low-impact findings logged to \`${logPaths}\` (#4340).`] : [];
+    // The low-impact ones have no row or line above to name a near record in (#4729).
+    const lowNear = allLogged.filter((l) => l.lowImpact && l.near);
+    const lowNearLines = lowNear.length ? ['', '### Low impact, near an earlier filed or logged finding', ...lowNear.map((l) => `- ${mdAt(l.finding)} — ${String(l.finding.evidence || '').replace(/\n/g, ' ')} (${l.why})`)] : [];
+    const extra = [...(section ? ['', section] : []), ...loggedLines(belowThreshold, logPaths), ...lowOnly, ...lowNearLines, ...repeatLines(lists.repeats)];
     if (extra.length) out.comment = { ...decision.comment, body: [decision.comment.body, ...extra].join('\n') };
   }
   return out;
@@ -5170,26 +5870,26 @@ const USAGE = [
   '  tier1       --issue N --branch B --worktree P --tracker-tip SHA [--body-file F] [--out F]',
   '  tier3-plan  --issue N --tracker-tip SHA --branch B [--body-file F] [--no-review]',
   '  review-plan --issue N [--base SHA] [--work-root N] [--body-file F] [--no-review] [--nonstop: accepted, no effect since #4340] — sequential /work (#3457): the issue\'s Refs #N commits since the branch base, or the reported skip',
-  '  review-outcome --issue N --tier3 F --tree-before F --tree-before-sha SHA [--body-file F] [--fix-cycles N: #4223 — the count in the fix record is read too; the larger is used and a disagreement reported] [--work-root N: #4223 — the issue, epic or tracker /work was given, whose invocation the fix record is counted in; default the root the record was stamped under (#4250), else --issue] [--review-retries N] [--nonstop: accepted, no effect since #4340 — the top-level reviewCycles sets the fix-cycle limit in every mode] [--classifications F --classifications-sha SHA: #4340 — the parent session rubric class and matched signal per finding; at or above the rubric file threshold is filed, below is logged to Construction/Code-Reviews/. The file is read, and passes the tree check, only when its sha256 matches --classifications-sha (from hash --file F)] [--post-comment] [--post-review-fix: #4035 — a review over --nonstop post-review fix commits; its fix cycle is spent, so a fail halts]',
+  '  review-outcome --issue N --tier3 F --tree-before F --tree-before-sha SHA [--body-file F] [--fix-cycles N: #4223 — the count in the fix record is read too; the larger is used and a disagreement reported] [--work-root N: #4223 — the issue, epic or tracker /work was given, whose invocation the fix record is counted in; default the root the record was stamped under (#4250), else --issue] [--review-retries N] [--nonstop: accepted, no effect since #4340 — the top-level reviewCycles sets the fix-cycle limit in every mode] [--classifications F --classifications-sha SHA: #4340 — the parent session rubric class and matched signal per finding; at or above the rubric file threshold is filed, below is logged to Construction/Code-Reviews/. The file is read, and passes the tree check, only when its sha256 matches --classifications-sha (from hash --file F)] [--gate-wrote F=SHA ...: #4729 — re-running a halted review, the files its halt named; this member\'s fix record and review logs pass the tree check while unchanged, and fail it once changed] [--post-comment] [--post-review-fix: #4035 — a review over --nonstop post-review fix commits; its fix cycle is spent, so a fail halts]',
   '  record-post-review-fix --issue N --commit SHA --failure F [--detail D] [--rereview R] — #4035: records a --nonstop post-review fix in the issue\'s ## Work Review comment (edited in place, or posted)',
   '  hash        --file F — #4340: the sha256 of one file inside the root, as review-outcome and outcome take it in --classifications-sha',
   '  record-layer --issue N [--work-root N] --layer self-check|sub-agent-review|step-4-reread (--member-result F | --finding T ... | --none) [--post-comment] — #4406: stages what a verification layer raised in .tmp-gate-<N>-layers.json; review-outcome and outcome add the diff review and render the record in the comment they post. --member-result (self-check only) records each selfCheck entry that is not pass. --post-comment, once that comment is posted, edits its record section in place',
   '  tree-snapshot --out F [--clear F ...] [--member N [--work-root N]: #4410 — a --concurrent gate member; refused while its staged layer record has no sub-agent-review entry]',
-  '  outcome     --issue N --worktree P [--branch B] --tier1 F --tier1-sha SHA [--tier3 F --tree-before F --tree-before-sha SHA [--sibling N ...] [--ledger F: the run ledger; a worktree it names appearing or disappearing during the review is reported as runWorktrees, never failed] | --no-review] [--fix-cycles N: #4250 — the count in the fix record is read too; the larger is used and a disagreement reported] [--work-root N: #4250 — the issue, epic or tracker /work was given, whose invocation the fix record is counted in; default --epic, else the root the record was stamped under, else --issue] [--review-retries N] [--nonstop: accepted, no effect since #4340 — the top-level reviewCycles sets the fix-cycle limit in every mode] [--resumed] [--epic N] [--selection N,N: #4100 — the members of a selection run; a halt resumes with /work --issues] [--unswept N ...] [--classifications F --classifications-sha SHA: #4340, as review-outcome] [--state F: #4545 — the run state; an action halt marks it ended: true, halted: true, as merge-back\'s halt does, and an unwritable one is a stateWarning, never a change to the halt] [--post-comment]',
-  '  merge-back  --tracker T --member N:BRANCH[:WORKTREE] ... [--epic N] [--unswept N ...] [--selection N,N] [--body-file N=F ...] [--hold-tier1 N ...] [--run-issue N ...] [--max-agents N --agent-source flag|probe|default [--other-sessions N]] [--state F] — the agent options (#4542) carry the run\'s agent count, its source and the other sessions counted, so a halt report prints the Agents line; --state F names the run state, which supplies the count when no --max-agents is given (--max-agents wins over the count --state F records); a halt marks the --state run state ended: true, halted: true (#4543), as nextSteps marks its own halts, and an unwritable one is a stateWarning, never a change to the exit code; --run-issue names a run member an earlier merge-back merged, so its commits are not reported external (#4530); with two or more members, fails before merging when they share a path outside their declared scope; after a clean merge it reclaims each merged member (#3799: re-check, worktree-teardown.js, git branch -d, its scratch — tier1 kept for each --hold-tier1 N) and reports reclaimed and kept; a halt reclaims nothing',
+  '  outcome     --issue N --worktree P [--branch B] --tier1 F --tier1-sha SHA [--tier3 F --tree-before F --tree-before-sha SHA [--sibling N ...] [--ledger F: the run ledger; a worktree it names appearing or disappearing during the review is reported as runWorktrees, never failed] | --no-review] [--fix-cycles N: #4250 — the count in the fix record is read too; the larger is used and a disagreement reported] [--work-root N: #4250 — the issue, epic or tracker /work was given, whose invocation the fix record is counted in; default --epic, else the root the record was stamped under, else --issue] [--review-retries N] [--nonstop: accepted, no effect since #4340 — the top-level reviewCycles sets the fix-cycle limit in every mode] [--resumed] [--epic N] [--selection N,N: #4100 — the members of a selection run; a halt resumes with /work --issues] [--unswept N ...] [--classifications F --classifications-sha SHA: #4340, as review-outcome] [--gate-wrote F=SHA ...: #4729, as review-outcome] [--state F: #4545 — the run state; an action halt marks it ended: true, halted: true, as merge-back\'s halt does, and an unwritable one is a stateWarning, never a change to the halt] [--post-comment]',
+  '  merge-back  --tracker T --member N:BRANCH[:WORKTREE] ... [--epic N] [--unswept N ...] [--selection N,N] [--body-file N=F ...] [--hold-tier1 N ...] [--run-issue N ...] [--max-agents N --agent-source flag|probe|default [--other-sessions N]] [--state F] [--agent-sizing W] — the agent options (#4542) carry the run\'s agent count, its source and the other sessions counted, so a halt report prints the Agents line; --state F names the run state, which supplies the count when no --max-agents is given (--max-agents wins over the count --state F records); a halt marks the --state run state ended: true, halted: true (#4543), as nextSteps marks its own halts, and an unwritable one is a stateWarning, never a change to the exit code; --run-issue names a run member an earlier merge-back merged, so its commits are not reported external (#4530); with two or more members, fails before merging when they share a path outside their declared scope; after a clean merge it reclaims each merged member (#3799: re-check, worktree-teardown.js, git branch -d, its scratch — tier1 kept for each --hold-tier1 N) and reports reclaimed and kept; a halt reclaims nothing',
   '  group-tier1 --base SHA [--head H] --member N ... [--body-file N=F ...] [--epic N: the root issue — the epic, or the own issue of a branch tracker] [--selection N,N] [--regenerated P ...] [--group G] [--unswept N ...] [--prior N ...] [--kept-worktree P ...] [--ledger F: #4094 — the run ledger; a suite failure located only under a live .tmp-wt-* worktree is attributed to the member it records there, never the tracker\'s] [--own SHA ...] [--state F: the run-state file, read contained in the root; its recorded regenerated commits count as --own, so an unreadable one (or one not a JSON object) is refused before Tier 1 (#3286), with a stateWarning; an outcome.action halt marks it ended: true, halted: true (#4545), an unwritable one a stateWarning, never a change to the halt] [--member-tier1-sha N=SHA ... [--member-tier1 N=F, default .tmp-gate-<N>-tier1.json] --clean-merge: #3774 — reuse each member\'s Tier 1 suite results when the merge was clean, nothing was regenerated and the head\'s tree is the tree Tier 1 tested] [--defer-suites: #4315 — a rolling batch defers its suite runs to the run-level Step 4f sweep, except a suite whose own configuration the batch changed]',
   '  batch-range --member N ... --base-of N=SHA ... --head H',
   '  worktree-attribution --output F --exit-code N [--ledger F] — #4094: whether a failed Step 4f sweep command\'s captured output is wholly accounted for by failing tests under live .tmp-wt-* worktrees (attributed: true, naming each member), by group-tier1\'s rule; otherwise the failure is the tracker\'s',
   '  clear-member --issue N [--ledger F] [--keep-tier1 | --tier1-only] — removes the member\'s gate files and brief; keeps all when the ledger\'s worktree for N still exists',
   '  reclaim     --reclaim [N:]wt/<branch>:<path> ... — #3714: re-checks each worktree is on the tracker and clean, removes a lock left by its own creation (reason initializing, #3853), tears it down through worktree-teardown.js, deletes its branch with git branch -d and clears a recorded member\'s scratch except its layer record and its Tier 3 reviewed-head record, which clear-member removes (#4505, #4539)',
-  '  clear-run   --file F ... — removes the run\'s state and ledger; top-level .tmp-gate-/brief-/rolling-/concurrent- files only',
+  '  clear-run   --file F ... [--run-record] — removes the run\'s state and ledger; top-level .tmp-gate-/brief-/rolling-/concurrent- files only, and this session\'s /work run record (--run-record alone removes only that: any Step 6 STOP or halt)',
   '  Common: --root DIR (default: the current directory). Bodies not given by --body-file are read with gh pmu view N --body-stdout.',
 ].join('\n');
 
-const REPEATABLE = new Set(['--member', '--member-tier1', '--member-tier1-sha', '--regenerated', '--body-file', '--unswept', '--clear', '--sibling', '--prior', '--base-of', '--kept-worktree', '--own', '--file', '--reclaim', '--hold-tier1', '--finding', '--run-issue']);
+const REPEATABLE = new Set(['--member', '--member-tier1', '--member-tier1-sha', '--regenerated', '--body-file', '--unswept', '--clear', '--sibling', '--prior', '--base-of', '--kept-worktree', '--own', '--file', '--reclaim', '--hold-tier1', '--finding', '--run-issue', '--gate-wrote']);
 /** A commit SHA as review-plan --base accepts it (#3468): 4-40 hex characters, nothing git could read as an option or a range. */
 const BASE_SHA_PATTERN = /^[0-9a-fA-F]{4,40}$/;
-const BOOLEAN = new Set(['--no-review', '--resumed', '--post-comment', '--keep-tier1', '--tier1-only', '--nonstop', '--clean-merge', '--post-review-fix', '--defer-suites', '--none']);
+const BOOLEAN = new Set(['--no-review', '--resumed', '--post-comment', '--keep-tier1', '--tier1-only', '--nonstop', '--clean-merge', '--post-review-fix', '--defer-suites', '--none', '--run-record']);
 
 /** `<subcommand> --flag value ...` → `{sub, opts}`; repeatable flags collect arrays. */
 function parseCliArgs(argv) {
@@ -5287,7 +5987,8 @@ function readJsonFile(root, file) {
 /**
  * The `--classifications F` list (#4340) and whether its file is vouched for:
  * a JSON array, or an object whose `classifications` is one, of
- * `{ criterion, file, line, class, signal }`. The file is read only when its
+ * `{ criterion, file, line, class, signal }`, each with an optional `repeatOf`
+ * and `evidence` (#4729, repeatsByClassification()). The file is read only when its
  * sha256 matches `--classifications-sha` — the hash the parent took of the
  * file it wrote (`hash --file F`) — because the reviewer shares the root and
  * could write the same path (#4340 review); `vouched` is then its
@@ -5750,14 +6451,15 @@ function cliTier3Plan(ctx) {
 function cliOutcome(ctx) {
   // #4545: a halt marks the --state run state ended, as merge-back's does
   // (#4543) — the parent prints the report and calls next-steps no more.
-  const result = outcomeOf(ctx);
+  const wrote = new Set();
+  const result = withGateWrote(outcomeOf({ ...ctx, wrote }), ctx.root, wrote);
   if (!result.envelope || result.envelope.action !== 'halt') return result;
   return { ...result, envelope: { ...result.envelope, ...markRunStateHalted(ctx.root, ctx.opts) } };
 }
 
 /** The `outcome` decision itself; cliOutcome adds the run-state mark on a halt. */
 function outcomeOf(ctx) {
-  const { sub, root, git, opts, seams, fail, bodyOf, num, isIssueNumber, spentFixCycles } = ctx;
+  const { sub, root, git, opts, seams, fail, bodyOf, num, isIssueNumber, spentFixCycles, wrote } = ctx;
   const miss = requireOpts(opts, ['--issue', '--worktree', '--tier1']);
   if (miss) return fail(miss);
   if (!opts['--tier1-sha']) return fail('give --tier1-sha <the sha256 the tier1 --out envelope reported> with --tier1');
@@ -5770,6 +6472,8 @@ function outcomeOf(ctx) {
   if (!reviewOff && opts['--tier3'] && !opts['--tree-before-sha']) return fail('give --tree-before-sha <the sha256 the tree-snapshot envelope reported> with --tier3');
   const classTrust = classificationsTrust(root, opts);
   const issue = num(opts['--issue']);
+  const gateWrites = gateWritesTrust(root, issue, opts['--gate-wrote']);
+  gateWrites.vouched.forEach((f) => wrote.add(f));
   // #4250: the cycles spent come from the fix record too, never --fix-cycles
   // alone — as review-outcome reads them (#4223). The invocation is the run
   // root's: --work-root, else the --epic root, else the issue. --epic keys
@@ -5836,7 +6540,7 @@ function outcomeOf(ctx) {
     tier3 = evaluateTier3({
       issue, outputPath: rootRelative(root, opts['--tier3']), exists, text: exists ? fs.readFileSync(out, 'utf8') : '',
       treeBefore, treeBeforeIntact: sha256(treeBefore) === String(opts['--tree-before-sha']).toLowerCase(),
-      treeAfter: git(TREE_STATUS_ARGS), root, siblings, runWorktrees: ledger.worktrees, ownClassifications: classTrust.vouched,
+      treeAfter: git(TREE_STATUS_ARGS), root, siblings, runWorktrees: ledger.worktrees, ownClassifications: classTrust.vouched, gateWrites,
       ...(scopesRead === 1 + siblings.length ? { runPaths } : {}),
     });
     if (ledger.error) tier3 = { ...tier3, ledgerError: ledger.error };
@@ -5855,16 +6559,17 @@ function outcomeOf(ctx) {
     fixCyclesSpent: spent.fixCyclesSpent,
     ...(spent.fromRecord.stale ? { staleFixRecord: spent.fromRecord.stale } : {}),
   };
-  // #4117: a recovered scope-declared path reaches the re-review through the
-  // fix record — the next tier3-plan's prompt and tier1's re-run read it.
-  if (decided.scopeRecovery) {
-    recordScopeRecovery({ root, issue, paths: decided.expandedScope, head: opts['--branch'] || 'HEAD' });
-    return { code: 0, envelope: { ok: true, subcommand: sub, tier3, ...decided, fixRecord: fixRecordFile(issue) } };
-  }
   // #3907: the fix record on a fix cycle; the filing fallback and the record
   // section on a merge — read against the member branch, not HEAD.
   // #4340: the parent session's rubric classifications decide file vs log.
-  let decision = settleCorrectness({ issue, decision: decided, tier3, root, git, head: opts['--branch'] || 'HEAD', fileIssues: seams.fileIssues, classifications: classTrust.classifications, ...filingSeams(seams) });
+  let decision = settleCorrectness({ issue, decision: decided, tier3, root, git, head: opts['--branch'] || 'HEAD', branch: opts['--branch'] || null, fileIssues: seams.fileIssues, classifications: classTrust.classifications, ...filingSeams(seams), onWrite: (f) => wrote.add(f) });
+  // #4117: a recovered scope-declared path reaches the re-review through the
+  // fix record — the next tier3-plan's prompt and tier1's re-run read it. A
+  // filing halt records none, so the re-run recovers it again.
+  if (decided.scopeRecovery && decision.action === 're-review') {
+    recordScopeRecovery({ root, issue, paths: decided.expandedScope, head: opts['--branch'] || 'HEAD' });
+    return { code: 0, envelope: { ok: true, subcommand: sub, tier3, ...decision, fixRecord: fixRecordFile(issue) } };
+  }
   // #4250: every fix decision is stamped, so a re-run in this invocation
   // counts the cycle — a plain fail leaves no record of its own to count.
   if (decision.action === 'send-findings') {
@@ -5945,11 +6650,19 @@ function cliReviewPlan(ctx) {
 
 /** The `review-outcome` subcommand (#4383: one handler per subcommand, given runCli's context). */
 function cliReviewOutcome(ctx) {
-  const { sub, root, git, opts, seams, fail, bodyOf, num, spentFixCycles } = ctx;
+  const wrote = new Set();
+  return withGateWrote(reviewOutcomeOf({ ...ctx, wrote }), ctx.root, wrote);
+}
+
+/** The `review-outcome` decision itself. */
+function reviewOutcomeOf(ctx) {
+  const { sub, root, git, opts, seams, fail, bodyOf, num, spentFixCycles, wrote } = ctx;
   const miss = requireOpts(opts, ['--issue', '--tier3', '--tree-before', '--tree-before-sha']);
   if (miss) return fail(miss);
   const issue = num(opts['--issue']);
   const classTrust = classificationsTrust(root, opts);
+  const gateWrites = gateWritesTrust(root, issue, opts['--gate-wrote']);
+  gateWrites.vouched.forEach((f) => wrote.add(f));
   const fs = require('fs');
   const out = path.resolve(root, opts['--tier3']);
   const exists = fs.existsSync(out);
@@ -5961,7 +6674,7 @@ function cliReviewOutcome(ctx) {
   const tier3 = withPlanRestamp(evaluateTier3({
     issue, outputPath: rootRelative(root, opts['--tier3']), exists, text: exists ? fs.readFileSync(out, 'utf8') : '',
     treeBefore, treeBeforeIntact: sha256(treeBefore) === String(opts['--tree-before-sha']).toLowerCase(),
-    treeAfter: git(TREE_STATUS_ARGS), root, ...(runPaths.length ? { runPaths } : {}), ownClassifications: classTrust.vouched,
+    treeAfter: git(TREE_STATUS_ARGS), root, ...(runPaths.length ? { runPaths } : {}), ownClassifications: classTrust.vouched, gateWrites,
   }), { files: runPaths, root });
   // #4035: a review over --nonstop post-review fix commits has no fix cycle
   // left — the member's own review spent it — so a fail halts at once.
@@ -5983,7 +6696,7 @@ function cliReviewOutcome(ctx) {
   const decided = { ...decideReviewOutcome({ issue, tier3, fixCycles, reviewCycles: reviewCycles.reviewCycles, reviewRetries: num(opts['--review-retries']) || 0, declaredScope: runPaths, root }), reviewCycles, fixCyclesSpent, ...(fromRecord.stale ? { staleFixRecord: fromRecord.stale } : {}) };
   // #3907: the fix record on a fix cycle; the filing fallback and the record section on proceed.
   // #4340: the parent session's rubric classifications decide file vs log.
-  let settled = settleCorrectness({ issue, decision: decided, tier3, root, git, head: 'HEAD', fileIssues: seams.fileIssues, classifications: classTrust.classifications, ...filingSeams(seams) });
+  let settled = settleCorrectness({ issue, decision: decided, tier3, root, git, head: 'HEAD', fileIssues: seams.fileIssues, classifications: classTrust.classifications, ...filingSeams(seams), onWrite: (f) => wrote.add(f) });
   if (settled.action === 'fix') {
     stampFixDecision({ root, issue, fixCycle: settled.fixCycle, invocation, workRoot: spent.workRoot });
     settled = { ...settled, fixRecord: fixRecordFile(issue) };
@@ -6002,7 +6715,11 @@ function cliReviewOutcome(ctx) {
       return { code: 1, envelope: { ok: true, subcommand: sub, tier3, ...decision, posted: null, postError: String(e.stderr || e.message).trim() } };
     }
   }
-  return { code: decision.action === 'halt' ? 1 : 0, envelope: { ok: true, subcommand: sub, tier3, ...decision } };
+  // #4634: a halt ends this session's run, as outcome's does.
+  const ended = decision.action === 'halt' ? markRunStateHalted(root, opts) : {};
+  // The halt's reader prints `report`, so a warning is said there too.
+  const said = ended.runRecordWarning ? { report: `${decision.report}\n  ${ended.runRecordWarning}` } : {};
+  return { code: decision.action === 'halt' ? 1 : 0, envelope: { ok: true, subcommand: sub, tier3, ...decision, ...ended, ...said } };
 }
 
 /** The `record-post-review-fix` subcommand (#4383: one handler per subcommand, given runCli's context). */
@@ -6225,7 +6942,8 @@ function cliTreeSnapshot(ctx) {
 
 /**
  * The run's agent count for a merge-back halt report (#4542): `--max-agents N
- * --agent-source S [--other-sessions K]`, or the count `--state F` records.
+ * --agent-source S [--other-sessions K] [--agent-sizing W]`, or the count
+ * `--state F` records.
  * Neither → `{ agents: null }` (no Agents line); a malformed value → `{ error }`.
  */
 function mergeBackAgents(root, opts) {
@@ -6233,7 +6951,10 @@ function mergeBackAgents(root, opts) {
   if (opts['--max-agents'] !== undefined) {
     if (!whole(opts['--max-agents'])) return { error: '--max-agents takes a whole number' };
     if (opts['--other-sessions'] !== undefined && !whole(opts['--other-sessions'])) return { error: '--other-sessions takes a whole number' };
-    return { agents: { maxAgents: Number(opts['--max-agents']), source: opts['--agent-source'], otherSessions: opts['--other-sessions'] === undefined ? null : Number(opts['--other-sessions']) } };
+    const sizing = opts['--agent-sizing'] === undefined ? null
+      : require('./concurrent-orchestration.js').decodeAgentSizing(opts['--agent-sizing']);
+    if (opts['--agent-sizing'] !== undefined && !sizing) return { error: '--agent-sizing takes <cores>:<free GiB>:<pid=agents,...|none|uncounted>' };
+    return { agents: { maxAgents: Number(opts['--max-agents']), source: opts['--agent-source'], otherSessions: opts['--other-sessions'] === undefined ? null : Number(opts['--other-sessions']), ...(sizing ? { sizing } : {}) } };
   }
   if (opts['--state'] === undefined) return { agents: null };
   try {
@@ -6275,6 +6996,11 @@ function agentLineOf(agents) {
   return line ? `\n  ${line}` : '';
 }
 
+/** Remove this session's /work run record (#4634) from the root. */
+function endWorkRun(root) {
+  return require('./concurrency-plan.js').removeWorkRunRecord({ cwd: path.resolve(root) });
+}
+
 /**
  * Mark the `--state F` run state ended on a gate halt — merge-back's (#4543),
  * outcome's action halt and a batch's group-tier1 outcome.action halt (#4545):
@@ -6286,7 +7012,10 @@ function agentLineOf(agents) {
  * `{ stateWarning }`; a failure never changes the halt's exit code.
  */
 function markRunStateHalted(root, opts) {
-  if (opts['--state'] === undefined) return {};
+  // #4634: a halt ends this session's run, --state or not.
+  const record = endWorkRun(root);
+  const unremoved = record.reason ? { runRecordWarning: `could not remove the run record ${record.path} (${record.reason}); other sessions count its agents until this session's next /work run or exit` } : {};
+  if (opts['--state'] === undefined) return unremoved;
   try {
     // Read and written as the next-steps CLI does (concurrent-orchestration-cli.js):
     // through the real path, contained in the root, never through a link out of it.
@@ -6294,9 +7023,9 @@ function markRunStateHalted(root, opts) {
     const state = JSON.parse(readFileContained(root, opts['--state']));
     if (!state || typeof state !== 'object' || Array.isArray(state)) throw new Error('not a JSON object');
     writeFileContained(root, opts['--state'], JSON.stringify({ ...state, ended: true, halted: true }, null, 2));
-    return {};
+    return unremoved;
   } catch (e) {
-    return { stateWarning: `could not mark the run state ${opts['--state']} ended (${e.message}); add #N to work may still read the halted run as in progress — re-run /work, or remove the file once the run is resolved` };
+    return { ...unremoved, stateWarning: `could not mark the run state ${opts['--state']} ended (${e.message}); add #N to work may still read the halted run as in progress — re-run /work, or remove the file once the run is resolved` };
   }
 }
 
@@ -6372,7 +7101,8 @@ function cliGroupTier1(ctx) {
       recorded = state.regeneratedCommits || [];
     } catch (e) {
       const refused = fail(`cannot read run state ${opts['--state']}: ${e.message}`, 1);
-      return { ...refused, envelope: { ...refused.envelope, stateWarning: `could not mark the run state ${opts['--state']} ended (it cannot be read: ${e.message}); add #N to work may still read the halted run as in progress — re-run /work, or remove the file once the run is resolved` } };
+      // #4634: the run stops here, so the run record goes too.
+      return { ...refused, envelope: { ...refused.envelope, ...markRunStateHalted(root, {}), stateWarning: `could not mark the run state ${opts['--state']} ended (it cannot be read: ${e.message}); add #N to work may still read the halted run as in progress — re-run /work, or remove the file once the run is resolved` } };
     }
   }
   const members = opts['--member'].map((n) => ({ issue: Number(n), body: bodyOf(Number(n), files) }));
@@ -6537,11 +7267,16 @@ function cliReclaim(ctx) {
 function cliClearRun(ctx) {
   const { sub, root, opts, fail } = ctx;
   // #3360: the run's state and ledger, once no member is left unmerged.
-  const miss = requireOpts(opts, ['--file']);
+  // #4634: --run-record alone ends a run with no run files (one issue, or a halt).
+  const miss = opts['--run-record'] ? null : requireOpts(opts, ['--file']);
   if (miss) return fail(miss);
-  const r = clearScratch({ root, files: opts['--file'] });
+  const r = clearScratch({ root, files: opts['--file'] || [] });
   if (!r.ok) return { code: 2, envelope: { subcommand: sub, ...r, error: `clear-run takes only top-level .tmp-gate-/brief-/rolling-/concurrent- files: ${r.refused.join(', ')}` } };
-  return { code: 0, envelope: { subcommand: sub, ...r } };
+  // #4634: clear-run is a run of two or more issues' Step 6 cleanup, and
+  // --run-record a one-issue run's: the run record goes with it.
+  const record = endWorkRun(root);
+  if (record.reason) return { code: 1, envelope: { subcommand: sub, ...r, ok: false, error: `the run record could not be removed: ${record.reason}` } };
+  return { code: 0, envelope: { subcommand: sub, ...r, runRecordRemoved: record.removed } };
 }
 
 /** runCli's dispatch table (#4383): subcommand → handler(ctx). */
@@ -6673,6 +7408,7 @@ module.exports = {
   checkReviewerTree,
   readLedgerWorktrees,
   HOST_WRITTEN_PATHS,
+  isHostWritten,
   dirtyTrackerPaths,
   parsePorcelain,
   unquoteGitPath,

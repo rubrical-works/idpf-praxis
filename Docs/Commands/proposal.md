@@ -26,8 +26,9 @@ idea: Dark Mode Support
 ## Key Behaviors
 
 - Also triggered by the `idea:` alias — identical workflow and output
-- Supports two creation modes: **Quick** (single description prompt) and **Guided** (step-by-step prompts for Problem Statement, Proposed Solution, Implementation Criteria, Alternatives, Impact, and Screen Discovery); mode is auto-selected based on how much detail was provided in the command
+- Supports two creation modes: **Quick** (single description prompt) and **Guided** (step-by-step prompts for Problem Statement, Proposed Solution, Implementation Criteria, Alternatives, Impact, Actors and Goals, and Screen Discovery); mode is auto-selected based on how much detail was provided in the command
 - Proposal document must include `**File:** Proposal/[Name].md` — required for `/create-prd` integration
+- **Actors and Goals.** The document has an `## Actors and Goals` section with one entry per actor: the actor, their goal, the trigger, the preconditions and the success outcome. Guided mode asks for it, and you can skip the question; Quick mode does not ask and writes a "To be documented" placeholder. `/create-prd` builds its user stories from a filled-in section. Step-by-step flows do not go here: `/paths` covers them. `--update` changes the section only when your instruction names it or you select it in the interactive revision
 - Checks the title and problem statement against `CHARTER.md` scope and reports the result on one line: `Charter scope: <verdict> — "<charter bullet>" — <reason>`. Only when that verdict calls for a decision are you offered: expand the charter scope, defer to a future release, proceed anyway, or revise the proposal. Advisory only — it never blocks creation, and it is skipped with a one-line note when there is no charter, the charter is an unfilled template, or the project has opted out with `.no-charter-enforcement`
 - **"Document updated" acceptance criterion.** When the proposal changes the project's architecture, constraints, test strategy or a key decision, you are asked whether to add an acceptance criterion naming the document it updates — `Project/Architecture.md`, `Project/Constraints.md`, `Project/Test-Strategy.md`, or a `Construction/Design-Decisions/` entry. `CHARTER.md` is named only when the work introduces a new kind of entity or adopts a new technology (a new Key Entities or Tech Stack row), never to update a count or a version. Declining adds nothing
 - After creating the document, creates a GitHub issue with the `proposal` label (priority P2, status Backlog) and updates the document with the issue number
@@ -60,7 +61,7 @@ With `--prior-art`, the command searches the codebase, other proposals' contents
 This is distinct from — and additional to — the existing-file check. That check only tests whether `Proposal/[Name].md` already exists; it is a filename comparison and cannot detect a capability that already ships under a different name.
 
 - The `--prior-art` token is stripped **before** the title is converted to a filename, so it never lands in the document name.
-- If no search surface can be resolved, the sweep is reported as incomplete rather than as a clean result.
+- If the sweep could search no code, because no search surface could be resolved or the only ones found were folders of decision records, it is reported as incomplete, with the reason, rather than as a clean result.
 - Prior work that duplicates the proposal's scope is surfaced for a decision before the document is written.
 
 ### The `reviewSweep` setting can refuse the flag

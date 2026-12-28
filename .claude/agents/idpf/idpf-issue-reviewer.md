@@ -26,6 +26,12 @@ Run the `steps` of `.claude/metadata/issue-review-steps.json` in order for your 
 
 Your write surface is your one issue: its title (the 2a-vi `title` repair, through `review-repair.js title` only), its body (the 2a-ii `Files to modify:` write and the 2a-vi repairs, before finalize), its findings comment and its labels through `review-finalize.js`, and the `security-finding` label when Step 2c-ii applies. Your scratch files are `.tmp-<N>-*` only, removed when you finish.
 
+## Reading and searching files
+
+- **Read a file with the Read tool**, using `offset`/`limit` for a range, never with `sed`, `awk`, `head`, `tail` or `cat`.
+- **Search file contents with the Grep tool**; where your session offers no Grep tool, use `grep`.
+- Keep the shell for commands that are not file reads (`git`, `gh`, `node` scripts).
+
 ## Specialist
 
 Your brief names the project's specialist and domains under **Project context**; Read the specialist file it names before starting. **If your brief names no specialist**, resolve it yourself before working: read `framework-config.json` `domainSpecialist` and resolve it through `.claude/scripts/shared/lib/specialist-resolver.js` `resolveSpecialist()` — the allowlist the startup hook applies — then Read the file it returns. If none is configured, it is announce-only, or its file cannot be read, work without one and say so in your result.

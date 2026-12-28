@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "secure-repo-threat-checks-schema.json",
+  "title": "Secure Repo Threat Checks Schema",
+  "description": "Schema for Construction/Security-Reviews/threat-checks.json, a project's own threat checks and advisories that the /secure-repo audit merges over the shipped registry (#4650). The script reads this file with a validator of its own, so it uses only the keywords that validator reads.",
+  "type": "object",
+  "required": ["version"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "version": { "const": 1 },
+    "lastUpdate": {
+      "type": "string",
+      "description": "The UTC time of the last --threats update. Within 24 hours of it the script allows no search.",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]+)?Z$"
+    },
+    "lastRead": {
+      "type": "object",
+      "description": "By the id of each source of the registry's threatSources: the day before the UTC day it was last read. The next update takes items dated that day or later, so none dated in a zone behind UTC, or published while the search ran, is missed.",
+      "additionalProperties": { "$ref": "#/$defs/date" }
+    },
+    "checks": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/check" }
+    },
+    "advisories": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/advisory" }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "line": {
+      "type": "string",
+      "description": "Text of one line: it is printed in the report as written.",
+      "minLength": 1,
+      "pattern": "^[^\\u0000-\\u001f\\u007f\\u0085\\u2028\\u2029]*$"
+    },
+    "sourceUrl": {
+      "type": "string",
+      "description": "Where the threat is described. A shipped check that lists it in coversSources supersedes the threat check.",
+      "pattern": "^https?://[^\\s\\u0000-\\u001f\\u007f]+$"
+    },
+    "date": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    },
+    "check": {
+      "type": "object",
+      "required": ["id", "sourceUrl", "added", "threat", "apiSource", "condition", "remediation"],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/line",
+          "description": "threat- and a kebab-case name. The script refuses any other id, and one an earlier check has, each on its own, so this schema does not."
+        },
+        "sourceUrl": { "$ref": "#/$defs/sourceUrl" },
+        "added": { "$ref": "#/$defs/date" },
+        "threat": { "$ref": "#/$defs/line" },
+        "severity": { "enum": ["critical", "high", "medium", "low"] },
+        "apiSource": {
+          "type": "string",
+          "description": "The REST path read with GET, as in the shipped registry: user, or a path below repos/{owner}/{repo} or orgs/{org}, so a check reads the target only.",
+          "pattern": "^(user|(repos/\\{owner\\}/\\{repo\\}|orgs/\\{org\\})(/(?!\\.\\.?(/|\\?|$))[A-Za-z0-9._{}-]+)*(\\?[A-Za-z0-9._{}=&-]*)?)$"
+        },
+        "condition": { "$ref": "#/$defs/condition" },
+        "remediation": { "$ref": "#/$defs/manualRemediation" }
+      },
+      "additionalProperties": false
+    },
+    "condition": {
+      "type": "object",
+      "description": "What in the response makes the check a finding. field is a dot path into it; a list on the way is a finding when any entry matches. A field that is missing, or holds another type than the value compared with, is unverifiable. So is no match in part of an answer: a truncated tree, a directory listing at 1,000 entries, a file GitHub did not return, or a source that starts at a later page. Keys, hooks, actions/secrets and secret-scanning entries can hold a secret. Of them only the lists repos/{owner}/{repo}/keys, /hooks, /actions/secrets and /secret-scanning/alerts are read: a single entry, anything below one and an organization's are not, and the check is unverifiable. Of those lists only these fields are kept, and any other is unverifiable. keys: id, title, read_only. hooks: id, active, config.insecure_ssl, config.secret (true when one is set). actions/secrets: secrets.name, secrets.updated_at. secret-scanning/alerts: number.",
+      "required": ["field"],
+      "properties": {
+        "field": { "type": "string", "pattern": "^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)*$" },
+        "equals": { "type": ["string", "number", "boolean", "null"] },
+        "notEquals": { "type": ["string", "number", "boolean", "null"] }
+      },
+      "additionalProperties": false,
+      "oneOf": [{ "required": ["equals"] }, { "required": ["notEquals"] }]
+    },
+    "manualRemediation": {
+      "type": "object",
+      "description": "Steps the user takes. A threat check never carries a call.",
+      "required": ["kind", "steps"],
+      "properties": {
+        "kind": { "const": "manual" },
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/line" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "advisory": {
+      "type": "object",
+      "description": "A threat no API-readable setting can confirm: listed in the report, with no status.",
+      "required": ["sourceUrl", "added", "threat", "lookAt"],
+      "properties": {
+        "sourceUrl": { "$ref": "#/$defs/sourceUrl" },
+        "added": { "$ref": "#/$defs/date" },
+        "threat": { "$ref": "#/$defs/line" },
+        "lookAt": { "$ref": "#/$defs/line" }
+      },
+      "additionalProperties": false
+    }
+  }
+}

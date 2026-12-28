@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.132.0
+ * @framework-script 0.133.0
  * @description Report other Claude Code sessions running in this same working directory at session startup. Reads the session registry (<claude-config-dir>/sessions/<pid>.json) with Node built-ins only, matches peers on exact cwd, excludes the calling session and dead entries, and distinguishes peers that carry a messaging address from those that do not. Reports the session-exit records (#3912) addressed to the calling session and drops an exited session from the peer list. The check is read-only and never opens a socket; appendExitRecord, the one writer, is exported for the SessionEnd path in announce.js. countLiveSessions (#4524) counts live sessions machine-wide, in any working directory, through the same readRegistry and isLiveEntry the Peers row uses.
  * @checksum sha256:placeholder
  *
@@ -628,8 +628,12 @@ function checkPeers(options = {}) {
  * `cwd`, `env`, `platform`, `pidExists`, `readProcStart`, `bootTimeMs`, `now`,
  * and `exitRecords: false` to skip the exit-record read.
  *
- *   { available: true, count, warnings }   the registry was read
+ *   { available: true, count, sessions, warnings }   the registry was read
  *   { available: false, reason }           it was not (`ENOENT`, `EACCES`, ...)
+ *
+ * `sessions` (#4634) lists each counted session as `{ pid, cwd, startedAt }`
+ * (cwd and startedAt null when the entry carries none), so a reader can find
+ * the run record its `/work` run left in that directory.
  *
  * An unreadable registry is never reported as a count of 0. An entry of
  * unrecognized shape — not JSON, not an object, or no positive-integer `pid` — is
@@ -685,7 +689,7 @@ function countLiveSessions(options = {}) {
     exited: (entry) => exits.records.some((row) => exitMatchesEntry(row, entry)),
   };
 
-  let count = 0;
+  const sessions = [];
   let otherCwdCounted = false;
   for (const entry of registry.entries) {
     if (!isRecognizedPid(entry.pid)) {
@@ -693,11 +697,12 @@ function countLiveSessions(options = {}) {
       continue;
     }
     if (!isLiveEntry(entry, ctx)) continue;
-    count += 1;
+    const startedAt = Number(entry.startedAt);
+    sessions.push({ pid: Number(entry.pid), cwd: typeof entry.cwd === 'string' ? entry.cwd : null, startedAt: Number.isFinite(startedAt) ? startedAt : null });
     if (typeof entry.cwd !== 'string' || !sameCwd(entry.cwd, cwd, platform)) otherCwdCounted = true;
   }
   if (otherCwdCounted) warnings.push('EXIT_RECORDS_OTHER_CWDS_NOT_CONSULTED');
-  return { available: true, count, warnings };
+  return { available: true, count: sessions.length, sessions, warnings };
 }
 
 // ─── Rendering ───

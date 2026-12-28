@@ -137,6 +137,13 @@
       "autoCheckMethod": "If the proposal mentions screens, UI, forms, or user interface elements, check for `## Screen Specs` or `## Mockups` sections. If screens are mentioned but no specs/mockups are referenced, flag. If the proposal is CLI-only, API-only, or has no UI references, skip this check entirely."
     },
     {
+      "id": "actors-goals-present",
+      "name": "Actors and Goals recorded",
+      "description": "Check that the Actors and Goals section names who wants what",
+      "type": "objective",
+      "autoCheckMethod": "Check the proposal's `## Actors and Goals` section (the heading outside fenced blocks, its body running to the next `## ` heading). The section names at least one actor with a goal -> ✅, naming the actor and goal as evidence. Any layout counts (list, table, prose or `###` entries); trigger, preconditions and success outcome are not required to pass. The section is absent, or its body is empty or only a placeholder (\"To be documented\", \"TBD\", an ellipsis or the unfilled template bracket line) -> ⚠️. A body naming no actor with a goal (an actor without a goal, or a goal no actor holds) -> ⚠️. Every ⚠️ carries the suggestion: add the actors and their goals with `/proposal \"<title>\" --update <changes>`, the changes naming `## Actors and Goals`, since --update leaves that section unchanged otherwise. Never ❌: this criterion is warn-only, and its ⚠️ never lowers the recommendation on its own."
+    },
+    {
       "id": "prior-art-checked",
       "name": "Prior art checked",
       "description": "Proposal records that a prior-art sweep ran",

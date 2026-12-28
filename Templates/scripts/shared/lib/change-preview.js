@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.132.0
+ * @framework-script 0.133.0
  * @description Compose a proposed change for an AskUserQuestion prompt: the changed lines (each BEFORE and AFTER, with one unchanged line either side) by default, or pages through the full section when asked or over the character budget, with the option set for each view and page, plus a backup copy of the complete change in a scratch file outside the repository root (#4438). Returned as questionText, the question sentence first, within a character budget for the active question-field shape, and as preview within the 14-line budget for the suspended preview shape, and printedContext, the Finding-resolution fields printed before the call (#3859, #3848, #3909, #4353, #4372, #4396, #4409).
  *
  * change-preview.js

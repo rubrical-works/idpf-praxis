@@ -47,7 +47,7 @@ Whether the review sweeps is governed by the `reviewSweep` setting in `framework
 
 **An absent setting means `recommend`,** so sweeping is opt-in rather than automatic. Under `flag-only` and `off` the criterion is reported as skipped rather than failed, so an opted-out project does not see every review downgraded.
 
-When a sweep does run, an incomplete marker is treated as absent and triggers a re-sweep. Prior art that duplicates the proposal's scope is treated as blocking and lowers the recommendation to "Needs revision" or worse — a proposal for something that already exists should not reach implementation. The review reports the criterion as the sweep left it: a completed sweep passes unless it found the work already shipped.
+When a sweep does run, an incomplete marker is treated as absent and triggers a re-sweep. A sweep that could search no code, because no search surface could be resolved or the only ones found were folders of decision records, is itself recorded as incomplete (`PARTIAL`), never as "none found". Prior art that duplicates the proposal's scope is treated as blocking and lowers the recommendation to "Needs revision" or worse — a proposal for something that already exists should not reach implementation. The review reports the criterion as the sweep left it: a completed sweep passes unless it found the work already shipped.
 
 If the sweep configuration cannot be read, the review warns and continues rather than failing.
 

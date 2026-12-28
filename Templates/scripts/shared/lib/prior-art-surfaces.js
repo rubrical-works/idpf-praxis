@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.132.0
+ * @framework-script 0.133.0
  * prior-art-surfaces.js
  *
  * Resolves the `searchSurfaces` block of `.claude/metadata/prior-art-sweep.json`
@@ -103,7 +103,9 @@ function isDirectory(p) {
  * Resolve configured search surfaces against a project root.
  *
  * A configured surface absent from disk is skipped rather than fatal. Zero
- * surfaces resolving is partial — a failed sweep, not an empty one.
+ * surfaces resolving is partial — a failed sweep, not an empty one. So is
+ * resolving only roots listed in `searchSurfaces.decisionRecordRoots`: those
+ * stay in `resolved`, to be searched, but no code is reached (#4708).
  *
  * Literal entries resolve by a single `statSync` each, exactly as before
  * #2555. Glob entries share at most ONE `readdir` of the project root
@@ -122,7 +124,7 @@ function isDirectory(p) {
  * @returns {{resolved: string[], skipped: string[], partial: boolean, reason: string|null}}
  *   `resolved` preserves configured priority order; a glob contributes its
  *   expanded concrete paths, sorted, at the position of the pattern that
- *   produced them. `reason` is null unless partial.
+ *   produced them. `reason` is null unless partial, and says which case it is.
  */
 function resolveSurfaces(config, projectRoot) {
   const configured = config?.searchSurfaces?.projectRoots;
@@ -185,14 +187,26 @@ function resolveSurfaces(config, projectRoot) {
     else resolved.push(...matches);
   }
 
-  return {
-    resolved,
-    skipped,
-    partial: resolved.length === 0,
-    reason: resolved.length === 0
-      ? `no configured surface resolved against ${projectRoot}: nothing was searched`
-      : null
-  };
+  const reason = partialReason(config, resolved, projectRoot);
+
+  return { resolved, skipped, partial: reason !== null, reason };
+}
+
+/**
+ * Why the resolved roots do not make a complete sweep, or null when they do.
+ *
+ * A decision-record root holds no code, so reaching only those is partial. A
+ * config that declares none leaves only the zero-resolved case (#4708).
+ */
+function partialReason(config, resolved, projectRoot) {
+  if (resolved.length === 0) {
+    return `no configured surface resolved against ${projectRoot}: nothing was searched`;
+  }
+  const declared = config.searchSurfaces.decisionRecordRoots;
+  const decisionRoots = Array.isArray(declared) ? declared : [];
+  if (resolved.some((root) => !decisionRoots.includes(root))) return null;
+  return `only decision-record roots resolved against ${projectRoot} (${resolved.join(', ')}): `
+    + 'no code or documentation root was searched';
 }
 
 module.exports = { resolveSurfaces };

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "priority-rubric-schema.json",
   "title": "Priority Rubric",
-  "description": "Contract for the one impact-to-priority rubric every filing path shares (#2992, generalized in #4342): /bug's filing priority, /code-review's per-finding class (priority and severity), the enhancement default for /enhancement and create-epic.js, the severity-proportionate review criterion and /resolve-review's priority correction. One file, every reader, so they cannot drift. Priorities are checked here by shape only; .claude/scripts/shared/lib/priority-scale.js checks them against the board's scale.",
+  "description": "Contract for the one impact-to-priority rubric every filing path shares (#2992, generalized in #4342): /bug's filing priority, /code-review's per-finding class (priority, severity and issue type), the enhancement default for /enhancement and create-epic.js, the severity-proportionate review criterion and /resolve-review's priority correction. One file, every reader, so they cannot drift. Priorities are checked here by shape only; .claude/scripts/shared/lib/priority-scale.js checks them against the board's scale.",
   "type": "object",
   "required": ["version", "precedence", "settings", "classes", "fallback"],
   "additionalProperties": false,
@@ -11,6 +11,11 @@
       "type": "string",
       "pattern": "^p[0-9]+$",
       "description": "Board priority alias: p and a level number, p0 most urgent. The shape only — a JSON Schema enum cannot read another file, so membership on the board scale (.gh-pmu.json fields.priority.values) is checked by .claude/scripts/shared/lib/priority-scale.js validateRubric (#4342)."
+    },
+    "issueType": {
+      "type": "string",
+      "enum": ["bug", "enhancement"],
+      "description": "The issue type a /code-review finding of this class is filed as (#4489): bug for a defect class, enhancement otherwise."
     }
   },
   "properties": {
@@ -41,11 +46,12 @@
       "minItems": 1,
       "items": {
         "type": "object",
-        "required": ["id", "priority", "severity", "categories", "description", "signals"],
+        "required": ["id", "priority", "severity", "issueType", "categories", "description", "signals"],
         "additionalProperties": false,
         "properties": {
           "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
           "priority": { "$ref": "#/$defs/priority" },
+          "issueType": { "$ref": "#/$defs/issueType" },
           "severity": {
             "type": "string",
             "enum": ["high", "medium", "low", "info"],
@@ -70,13 +76,14 @@
     },
     "fallback": {
       "type": "object",
-      "required": ["priority", "reason"],
+      "required": ["priority", "issueType", "reason"],
       "additionalProperties": false,
       "properties": {
         "priority": { "$ref": "#/$defs/priority" },
+        "issueType": { "$ref": "#/$defs/issueType" },
         "reason": { "type": "string", "minLength": 20 }
       },
-      "description": "Priority used when the described impact matches no class. The reason is stated to the user rather than the choice being made silently."
+      "description": "Priority and issue type used when the described impact matches no class. The reason is stated to the user rather than the choice being made silently."
     }
   }
 }

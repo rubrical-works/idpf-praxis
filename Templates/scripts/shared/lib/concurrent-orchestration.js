@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.132.0
+ * @framework-script 0.133.0
  * concurrent-orchestration.js — The parent's step sequence for
  * `/work --concurrent` (#3129, PRD Concurrent-Work Story 1.12)
  *
@@ -95,7 +95,7 @@ const ORCH_CLI = 'node .claude/scripts/shared/lib/concurrent-orchestration.js';
 /** The nonstop summary's fix list (#4035): printed even when empty. */
 const FIX_LIST = 'Print the summary of `announce-ledger.js fix-attempt --root <root> --list` verbatim.';
 /** A plan with no recorded maxAgents: concurrency-plan.js's default --agents, never a copy. */
-const { DEFAULT_MAX_AGENTS: DEFAULT_FIX_SLOTS } = require('./concurrency-plan.js');
+const { DEFAULT_MAX_AGENTS: DEFAULT_FIX_SLOTS, machineAgentCounts, MIN_AGENTS, MAX_AGENTS } = require('./concurrency-plan.js');
 
 /**
  * merge-back's reclaim (#3799): after a clean merge it tears each merged
@@ -111,10 +111,57 @@ const holdTier1 = (nums) => nums.map((n) => ` --hold-tier1 ${n}`).join('');
  * state; a rolling run's merge-back also gets --state, which a halt marks
  * ended (#4543).
  */
-function agentFlags({ maxAgents, source, otherSessions } = {}) {
+function agentFlags({ maxAgents, source, otherSessions, sizing } = {}) {
   if (!Number.isInteger(maxAgents)) return '';
-  return ` --max-agents ${maxAgents} --agent-source ${source || 'unrecorded'}${Number.isInteger(otherSessions) ? ` --other-sessions ${otherSessions}` : ''}`;
+  return ` --max-agents ${maxAgents} --agent-source ${source || 'unrecorded'}${Number.isInteger(otherSessions) ? ` --other-sessions ${otherSessions}` : ''}${sizing ? ` --agent-sizing ${encodeAgentSizing(sizing)}` : ''}`;
 }
+
+/**
+ * The sizing arithmetic (#4634) as one shell-safe word for `--agent-sizing`:
+ * `<cores>:<free GiB>:<pid>=<agents>,<pid>=u` — `u` an unreadable run record,
+ * `none` no session counted, `uncounted` the registry unread.
+ */
+function encodeAgentSizing({ cpuCores, freeGiB, counted }) {
+  const sessions = !Array.isArray(counted) ? 'uncounted'
+    : counted.length ? counted.map((c) => `${c.pid}=${c.unreadable ? 'u' : c.agents}`).join(',') : 'none';
+  return `${cpuCores}:${freeGiB}:${sessions}`;
+}
+
+/** One `<pid>=<agents>` or `<pid>=u` entry of --agent-sizing; null for anything else. */
+function decodeSizedSession(entry) {
+  const [pid, agents, ...rest] = entry.split('=');
+  if (rest.length || !/^\d+$/.test(pid)) return null;
+  if (agents === 'u') return { pid: Number(pid), agents: 1, unreadable: true };
+  return /^\d+$/.test(agents || '') ? { pid: Number(pid), agents: Number(agents) } : null;
+}
+
+/** encodeAgentSizing's inverse; null for anything else. */
+function decodeAgentSizing(text) {
+  const [cores, free, sessions, ...rest] = String(text).split(':');
+  const gib = Number(free);
+  if (rest.length || !/^\d+$/.test(cores) || !free || !Number.isFinite(gib) || gib < 0 || !sessions) return null;
+  const counted = sessions === 'uncounted' ? null : sessions === 'none' ? [] : sessions.split(',').map(decodeSizedSession);
+  if (counted && counted.includes(null)) return null;
+  return { cpuCores: Number(cores), freeGiB: gib, counted };
+}
+
+const RUN_RECORD_REMOVAL = `${GATE_CLI} clear-run --run-record`;
+const END_RUN_NOTE = `Print report, then run \`${RUN_RECORD_REMOVAL}\`: the run has halted.`;
+/**
+ * #4634: the one place a step text that says the run halts or STOPs is made to
+ * name the run record's removal, since a halt the parent takes from an
+ * instruction passes no script that removes it. "halted" reports a past event.
+ * A halt handed to next-steps is left alone: the halt step it prints names the
+ * removal (END_RUN_NOTE), and the note would break the #3280 size bound.
+ */
+const RUN_END_NOTE = `On a halt or STOP, run \`${RUN_RECORD_REMOVAL}\`.`;
+const HANDED_TO_NEXT_STEPS = 'it halts the run — and execute the steps it prints.';
+const saysRunEnds = (text) => /halt(?!ed)|\bSTOP\b/i.test(text.split(HANDED_TO_NEXT_STEPS).join(''));
+const namingRunEnd = (text) => (saysRunEnds(text) && !text.includes(RUN_RECORD_REMOVAL) ? `${text} ${RUN_END_NOTE}` : text);
+const namingRunEndIn = (step) => ({
+  ...step,
+  ...Object.fromEntries(['instruction', 'onFailure'].filter((k) => typeof step[k] === 'string').map((k) => [k, namingRunEnd(step[k])])),
+});
 const RECLAIM_NOTE = 'Exit 0 → merge-back has reclaimed each merged member (its envelope\'s reclaimed and kept); the teardown step reports them.';
 /**
  * #4530: a merge onto another session's commit is reported, not halted on —
@@ -138,7 +185,6 @@ const STEP_INSTRUCTION_EXEMPT = Object.freeze({
   'gate-stop': 'Records that the Review-State Gate stopped this member; nothing runs for it, which is the point of the step.',
   excluded: 'Records a member the selection review gate excluded before any spawn (#3846); nothing runs for it, and the run report names it.',
   'not-started': 'Records a member whose worktree could not be created, with its path and error; the parent reports it and runs nothing for it.',
-  halt: 'Carries its own report, the --nonstop halt text; the parent prints it and stops.',
   report: 'Carries its own text, the Sub-issue → In Review line the parent prints.',
   stop: 'Rule 08 Step 6 defines the STOP sequence: prune, report, event 2, STOP.',
   summary: 'Rule 08 Steps 6 and 6a define the run summary — the nonstop summary; `repeats` names what it repeats.',
@@ -228,7 +274,7 @@ function runSweepStep({ members, slots = null, resume, stateFile = null }) {
     kind: 'step', step: '4f', owner: 'parent', scope: 'run', cwd: 'tracker', members: [...members],
     failureClass: 'fix', ...(slots ? { fixSlots: slots } : {}),
     instruction: `One full sweep over the changed files of these members and any context.unswept one, on the tracker. Pass or fail, post on the tracker buildSweepVerdictMarker({ verdict, issues: [${members.join(', ')}], failing, tree, suites }) (work-preamble.js); once it passes, also post \`${buildUnsweptMarker([])}\` if an earlier halt left an unswept marker.`,
-    onFailure: `${sweepFixOnFailure({ slots })} A halt from this loop (unattributable, or its attempts exhausted) leaves these members in_review and unswept: report Not swept, post onHalt.marker on the tracker, and resume with onHalt.resume once a Refs #N fix makes the sweep pass.${stateFile ? ` Record the halt first: run \`${ORCH_CLI} next-steps --state ${stateFile} --halted\`, so add #N to work does not read the halted run as finished (#4537).` : ''}`,
+    onFailure: `${sweepFixOnFailure({ slots })} A halt from this loop (unattributable, or its attempts exhausted) leaves these members in_review and unswept: report Not swept, post onHalt.marker on the tracker, and resume with onHalt.resume once a Refs #N fix makes the sweep pass.${stateFile ? ` Record the halt first: run \`${ORCH_CLI} next-steps --state ${stateFile} --halted\`, so add #N to work does not read the halted run as finished (#4537).` : ''} On that halt also run \`${GATE_CLI} clear-run --run-record\`.`,
     onHalt: { unswept: [...members], marker, resume },
   };
 }
@@ -241,7 +287,7 @@ function runSweepStep({ members, slots = null, resume, stateFile = null }) {
  * worktree's — #3274); `{{siblings}}` and
  * `{{unswept}}` are pre-rendered flag lists.
  */
-const MEMBER_TEMPLATES = Object.freeze({
+const MEMBER_TEMPLATE_TEXTS = {
   // #3502: a spawn step's onReturn names this; {{n}} is the step's issue.
   // #3590: the member writes its result inside its worktree (isolation refuses
   // any other path), so this step copies it to the root before validating.
@@ -263,20 +309,21 @@ const MEMBER_TEMPLATES = Object.freeze({
   'spawn-not-found': require('./subagent-fallback.js').withFallback({ subagent_type: 'idpf-implementer' }).onNotFound,
   'gate-tier1': `Run \`${GATE_CLI} tier1 --issue {{n}} --branch <#{{n}}'s wt/* branch> --worktree <#{{n}}'s worktree path> --tracker-tip {{tip}} --out .tmp-gate-{{n}}-tier1.json\` — it writes the Tier 1 document itself (#3225); record the sha256 its envelope's out reports, and do not redirect stdout into that file. Exit 1 is a Tier 1 failure: carry it to the outcome step, never merge past it.`,
   'gate-tier2': 'Read every file in .tmp-gate-{{n}}-tier1.json tier2.files, file by file, against #{{n}}\'s acceptance criteria, as tier2.instruction says. Record the read as pass or fail with the file and line of anything no AC asks for; the direct-work exemption never applies. Then, before the Tier 3 snapshot: node .claude/scripts/shared/lib/merge-back-gate.js record-layer --issue {{n}} --work-root <root> --layer sub-agent-review, one --finding "<file:line — what>" per mismatch, else --none (#4406); the snapshot and outcome refuse until it is recorded, and --none is never assumed (#4410).',
-  'gate-tier3': `Run \`${GATE_CLI} tier3-plan --issue {{n}} --tracker-tip {{tip}} --branch <#{{n}}'s wt/* branch>\`. tier3.skipped → report tier3.message (Tiers 1–2 still decide). tier3.restamp → record its note and run it after merge-back, before the post-merge pass (#4233): the member's minimize record is the parent's to stamp. Otherwise run \`${GATE_CLI} tree-snapshot --out .tmp-gate-{{n}}-tree-before.txt --clear .tmp-gate-{{n}}-tier3.json --member {{n}} --work-root <root>\` (it clears an earlier review) and record its sha256, then spawn the reviewer Agent in slot {{slot}} as tier3.request.subagent_type with tier3.request.prompt exactly, and tier3.request.model and tier3.request.effort when present (#4553) (not found → tier3.request.onNotFound) — never the implementer's summary. The reviewer writes its own review to .tmp-gate-{{n}}-tier3.json (#3204); never re-word it. \`outcome --post-comment\` posts the comment; write no root file. A change in the running members' \`runPaths\` but this member's review, snapshot or a sibling's gate files fails Tier 3 (#3220); one outside is reported as \`external\`, not failed.`,
+  'gate-tier3': `Run \`${GATE_CLI} tier3-plan --issue {{n}} --tracker-tip {{tip}} --branch <#{{n}}'s wt/* branch>\`. tier3.skipped → report tier3.message (Tiers 1–2 still decide). tier3.restamp → record its note and run it after merge-back, before the post-merge pass (#4233): the member's minimize record is the parent's to stamp. Otherwise run \`${GATE_CLI} tree-snapshot --out .tmp-gate-{{n}}-tree-before.txt --clear .tmp-gate-{{n}}-tier3.json --member {{n}} --work-root <root>\` (it clears an earlier review) and record its sha256, then spawn the reviewer Agent in slot {{slot}} as tier3.request.subagent_type, tier3.request.description as its description, with tier3.request.prompt exactly, and tier3.request.model and tier3.request.effort when present (#4553) (not found → tier3.request.onNotFound) — never the implementer's summary. The reviewer writes its own review to .tmp-gate-{{n}}-tier3.json (#3204); never re-word it. \`outcome --post-comment\` posts the comment; write no root file. A change in the running members' \`runPaths\` but this member's review, snapshot or a sibling's gate files fails Tier 3 (#3220); one outside is reported as \`external\`, not failed.`,
   // #4250: --work-root is fixed template text, so every outcome step carries
   // it — outcome counts the member's fix record in the run
   // root's /work invocation, which is never recorded under a member issue.
-  'gate-outcome': `Run \`${GATE_CLI} outcome --issue {{n}} --work-root <root> --worktree <#{{n}}'s worktree path> --branch <#{{n}}'s wt/* branch> --tier1 .tmp-gate-{{n}}-tier1.json --tier1-sha <sha256 from #{{n}}'s tier1 --out envelope> --tier3 .tmp-gate-{{n}}-tier3.json --tree-before .tmp-gate-{{n}}-tree-before.txt --tree-before-sha <sha256 from #{{n}}'s tree-snapshot envelope> --classifications .tmp-gate-{{n}}-classifications.json --classifications-sha <sha256 from the hash --file .tmp-gate-{{n}}-classifications.json envelope>{{siblings}}{{ledger}}{{unswept}}{{selection}}{{state}} --post-comment\` (decideOutcome; write the classifications first, as conditional § Step 4g directs (#4340): at or above the rubric's file threshold is filed, the rest logged; \`--no-review\` for the three Tier 3 flags if it was skipped; \`--fix-cycles <send-findings.fixCycle>\` on the re-run). <root>: the issue the run's work-invocation is recorded under — epic or tracker, a selection's tracker, never a member (#4250). A run ledger worktree spawned or torn down mid-review is tier3.runWorktrees, not a failure; an unledgered \`.tmp-wt-*\` still fails (#3729). action merge → it posted: report posted.url (postError → re-run; never a file); send-findings → SendMessage it to the same implementer (worktree intact), re-run every tier once — one fix cycle; re-review → a reviewer-process failure (#3222), not a fix cycle: when it carries outsideContract (#3226), first report and clear those paths — remove or restore this run's writes; another session's path clears when it settles, never by deleting or reverting it — and never re-snapshot over them; then run \`${GATE_CLI} tree-snapshot --out .tmp-gate-{{n}}-tree-before.txt --clear .tmp-gate-{{n}}-tier3.json\` again, re-spawn the reviewer in slot {{slot}} (same tier3.request.prompt, and tier3.request.model and tier3.request.effort when present) and re-run this outcome with the new sha and \`--review-retries 1\` (a second halts); scopeRecovery: tier3-plan first, no \`--review-retries\`; halt → print report and any stateWarning (the run state was not marked ended, #4545): the --nonstop halt, worktree kept, never merged. After compaction add \`--resumed\`: the re-run IS the cycle.`,
+  'gate-outcome': `Run \`${GATE_CLI} outcome --issue {{n}} --work-root <root> --worktree <#{{n}}'s worktree path> --branch <#{{n}}'s wt/* branch> --tier1 .tmp-gate-{{n}}-tier1.json --tier1-sha <sha256 from #{{n}}'s tier1 --out envelope> --tier3 .tmp-gate-{{n}}-tier3.json --tree-before .tmp-gate-{{n}}-tree-before.txt --tree-before-sha <sha256 from #{{n}}'s tree-snapshot envelope> --classifications .tmp-gate-{{n}}-classifications.json --classifications-sha <sha256 from the hash --file .tmp-gate-{{n}}-classifications.json envelope>{{siblings}}{{ledger}}{{unswept}}{{selection}}{{state}} --post-comment\` (decideOutcome; write the classifications first, as conditional § Step 4g directs (#4340): at or above the rubric's file threshold is filed, the rest logged; \`--no-review\` for the three Tier 3 flags if it was skipped; \`--fix-cycles <send-findings.fixCycle>\` on the re-run). <root>: the issue the run's work-invocation is recorded under — epic or tracker, a selection's tracker, never a member (#4250). A run ledger worktree spawned or torn down mid-review is tier3.runWorktrees, not a failure; an unledgered \`.tmp-wt-*\` still fails (#3729). action merge → it posted: report posted.url (postError → re-run; never a file); send-findings → SendMessage it to the same implementer (worktree intact), re-run every tier once — one fix cycle; re-review → a reviewer-process failure (#3222), not a fix cycle: when it carries outsideContract (#3226), first report and clear those paths — remove or restore this run's writes; another session's path clears when it settles, never by deleting or reverting it — and never re-snapshot over them; then run \`${GATE_CLI} tree-snapshot --out .tmp-gate-{{n}}-tree-before.txt --clear .tmp-gate-{{n}}-tier3.json\` again, re-spawn the reviewer in slot {{slot}} (same tier3.request.prompt, and tier3.request.model and tier3.request.effort when present), tier3.request.description as its description, and re-run this outcome with the new sha and \`--review-retries 1\` (a second halts); scopeRecovery: tier3-plan first, no \`--review-retries\`; halt → print report and any stateWarning (the run state was not marked ended, #4545) or runRecordWarning: the --nonstop halt, worktree kept, never merged. After compaction add \`--resumed\`: the re-run IS the cycle.`,
   // #4410: a spawned member's Step 5 — the in_review move waits for the Step 4
   // re-read its posted merge comment shows. #4434: exit 2 is a usage error,
   // so the text names every non-zero exit as a refusal.
   // #4549: rule 08 Step 4h for a member, once the run is under way (midRun).
   // Its reviewer takes {{slot}}, the slot the member freed at merge-back: the
   // batch's steps come before this call's spawns, so the run stays in --agents.
-  'review-recheck': `Rule 08 Step 4h at the midRun shape: run \`node .claude/scripts/shared/review-state.js --issue {{n}}\` and report its signals.changed. stale-reviewed, unless the run's --unreviewed waives it (the summary names #{{n}} as waived) → spawn one idpf-issue-reviewer from \`node .claude/scripts/shared/lib/issue-reviewer-brief.js --issue {{n}} --stale\` in slot {{slot}}, the slot #{{n}} freed, and wait for it before any later step of this call: no status move; reviewed → Step 5; pending (findings-pending, /resolve-review #{{n}}) or a failed review → halt before #{{n}}'s Step 5: print the halt, then run \`${ORCH_CLI} next-steps --state <stateFile> --halted\`.`,
+  'review-recheck': `Rule 08 Step 4h at the midRun shape: run \`node .claude/scripts/shared/review-state.js --issue {{n}}\` and report its signals.changed. stale-reviewed, unless the run's --unreviewed waives it (the summary names #{{n}} as waived) → spawn one idpf-issue-reviewer from \`node .claude/scripts/shared/lib/issue-reviewer-brief.js --issue {{n}} --stale\` in slot {{slot}}, the slot #{{n}} freed, and wait for it before any later step of this call: no status move; reviewed → Step 5; pending (findings-pending, /resolve-review #{{n}}) or a failed review → halt before #{{n}}'s Step 5: print the halt, then run \`${ORCH_CLI} next-steps --state <stateFile> --halted\` and \`${GATE_CLI} clear-run --run-record\`.`,
   'in-review-check': `First run \`${ORCH_CLI} layer-check --issue {{n}} --work-root <root>\`: any non-zero exit refuses the in_review move: exit 1 until you run the record-layer command it names (--none only if your re-read found nothing) and re-check; exit 2 is a malformed call.`,
-});
+};
+const MEMBER_TEMPLATES = Object.freeze(Object.fromEntries(Object.entries(MEMBER_TEMPLATE_TEXTS).map(([id, text]) => [id, namingRunEnd(text)])));
 
 /**
  * A step's instruction: its own `instruction`, or its template rendered with
@@ -358,7 +405,7 @@ function minimizeSourceSteps(sources, where) {
     kind: 'minimize-source', step: 'deferred-skills', owner: 'parent', ...where,
     skill: 'fw-minimize-files', args: source,
     invoke: `Skill(${JSON.stringify('fw-minimize-files')}, ${JSON.stringify(source)})`,
-    instruction: `Run /fw-minimize-files ${source} through the Skill tool in the parent — a generative regeneration of its Stage 1 and Stage 2 outputs, never a script, a hand edit or a \`record\` stamp. Carry the paths it rewrote into regenerateAfterSkills and the regenerated-commit step. Do the same for any other CommandsSrc/ source a member's diff touched that no member declared.`,
+    instruction: `Run /fw-minimize-files ${source} through the Skill tool in the parent — a generative regeneration of its Stage 1 and Stage 2 outputs, never a script, a hand edit or a \`record\` stamp; a failed regeneration halts the run. Carry the paths it rewrote into regenerateAfterSkills and the regenerated-commit step. Do the same for any other CommandsSrc/ source a member's diff touched that no member declared.`,
   }));
 }
 
@@ -905,7 +952,9 @@ function implementerOnReturn(n, workRoot = n, agents = null) {
     + `Exit 1 → print its report and halt: a conflict git cannot complete is aborted, and a merge that would overwrite uncommitted changes at the root is refused — nothing merged for #${n}, the worktree and branch kept, the files named. `
     // #4539: Tier 3 is #n's diff review; Step 4g reviews only what came after.
     + `Tier 3 is #${n}'s one diff review (#4539): once outcome admits the merge it records the reviewed tip (tier3Reviewed), and Step 4g's review-plan --issue ${n} --work-root ${workRoot} reports the skip tier3-reviewed, naming Tier 3 — then record Step 4's re-read with --post-comment — or reviews only the Refs #${n} commits outside Tier 3's range — added after merge-back (a Step 4c/4f fix) or already on the branch before the worktree was cut; a skipped Tier 3 leaves no record, so Step 4g reviews in full. `
-    + `Then rm -f .tmp-gate-${n}-member.json and the brief.`;
+    + `Then rm -f .tmp-gate-${n}-member.json and the brief. `
+    // #4634: this path has no run-clear step, so the run record goes by command.
+    + `At this run's Step 6 STOP, or on any halt, run \`${GATE_CLI} clear-run --run-record\`.`;
 }
 
 /**
@@ -1101,6 +1150,8 @@ function haltStep(fields, { failedCreation = new Map(), moreFailed = [], keptMem
   const unswept = Array.isArray(fields.unswept) ? fields.unswept : [];
   return {
     kind: 'halt', step: 'halt', owner: 'parent', failureClass: 'halt', ...fields,
+    // #4634: a halted run is running no agents.
+    instruction: END_RUN_NOTE,
     ...(unswept.length ? { unsweptMarker: buildUnsweptMarker(unswept) } : {}),
     report: haltReport({
       ...report,
@@ -1125,6 +1176,7 @@ function haltStep(fields, { failedCreation = new Map(), moreFailed = [], keptMem
  *   agentSource, otherSessions — where maxAgents came from and the other
  *                        live sessions it was sized against (#4535), named
  *                        with it in the summary and this halt report;
+ *   agentSizing        — the arithmetic of a sized count (#4634), shown there;
  *   started, slotOf    — members whose start sequence was emitted, and slots;
  *   merged             — members whose merge-back the parent recorded;
  *   batched, batches   — merged members already handed a post-merge batch;
@@ -1298,7 +1350,7 @@ function nextSteps(input = {}) {
     });
     steps.push({
       kind: 'deferred-skills', step: 'deferred-skills', owner: 'parent', batch: id,
-      instruction: `For every deferred-to-session entry the runner returned (deferredSkillInvocations in regeneration-runner.js), invoke that generator through the Skill tool in the parent before the batch continues — a script cannot run a Skill-invoked generator.${minimizeNote(commandSourcesOf(members, fresh, runState.touched || {}))} Then run regenerateAfterSkills({cwd, changedPaths}) over the paths they rewrote (#3272): it rebuilds what reads them, e.g. the extension registry, without deferring the skill again. Carry both sets of paths forward.`,
+      instruction: `For every deferred-to-session entry the runner returned (deferredSkillInvocations in regeneration-runner.js), invoke that generator through the Skill tool in the parent before the batch continues — a script cannot run a Skill-invoked generator.${minimizeNote(commandSourcesOf(members, fresh, runState.touched || {}))} Then run regenerateAfterSkills({cwd, changedPaths}) over the paths they rewrote (#3272): it rebuilds what reads them, e.g. the extension registry, without deferring the skill again. Carry both sets of paths forward. A generator that fails halts the run, as at reconcile.`,
     });
     steps.push(...minimizeSourceSteps(commandSourcesOf(members, fresh, runState.touched || {}), { batch: id }));
     steps.push(regeneratedCommit({ batch: id }, runState.stateFile || null));
@@ -1309,7 +1361,7 @@ function nextSteps(input = {}) {
     for (const n of fresh) for (const sid of PRE) steps.push({ kind: 'step', step: sid, owner: 'parent', issue: n, batch: id });
     steps.push({
       kind: 'post-merge-pass', step: 'post-merge-pass', owner: 'parent', batch: id, members: [...fresh],
-      instruction: `Run \`${GATE_CLI} batch-range ${fresh.map((n) => `--member ${n}`).join(' ')} --head <batch ${id}'s last commit: its last merge-back, or the regenerated-commit commit after it>\` with \`--base-of <N>=<tip>\` for every member started so far, in the order the tips were recorded; its base is the earliest worktree-creation tip among ${list(fresh)}. Then run \`${GATE_CLI} group-tier1${runState.stateFile ? ` --state ${runState.stateFile}` : ''} --base <earliest worktree-creation tip among ${list(fresh)}> --head <batch ${id}'s last commit> ${fresh.map((n) => `--member ${n}`).join(' ')} --group ${id}${priorFlags}${unswept}${selectionFlags} --epic <root>${runState.ledgerFile ? ` --ledger ${runState.ledgerFile}` : ''} [--own <the regenerated-commit sha> --regenerated <path> for each path it committed: the reconcile, deferred-skills and regenerateAfterSkills paths] [--own <sha>=<N> per 4d/4e commit] --defer-suites\` — Tiers 1–2 over this batch's own range: a later commit is outside it, and an earlier batch's members (--prior) are skipped, never failed. Then read every path in postMergeSet({memberDiffs, regenerated}) yourself (Tier 2). outcome.action halt, or a failed read, halts on the second-review-fail terms${runState.stateFile ? ` — print outcome.report (or the error) and any stateWarning: group-tier1 marks ${runState.stateFile} ended on its halt (#4545), and a stateWarning says the mark failed, so add #N to work can still read the run as in progress` : ''}; add --kept-worktree <path> for each worktree the teardown step kept, so the report names only those. Then, per member, record your Step 4 re-read in its posted merge comment: \`${GATE_CLI} record-layer --issue <N> --work-root <root> --layer step-4-reread\`, one --finding per mismatch, else --none, with --post-comment (#4406, #4410). ${WORKTREE_REPORT_NOTE} ${DEFER_SUITES_NOTE}`,
+      instruction: `Run \`${GATE_CLI} batch-range ${fresh.map((n) => `--member ${n}`).join(' ')} --head <batch ${id}'s last commit: its last merge-back, or the regenerated-commit commit after it>\` with \`--base-of <N>=<tip>\` for every member started so far, in the order the tips were recorded; its base is the earliest worktree-creation tip among ${list(fresh)}. Then run \`${GATE_CLI} group-tier1${runState.stateFile ? ` --state ${runState.stateFile}` : ''} --base <earliest worktree-creation tip among ${list(fresh)}> --head <batch ${id}'s last commit> ${fresh.map((n) => `--member ${n}`).join(' ')} --group ${id}${priorFlags}${unswept}${selectionFlags} --epic <root>${runState.ledgerFile ? ` --ledger ${runState.ledgerFile}` : ''} [--own <the regenerated-commit sha> --regenerated <path> for each path it committed: the reconcile, deferred-skills and regenerateAfterSkills paths] [--own <sha>=<N> per 4d/4e commit] --defer-suites\` — Tiers 1–2 over this batch's own range: a later commit is outside it, and an earlier batch's members (--prior) are skipped, never failed. Then read every path in postMergeSet({memberDiffs, regenerated}) yourself (Tier 2). outcome.action halt, or a failed read, halts on the second-review-fail terms and runs \`${GATE_CLI} clear-run --run-record\`${runState.stateFile ? ` — print outcome.report (or the error) and any stateWarning: group-tier1 marks ${runState.stateFile} ended on its halt (#4545), and a stateWarning says the mark failed, so add #N to work can still read the run as in progress` : ''} (report any runRecordWarning); add --kept-worktree <path> for each worktree the teardown step kept, so the report names only those. Then, per member, record your Step 4 re-read in its posted merge comment: \`${GATE_CLI} record-layer --issue <N> --work-root <root> --layer step-4-reread\`, one --finding per mismatch, else --none, with --post-comment (#4406, #4410). ${WORKTREE_REPORT_NOTE} ${DEFER_SUITES_NOTE}`,
     });
     fresh.forEach((n, i) => {
       // #4410: a batch member was spawned, so its in_review move is checked.
@@ -1385,7 +1437,7 @@ function nextSteps(input = {}) {
     for (const sid of PRE_WORK) {
       steps.push({
         kind: 'step', step: sid, owner: 'parent', issue: n,
-        ...(sid === 'review-state-gate' && runState.stateFile ? { instruction: `If this gate stops #${n}, run ${report(`--stopped ${n}`)} — it halts the run — and execute the steps it prints.` } : {}),
+        ...(sid === 'review-state-gate' && runState.stateFile ? { instruction: `If this gate stops #${n}, run ${report(`--stopped ${n}`)} — ${HANDED_TO_NEXT_STEPS}` } : {}),
       });
     }
     steps.push({
@@ -1393,7 +1445,7 @@ function nextSteps(input = {}) {
       request: stripFallback(buildSpawnRequest({ issue: n, title: titleOf(members, n), acceptanceCriteria: acsOf(members, n), tddChecklist, root, briefContext: runState.briefContext || null, verificationMode: runState.verificationMode || null, ...briefDataOf(members, n), ...(root && !runState.inlineBriefs ? { briefPath: briefPathOf(root, n) } : {}) })),
       ...(runState.ledgerFile ? { onSpawned: spawnRecord(runState.ledgerFile, n) } : {}),
       onReturn: 'member-result',
-      ...(runState.stateFile ? { onFailure: `If #${n}'s worktree cannot be created, run ${report(`--not-started ${n}[=<half-made worktree path>]`)} — it halts the run — and execute the steps it prints.` } : {}),
+      ...(runState.stateFile ? { onFailure: `If #${n}'s worktree cannot be created, run ${report(`--not-started ${n}[=<half-made worktree path>]`)} — ${HANDED_TO_NEXT_STEPS}` } : {}),
     });
     steps.push({ kind: 'step', step: '3', owner: 'member', issue: n, suiteScope: 'worktree-parallel' });
     steps.push(...memberGateSteps(n, {
@@ -1402,7 +1454,7 @@ function nextSteps(input = {}) {
     }));
     steps.push({
       kind: 'merge-back', step: 'merge-back', owner: 'parent', issue: n, order: [n],
-      instruction: `When #${n}'s outcome is merge: on the tracker branch, run \`${GATE_CLI} merge-back --tracker <tracker branch> --member ${n}:<#${n}'s wt/* branch>:<#${n}'s worktree path>${holdTier1([n])}${unswept}${selectionFlags}${agentFlags(agentsOf(runState))}${runState.stateFile ? ` --state ${runState.stateFile}` : ''} --epic <root>${[...finishOnlyAll, ...order, ...tail].filter((k) => k !== n).map((k) => ` --run-issue ${k}`).join('')}\` onto the current tip. ${RECLAIM_NOTE} ${EXTERNAL_NOTE} Exit 1 → print report${runState.stateFile ? ' and any stateWarning' : ''}: a residual conflict halts the run, nothing later merges, every worktree is kept${runState.stateFile ? ` — merge-back marks ${runState.stateFile} ended (#4543), and a stateWarning says the mark failed, so add #N to work can still read the run as in progress` : ''}. Otherwise record #${n} as merged — with \`--touched ${n}=<path>\` for each CommandsSrc/ path in its Tier 1 scope.touched (#3998) — and call nextSteps again — its slot is free.`,
+      instruction: `When #${n}'s outcome is merge: on the tracker branch, run \`${GATE_CLI} merge-back --tracker <tracker branch> --member ${n}:<#${n}'s wt/* branch>:<#${n}'s worktree path>${holdTier1([n])}${unswept}${selectionFlags}${agentFlags(agentsOf(runState))}${runState.stateFile ? ` --state ${runState.stateFile}` : ''} --epic <root>${[...finishOnlyAll, ...order, ...tail].filter((k) => k !== n).map((k) => ` --run-issue ${k}`).join('')}\` onto the current tip. ${RECLAIM_NOTE} ${EXTERNAL_NOTE} Exit 1 → print report and any ${runState.stateFile ? 'stateWarning or ' : ''}runRecordWarning: a residual conflict halts the run, nothing later merges, every worktree is kept${runState.stateFile ? ` — merge-back marks ${runState.stateFile} ended (#4543), and a stateWarning says the mark failed, so add #N to work can still read the run as in progress` : ''}. Otherwise record #${n} as merged — with \`--touched ${n}=<path>\` for each CommandsSrc/ path in its Tier 1 scope.touched (#3998) — and call nextSteps again — its slot is free.`,
     });
   }
 
@@ -1467,11 +1519,12 @@ function nextSteps(input = {}) {
   // printed again verbatim. A rebuild cannot reproduce it: the state holds no
   // per-batch membership or `passed` snapshot.
   const issued = { ...(runState.issued || {}) };
-  if (batch) issued[`batch:${batch.id}`] = { batch, steps: steps.filter((s) => s.batch === batch.id) };
-  for (const n of start) issued[`start:${n}`] = { start: [n], steps: steps.filter((s) => s.issue === n && s.batch === undefined) };
+  const printed = steps.map(namingRunEndIn);
+  if (batch) issued[`batch:${batch.id}`] = { batch, steps: printed.filter((s) => s.batch === batch.id) };
+  for (const n of start) issued[`start:${n}`] = { start: [n], steps: printed.filter((s) => s.issue === n && s.batch === undefined) };
 
   return {
-    start, batch, steps, done: ended,
+    start, batch, steps: printed, done: ended,
     state: { ...runState, started, slotOf, batched, batches, passed, issued, pendingTier1, ...(finishing.length ? { resumeFinished: true } : {}), ...(ended ? { ended: true, awaitingStop: true } : {}) },
   };
 }
@@ -1621,7 +1674,7 @@ function regeneratedCommit(where, stateFile = null) {
     : '';
   return {
     kind: 'regenerated-commit', step: 'regenerated-commit', owner: 'parent', ...where,
-    instruction: `Commit the paths the reconcile, deferred-skills and regenerateAfterSkills steps rewrote, and only those, as \`Refs #<root> — regenerate derived artifacts (${label})\`; <root> is the epic, or the branch tracker's own issue. Nothing rewritten → no commit.${record}`,
+    instruction: `Commit the paths the reconcile, deferred-skills and regenerateAfterSkills steps rewrote, and only those, as \`Refs #<root> — regenerate derived artifacts (${label})\`; <root> is the epic, or the branch tracker's own issue. Nothing rewritten → no commit; a failed commit halts the run.${record}`,
   };
 }
 
@@ -1698,20 +1751,37 @@ const AGENT_SOURCE_NOTE = Object.freeze({ flag: '--agents', probe: 'sized from t
  * callers pass `agents`: the merge-back CLI takes it as options (#4542). A run state with
  * no recorded count (one written before #4535) gives no line.
  *
- * @param {{maxAgents?: number, source?: string, otherSessions?: number|null}} input
+ * @param {{maxAgents?: number, source?: string, otherSessions?: number|null, sizing?: object|null}} input
+ *   `sizing` (#4634) is resolveAgentCount's arithmetic; given, the line shows it.
  * @returns {string|null}
  */
-function agentCountLine({ maxAgents, source, otherSessions } = {}) {
+function agentCountLine({ maxAgents, source, otherSessions, sizing } = {}) {
   if (!Number.isInteger(maxAgents)) return null;
   const src = source || 'unrecorded';
   const note = AGENT_SOURCE_NOTE[src] ? ` (${AGENT_SOURCE_NOTE[src]})` : '';
   const others = Number.isInteger(otherSessions) ? `${otherSessions} counted` : 'not counted';
-  return `Agents: ${maxAgents} at once — source ${src}${note}; other sessions: ${others}. The cap on agents of any kind: implementers, their reviewers and fix cycles share this cap.`;
+  const arithmetic = sizing ? ` ${sizingArithmetic(sizing, maxAgents)}` : '';
+  return `Agents: ${maxAgents} at once — source ${src}${note}; other sessions: ${others}.${arithmetic} The cap on agents of any kind: implementers, their reviewers and fix cycles share this cap.`;
+}
+
+/** How a sized count was reached (#4634): the machine, less each session counted, to `result`. */
+function sizingArithmetic({ cpuCores, freeGiB, counted }, result) {
+  const { byCores, byMemory } = machineAgentCounts({ cpuCores, freeGiB });
+  const base = Math.min(byCores, byMemory);
+  const named = (counted || []).map((c) => (c.unreadable
+    ? `session ${c.pid} (1 agent: run record unreadable, counted as one)`
+    : `session ${c.pid} (${c.agents} ${c.agents === 1 ? 'agent' : 'agents'})`));
+  const less = !Array.isArray(counted) ? 'other sessions not counted'
+    : named.length === 0 ? 'no other session counted'
+      : `less ${named.length === 1 ? named[0] : `${named.slice(0, -1).join(', ')} and ${named[named.length - 1]}`}`;
+  const raw = base - (counted || []).reduce((sum, c) => sum + c.agents, 0);
+  const total = raw === result ? `= ${result}` : `= ${raw}, held within ${MIN_AGENTS}-${MAX_AGENTS}: ${result}`;
+  return `${cpuCores} CPU cores and ${freeGiB} GiB free memory give min(${byCores}, ${byMemory}) = ${base}, ${less} ${total}.`;
 }
 
 /** The agent count a run state records, as agentCountLine reads it (#4535). */
 function agentsOf(runState = {}) {
-  return { maxAgents: runState.maxAgents, source: runState.agentSource, otherSessions: runState.otherSessions };
+  return { maxAgents: runState.maxAgents, source: runState.agentSource, otherSessions: runState.otherSessions, ...(runState.agentSizing ? { sizing: runState.agentSizing } : {}) };
 }
 
 /**
@@ -2473,6 +2543,8 @@ module.exports = {
   haltReport,
   agentCountLine,
   agentsOf,
+  encodeAgentSizing,
+  decodeAgentSizing,
   resumeCommand,
   unsweptLine,
   addedLines,

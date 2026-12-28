@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.132.0
+ * @framework-script 0.133.0
  * framework-config.js — Read/validate/write helper for framework-config.json
  *
  * Purpose: Single entry point for all writers of framework-config.json. Every
@@ -1139,13 +1139,23 @@ function setAcScope(cwd, value, { dryRun = false, registry } = {}) {
     return { result, suites, next };
   };
 
+  return applySuiteSetter(cwd, value, dryRun, plan);
+}
+
+/**
+ * The write flow a suite setter shares (#4164, #4665): report `plan`'s result
+ * over the declared suites and, unless `dryRun` or nothing changes, apply it
+ * to the file as it is now (#3063 item 2), validated by write().
+ *
+ * @param {(config: object) => {result: {changed: object[]}, suites: object[], next: object[]}} plan
+ */
+function applySuiteSetter(cwd, value, dryRun, plan) {
   const current = plan(read(cwd));
   const base = { ok: true, value, dryRun: Boolean(dryRun), ...current.result };
   if (current.suites.length === 0) {
     return { ...base, written: false, message: 'No suite is declared in framework-config.json testing.suites[], so there is nothing to set.' };
   }
   if (dryRun || current.result.changed.length === 0) return { ...base, written: false };
-  // Applied to the file as it is now (#3063 item 2), validated by write().
   let applied = current.result;
   const written = updateKey(cwd, (fresh) => {
     const p = plan(fresh);
@@ -1156,10 +1166,123 @@ function setAcScope(cwd, value, { dryRun = false, registry } = {}) {
   return { ok: true, value, dryRun: false, ...applied, written };
 }
 
+/** The values `/charter --sweep-select` accepts (#4665). */
+const SWEEP_SELECT_VALUES = Object.freeze(['recommended', 'default']);
+
+/**
+ * `/charter --sweep-select recommended|default` (#4665): set or remove the
+ * registry's recommended sweep selector on the declared suites, without
+ * re-running selection. The sweep tier's counterpart of setAcScope().
+ *
+ * `recommended` writes `sweepSelect` on every gate suite whose harness — the
+ * merged-registry entry with the suite's id, as harness-registry.js
+ * `sweepRecommendations` decides — carries one and which declares none, and
+ * gives such a suite with no `scoped.command` the verified by-path form of its
+ * `full` command (test-runner.js `verifiedFileForm`). Every suite left out is
+ * named by reason: its own selector (`ownSelector`), a `cwd` other than the
+ * project root (`nonRootCwd`), `manualOnly`, or no recommendation
+ * (`noRecommendation`). `limits` states what each selector set does not see,
+ * since no question is asked. `default` removes a `sweepSelect` only where it
+ * equals its harness's recommendation and names every other one in
+ * `ownSelector`; `scoped.command` stays, since the per-AC paired selector uses
+ * it too. A value-setter: a second run changes nothing.
+ *
+ * Written through `updateKey` → `write`, as setAcScope() is. `dryRun` reports
+ * the same result and writes nothing.
+ *
+ * @param {string} cwd - Project root
+ * @param {string} value - `recommended` or `default`
+ * @param {{dryRun?: boolean}} [options]
+ * @returns {{ok: true, value: string, dryRun: boolean, written: boolean,
+ *   changed: {suiteId: string, from: string|null, to: string|null, scopedCommand?: string}[],
+ *   unchanged: string[], ownSelector: string[], nonRootCwd: string[], manualOnly: string[],
+ *   noRecommendation: string[], limits: {suiteIds: string[], limits: string}[],
+ *   warnings: string[], message?: string}|{ok: false, error: string}}
+ */
+function setSweepSelect(cwd, value, { dryRun = false } = {}) {
+  if (!SWEEP_SELECT_VALUES.includes(value)) {
+    const what = value === undefined ? 'A missing value' : `An unrecognized value ${JSON.stringify(value)}`;
+    return { ok: false, error: `${what} for --sweep-select is rejected — the valid form is /charter --sweep-select recommended|default.` };
+  }
+  const registry = require('./harness-registry.js');
+  const recommendations = registry.loadSweepRecommendations(cwd);
+  const registryWarnings = registry.loadMergedRegistry(cwd).report.warnings;
+  const nonBlank = (v) => typeof v === 'string' && v.trim() !== '';
+  const outsideRoot = (s) => nonBlank(s.cwd) && path.resolve(cwd, s.cwd.trim()) !== path.resolve(cwd);
+
+  const plan = (config) => {
+    const result = {
+      changed: [], unchanged: [], ownSelector: [], nonRootCwd: [], manualOnly: [], noRecommendation: [],
+      limits: [], warnings: [...registryWarnings],
+    };
+    const suites = config && config.testing && Array.isArray(config.testing.suites) ? config.testing.suites : [];
+    const next = suites.map((s) => {
+      if (!s || typeof s !== 'object') return s;
+      if (s.execution === 'manual-only') {
+        result.manualOnly.push(s.id);
+        return s;
+      }
+      const recommended = Object.prototype.hasOwnProperty.call(recommendations, s.id) ? recommendations[s.id] : null;
+      const declared = nonBlank(s.sweepSelect) ? s.sweepSelect.trim() : null;
+      const isRecommended = Boolean(recommended) && declared === recommended.sweepSelect;
+      if (value === 'default') {
+        if (declared === null) return s;
+        if (!isRecommended) {
+          result.ownSelector.push(s.id);
+          return s;
+        }
+        result.changed.push({ suiteId: s.id, from: declared, to: null });
+        const copy = { ...s };
+        delete copy.sweepSelect;
+        return copy;
+      }
+      if (declared !== null) {
+        (isRecommended ? result.unchanged : result.ownSelector).push(s.id);
+        return s;
+      }
+      if (!recommended) {
+        result.noRecommendation.push(s.id);
+        return s;
+      }
+      if (outsideRoot(s)) {
+        result.nonRootCwd.push(s.id);
+        return s;
+      }
+      const copy = { ...s, sweepSelect: recommended.sweepSelect };
+      const change = { suiteId: s.id, from: null, to: recommended.sweepSelect };
+      const command = (s.scoped || {}).command;
+      if (!nonBlank(command)) {
+        // Required here: test-runner.js requires this module lazily.
+        const form = require('./test-runner.js').verifiedFileForm(s.full);
+        if (form) {
+          copy.scoped = { ...s.scoped, command: form };
+          change.scopedCommand = form;
+        } else {
+          result.warnings.push(`Suite "${s.id}" has no scoped.command and its full command "${s.full}" matches no verified file-argument form, so the sweep runs it in full until it declares a scoped.command.`);
+        }
+      } else if (!command.includes('{files}')) {
+        result.warnings.push(`Suite "${s.id}" has a scoped.command with no {files} placeholder to carry the selected tests, so the sweep runs it in full until it has one.`);
+      }
+      result.changed.push(change);
+      if (recommended.sweepSelectLimits) {
+        const stated = result.limits.find((l) => l.limits === recommended.sweepSelectLimits);
+        if (stated) stated.suiteIds.push(s.id);
+        else result.limits.push({ suiteIds: [s.id], limits: recommended.sweepSelectLimits });
+      }
+      return copy;
+    });
+    return { result, suites, next };
+  };
+
+  return applySuiteSetter(cwd, value, dryRun, plan);
+}
+
 module.exports = {
   read,
   setAcScope,
   AC_SCOPE_VALUES,
+  setSweepSelect,
+  SWEEP_SELECT_VALUES,
   PAIRED_SCOPED_SELECT,
   resolveVerificationMode,
   resolveVerificationModeDetail,
