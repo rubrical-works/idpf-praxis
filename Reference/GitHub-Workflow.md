@@ -1,5 +1,5 @@
 # GitHub Workflow Integration
-**Version:** v0.133.0
+**Version:** v0.134.0
 **Source:** Reference/GitHub-Workflow.md
 Configures Claude to manage GitHub issues during development sessions. Reasoning: `{frameworkPath}/Reference/GitHub-Workflow-Rationale.md` (not auto-loaded).
 ## Project Configuration
@@ -37,6 +37,7 @@ GitHub automatically closes issues when `Fixes/Closes/Resolves #XXX` commits mer
 Prefer slash commands over raw `gh pmu` for board operations. Fall back to raw for debugging, unsupported operations, user request, or bulk operations with complex flags.
 **Issue-creating commands are not substitutable.** `/bug`, `/enhancement` and `/proposal` are the mechanism for filing their issue types — not the preferred one of two options — and a raw `gh pmu create` does not satisfy them: a bypass silently loses the issue template, the `verificationGate` and `phaseFeasibility` gates (`.claude/metadata/ac-feasibility-prompts.json`), prior-art handling, the priority default and the reports-number-and-STOPs contract. **Needing several filings is not a qualifying fallback reason:** more than one filing means more than one turn (file one, report its number, STOP, name the rest); a batch goes through `.claude/scripts/shared/file-issue.js`, never a per-item `Skill` loop. **The prohibition is scoped to those three commands:** QA issues (§ QA-Issue Creation Ownership) and `gh pmu` board operations are unaffected.
 **Routing Conventions:** the hook appends each route's notes (triggers, review, flag pass-through) to its `[INVOKE:]` context, from `trigger-patterns.json` `routingNotes`. Under the flag pass-through convention no flag-shaped token is ever discarded.
+**Prose requests.** Asked for a framework command's job, name the command you read it as, then run it; never do it by hand. If two commands fit or a required argument is missing, ask. A polite question ("can you ...") is a request; an information question or analysis request runs nothing. Ask first for `/done`, `/merge-branch`, `/prepare-release`, `/prepare-beta`, `/destroy-branch`, `/issue-reset`, and for `/work` unless asked to work, fix or implement. A hook-routed message (`[INVOKE:`) is not prose: run it without asking.
 ### QA-Issue Creation Ownership
 `/work` Step 4a owns the **automatic** path; this governs **every other** path — `/done`, review, any manual check. Every path runs `node .claude/scripts/shared/lib/qa-issue.js`: it labels `qa-required`, runs `gh pmu sub create` or `gh pmu create` and leaves the issue in `qa_required`.
 | Situation | Arguments |

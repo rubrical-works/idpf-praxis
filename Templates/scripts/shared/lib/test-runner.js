@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.133.0
+ * @framework-script 0.134.0
  * test-runner.js — suite resolution, scoped routing, sweep sets, run
  * classification (#2852).
  *
@@ -77,6 +77,14 @@ function selectorFullReport(fallback, tier, files, narrowed) {
   else if (narrowed) tail = `this ${run} narrows to the changed files it names (${files.join(', ')}), and the full suite is left to the Step 4f sweep`;
   else tail = `this suite's command has no placeholder to narrow with, so this ${run} runs the full suite`;
   return { ...fallback, report: `${fallback.report}; ${tail}` };
+}
+
+/**
+ * A fallback's report for a run that executes the suite's `full` command: a
+ * full run is never labeled `touched tree` (#4742).
+ */
+function fullRunSelection(fallback) {
+  return { ...fallback, mode: 'full', report: fallback.report.replace(/^touched tree — /, 'full — ') };
 }
 
 /**
@@ -411,13 +419,47 @@ function commandLineBudget(platform = process.platform) {
  * on its own still gets its own command: the split cannot shorten it, and
  * `classifyRunResult` names the refusal rather than calling it a test failure.
  *
- * Only `{files}` is split: `{dir}`, `{stem}` and `{package}` come from the
- * first file, so a template using them alone is never long enough to need it.
+ * A template using `{dir}` or `{package}` gets one command per distinct value,
+ * each over that value's files, so no changed directory is left out (#4742).
+ * Within one such group only `{files}` is split: the other placeholders come
+ * from the group's first file.
  *
  * @throws {Error} From `quoteShellPath`, when a value is not shell-safe.
  * @returns {{command: string, files: string[]}[]}
  */
 function expandChunked(template, files, platform) {
+  return scopeGroups(template, files).flatMap((group) => chunkToLimit(template, group, platform));
+}
+
+/**
+ * `files` grouped by the value each gives the template's `{dir}` and
+ * `{package}`, in first-seen order; one group when it uses neither.
+ */
+function scopeGroups(template, files) {
+  const used = ['dir', 'package'].filter((name) => template.includes(`{${name}}`));
+  if (used.length === 0) return [files];
+  const groups = new Map();
+  for (const file of files) {
+    const slash = file.lastIndexOf('/');
+    const value = { dir: slash === -1 ? '.' : file.slice(0, slash), package: file.split('/')[0] };
+    const key = JSON.stringify(used.map((name) => value[name]));
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(file);
+  }
+  return [...groups.values()];
+}
+
+/**
+ * Why `template` cannot be scoped over `files`, or null: a file at the project
+ * root is in no `{package}`, which would otherwise expand to its own name.
+ */
+function packageless(template, files) {
+  const root = template.includes('{package}') ? files.find((f) => !f.includes('/')) : undefined;
+  return root === undefined ? null : `{package} names no directory for ${root}`;
+}
+
+/** expandChunked's split of one group at the platform's command-line limit (#3778). */
+function chunkToLimit(template, files, platform) {
   const whole = expandPlaceholders(template, files);
   const budget = commandLineBudget(platform);
   if (budget === null || whole.length < budget || !template.includes('{files}')) {
@@ -554,8 +596,14 @@ function resolveSuites(cwd = process.cwd()) {
  *   root, where kept `.tmp-wt-*` worktrees sit: each unnarrowed run appends
  *   its suite's declared `worktreeExclude`. A narrowed run names its files and
  *   is untouched; absent or false — a member's in-worktree run — nothing is.
+ *   `owed` (#4742) names suites that run their full command when no changed
+ *   file matches them, or when their own command would narrow to the matched
+ *   files: deferredInvocations' cannot-narrow suites.
+ *   `root` (#4795) is where the pairing conventions are read: at the sweep tier
+ *   a test suite's `{files}` command (testCommandNonTest) runs full unless
+ *   every file it would be handed, and no selector chose, is a test by them.
  */
-function scopedInvocations({ suites = [], changedFiles = [], inWorktree = false, sparse, selections, selectionTier = 'scoped', platform = process.platform, exists = () => true, excludeWorktrees = false } = {}) {
+function scopedInvocations({ suites = [], changedFiles = [], inWorktree = false, sparse, selections, selectionTier = 'scoped', platform = process.platform, exists = () => true, excludeWorktrees = false, owed = [], root = process.cwd() } = {}) {
   assertTier(selectionTier);
   const runs = [];
   const warnings = [];
@@ -601,6 +649,7 @@ function scopedInvocations({ suites = [], changedFiles = [], inWorktree = false,
       );
       mode = DEFAULT_SCOPING_MODE;
     }
+    if (reached) warnings.push(...ineffectiveDeclarations(suite, mode));
 
     if (reached && mode === DEFAULT_SCOPING_MODE && scoped.onScoped === 'skip') {
       // #3273: matched, and skipped by its own declaration — named, so it is
@@ -637,7 +686,16 @@ function scopedInvocations({ suites = [], changedFiles = [], inWorktree = false,
       fallback = picked.fallback;
     }
 
-    if (files.length === 0) {
+    // #4742: a full answer for every package, or one saying the change reaches
+    // the suite, runs it whatever its globs match — `go.mod` changes every
+    // package, and tests read fixtures and embedded files. A change of documents
+    // or of another language's files does neither.
+    const wholeSuite = fallsBackToFull(suite, mode, fallback, selectionTier);
+    // An owed suite's own placeholder command would cover only the matched files.
+    const runsOwed = owed.includes(suite.id) && (files.length === 0 || PLACEHOLDER_RE.test(scoped.command || ''));
+    if (runsOwed || (files.length === 0 && wholeSuite && (fallback.everyPackage || fallback.reaches))) {
+      changedFiles.forEach((f) => matchedAny.add(f));
+    } else if (files.length === 0) {
       // #3407: a selector reached this suite and then fell back, but there is
       // no touched tree to fall back to — so nothing ran. Named, since every
       // fallback is reported; a suite with no selector was simply not reached.
@@ -655,7 +713,9 @@ function scopedInvocations({ suites = [], changedFiles = [], inWorktree = false,
 
     let chunks;
     let narrowed = false;
-    if (mode === DEFAULT_SCOPING_MODE) {
+    if (wholeSuite || runsOwed) {
+      chunks = [{ command: suite.full, files: files.length > 0 ? files : [...changedFiles] }];
+    } else if (mode === DEFAULT_SCOPING_MODE) {
       chunks = [{ command: suite.full, files }];
     } else {
       // #4171: the paired selector's fallback is the suite's touched files,
@@ -690,6 +750,14 @@ function scopedInvocations({ suites = [], changedFiles = [], inWorktree = false,
       // A template expanding no placeholder runs the whole suite whatever
       // changed — the Merge-Back Review Gate defers such a run (#3159).
       narrowed = PLACEHOLDER_RE.test(template);
+      // #4742: a file no {package} holds cannot be scoped, so the run is full.
+      const unscoped = packageless(template, present) || testCommandNonTest(suite, selectionTier, template, present, root);
+      if (unscoped) {
+        template = suite.full;
+        narrowed = false;
+        warnings.push(`Suite "${suite.id}" runs its full command: ${unscoped}.`);
+        if (fallback) fallback = { ...fallback, report: `${fallback.report}; ${unscoped}` };
+      }
       try {
         chunks = expandChunked(template, present, platform);
       } catch (err) {
@@ -707,7 +775,11 @@ function scopedInvocations({ suites = [], changedFiles = [], inWorktree = false,
       const command = excludeWorktrees && !narrowed ? withWorktreeExclude(suite, chunk.command) : chunk.command;
       const run = { suiteId: suite.id, mode, command, narrowed, files: chunk.files, cwd: suiteCwd(suite), kind: suite.kind };
       if (chunks.length > 1) run.chunk = { index: i + 1, of: chunks.length };
-      if (fallback) run.selection = partSelection(selectorFullReport(fallback, selectionTier, chunk.files, narrowed), i, chunks.length);
+      if (fallback) {
+        const report = selectorFullReport(fallback, selectionTier, chunk.files, narrowed);
+        // #4742: the suite's full command is a full run, whatever led to it.
+        run.selection = partSelection(wholeSuite ? fullRunSelection(fallback) : chunk.command === suite.full ? fullRunSelection(report) : report, i, chunks.length);
+      }
       runs.push(run);
     });
   }
@@ -771,6 +843,27 @@ function verifiedFileForm(full) {
   return form ? form.template : null;
 }
 
+/** The `full` spellings that run the `test` script of package.json. */
+const NPM_TEST_COMMANDS = Object.freeze(['npm test', 'npm run test', 'npm t']);
+
+/**
+ * The verified `{files}` template for a suite whose `full` command runs the
+ * package.json `test` script (#4742): that script's harness file-argument form,
+ * or `null`. The script must be a verified harness command exactly, bare or
+ * under `npx`; one carrying `pretest` or `posttest` has none, since the file
+ * form would skip them. /charter offers it as `scoped.command`.
+ *
+ * @param {string} full - the suite's `full` command
+ * @param {object} [scripts] - package.json `scripts`
+ * @returns {string|null}
+ */
+function npmTestFileForm(full, scripts) {
+  if (typeof full !== 'string' || !NPM_TEST_COMMANDS.includes(full.trim())) return null;
+  if (!scripts || typeof scripts.test !== 'string' || scripts.pretest || scripts.posttest) return null;
+  const script = scripts.test.trim();
+  return verifiedFileForm(script) || verifiedFileForm(`npx ${script}`);
+}
+
 /** The PAIRED_FILE_FORMS entry for a `full` command, or undefined. */
 function fileFormEntry(full) {
   return typeof full === 'string' ? PAIRED_FILE_FORMS.get(full.trim()) : undefined;
@@ -800,17 +893,177 @@ function pairedFileForm(suite, files = []) {
   return { template: form.template };
 }
 
+/** Jest's by-path flag, and `vitest run`. */
+const BY_PATH_TEST_RES = Object.freeze([/(?:^|\s)--runTestsByPath(?=$|[\s=])/, /(?:^|[\s/\\"'])vitest\s+run(?=$|\s)/]);
+
+/** A word naming the node binary, bare, by path or quoted. */
+const NODE_WORD_RE = /(?:^|[/\\"'])node(?:\.exe)?["']?$/;
+
+/**
+ * Whether `--test` is among node's own flags from `words[i]`: a script ends
+ * them. No list says which flags take the next word as their value: any flag
+ * written without `=` may, so the word after one is never read as the script.
+ * A script after a bare flag that takes none is misread that way, and its own
+ * `--test` then runs the suite in full — the safe error, where the other one
+ * hands `node --test` a source, which passes with no test in it.
+ */
+function hasTestFlag(words, i) {
+  for (let mayTakeValue = false; i < words.length; i++) {
+    const word = words[i];
+    if (word === '--test') return true;
+    if (word.startsWith('-')) mayTakeValue = word !== '--' && !word.includes('=');
+    else if (mayTakeValue) mayTakeValue = false;
+    else return false;
+  }
+  return false;
+}
+
+/**
+ * Whether a command runs the files it is handed as tests (#4797): Jest by path,
+ * `vitest run` or `node --test`. `jest --findRelatedTests`, `vitest related`
+ * and a script's own `--test` flag are none of these: they take sources.
+ *
+ * The command is read for `node --test` twice: as written, where a quoted
+ * command (`-c "node --test …"`) is still words, and with the spaces inside
+ * quotes closed up, where a quoted value or path is one word.
+ */
+function runsFilesAsTests(command) {
+  const closedUp = command.replace(/"[^"]*"|'[^']*'/g, (quoted) => quoted.replace(/\s/g, '_'));
+  return BY_PATH_TEST_RES.some((re) => re.test(command))
+    || [command, closedUp].some((reading) => reading.split(/\s+/)
+      .some((w, i, words) => NODE_WORD_RE.test(w) && hasTestFlag(words, i + 1)));
+}
+
+/**
+ * Why a sweep-tier run must not hand `files` to `template`, or null (#4795).
+ * A selector that chose the files has its runs already; at this tier `paired`
+ * is no selector, and a `sweepSelect` that fell back, or was not asked (the
+ * deferred run), chose none. So a test suite's `{files}` command — a paired
+ * suite's, or one runsFilesAsTests names whatever the suite declares (#4797) —
+ * would take the touched sources too: Jest drops them and fails with no test
+ * left, and `node --test` runs them as tests. A test is one by the pairing
+ * conventions' patterns.
+ */
+function testCommandNonTest(suite, tier, template, files, root) {
+  if (tier !== 'sweep' || !template.includes('{files}')) return null;
+  if (suite.scopedSelect !== PAIRED_SELECTOR && !runsFilesAsTests(template)) return null;
+  const { languages, problem } = pairingLanguages(root);
+  if (problem) return `${problem}, so no file can be shown to be a test`;
+  const isTest = testShape(languages);
+  const other = files.find((f) => !isTest(f));
+  return other === undefined ? null : `${other} is no test, and the {files} command would be handed it as one`;
+}
+
+/** The shipped Go selector (#4742), which answers in package patterns. */
+const GO_SELECTOR_RE = /(?:^|[\s/\\"'])select-go-packages\.js(?=$|[\s"'])/;
+
+/**
+ * A `go test` or `go vet` command with its one package argument, a trailing
+ * `./…/...` pattern, replaced by `{files}`; `null` for any other shape — a
+ * flag taking a separate value included, since that value is no flag.
+ */
+function goFilesForm(command) {
+  if (typeof command !== 'string') return null;
+  const words = command.trim().split(/\s+/);
+  const [tool, verb, ...flags] = words;
+  const pattern = flags.pop() || '';
+  if (tool !== 'go' || !['test', 'vet'].includes(verb)) return null;
+  if (!pattern.startsWith('./') || !pattern.endsWith('/...') || !flags.every((f) => f.startsWith('-'))) return null;
+  return [tool, verb, ...flags, '{files}'].join(' ');
+}
+
+/**
+ * The command that carries the Go selector's packages for a suite declaring no
+ * `scoped.command` (#4742): its `full` command with the trailing package
+ * pattern replaced by `{files}`. `null` for any other selector, a suite not in
+ * `package` mode, or a `full` command of another shape. The sweep takes the
+ * form in mode `none` too: that mode, which a sweep-only suite declares,
+ * narrows no per-change run and says nothing about the sweep.
+ *
+ * Decided here rather than written into the registry's `scoped.command`: a
+ * suite that declined the selector would otherwise hand `go test` the touched
+ * files.
+ */
+function goPackageForm(suite, tier = 'sweep') {
+  const key = selectorKey(suite, tier);
+  const { mode } = suite.scoped || {};
+  const carried = mode === 'package' || (mode === DEFAULT_SCOPING_MODE && tier === 'sweep');
+  if (!key || !carried || !GO_SELECTOR_RE.test(suite[key])) return null;
+  return goFilesForm(suite.full);
+}
+
+/**
+ * A selection kept inside the pattern of the `full` command it will be carried
+ * by (#4742): `go test ./internal/...` is never handed an importer under
+ * `./cmd`. A suite whose command the runner did not derive, or whose pattern is
+ * `./...`, takes the selection as given; one left with no package selects none.
+ */
+function withinSuitePattern(suite, selection, tier) {
+  if (selection.mode !== 'selected' || typeof (suite.scoped || {}).command === 'string' || goPackageForm(suite, tier) === null) return selection;
+  const pattern = suite.full.trim().split(/\s+/).pop();
+  const root = pattern.slice(0, -'/...'.length);
+  if (root === '.') return selection;
+  const tests = selection.tests.filter((t) => t === root || t.startsWith(`${root}/`));
+  if (tests.length === selection.tests.length) return selection;
+  if (tests.length === 0) return { mode: 'none', report: 'selected none', reason: `no selected package is inside ${pattern}` };
+  const report = selection.total === undefined ? `selected ${tests.length}` : `selected ${tests.length} of ${selection.total}`;
+  return { ...selection, tests, selected: tests.length, report };
+}
+
+/**
+ * Whether a suite declaring a narrowing mode has anything to narrow with: a
+ * scoped command that names a scope or narrows by itself, or a selector whose
+ * answer the runner can put into a command.
+ */
+function canNarrow(suite) {
+  const command = (suite.scoped || {}).command;
+  if (typeof command === 'string' && (PLACEHOLDER_RE.test(command) || command !== suite.full)) return true;
+  if (suite.scopedSelect === PAIRED_SELECTOR && suite.scoped.mode === 'path') return true;
+  return SELECTION_TIERS.some((tier) => goPackageForm(suite, tier) !== null);
+}
+
+/**
+ * The warnings for a suite's scoping declaration that is ignored or does
+ * nothing, each naming the suite (#4742).
+ */
+function ineffectiveDeclarations(suite, mode) {
+  const declared = suite.scoped || {};
+  if (mode === DEFAULT_SCOPING_MODE) return [];
+  const warnings = [];
+  if (declared.onScoped === 'skip') {
+    warnings.push(`Suite "${suite.id}" declares onScoped: skip with scoping mode "${mode}" — onScoped is honored only with mode "${DEFAULT_SCOPING_MODE}", so it is ignored.`);
+  }
+  if (!canNarrow(suite)) {
+    warnings.push(`Suite "${suite.id}" declares scoping mode "${mode}" but has nothing to narrow with (no scoped.command with a placeholder, and no selector whose answer its command carries), so a scoped run runs its full command.`);
+  }
+  return warnings;
+}
+
 /**
  * The command a selected run carries its tests in. The suite's own `scoped.command`
  * when it declares one; otherwise, for the built-in paired selector on a
  * `path`-mode suite — the registry's paired harnesses declare no command — its
- * harness's verified file-argument form (pairedFileForm). A command selector
- * keeps today's rule: no `{files}` placeholder, no narrowing.
+ * harness's verified file-argument form (pairedFileForm), and for the shipped
+ * Go selector the package form of its `full` command (goPackageForm). Any other
+ * command selector keeps the rule: no `{files}` placeholder, no narrowing.
  */
-function selectedTemplate(suite, files) {
+function selectedTemplate(suite, files, tier = 'scoped') {
   const scoped = suite.scoped || {};
   if (typeof scoped.command === 'string') return scoped.command;
-  return pairedFileForm(suite, files).template;
+  return pairedFileForm(suite, files).template || goPackageForm(suite, tier) || undefined;
+}
+
+/**
+ * Whether a package-mode suite's selector fallback runs the suite's `full`
+ * command rather than the touched files (#4742). In `package` mode the
+ * command's arguments are packages, so a `full` answer means the full command,
+ * and a selector that failed cannot be replaced by the changed paths unless the
+ * scoped command derives its own scope from them (`{dir}`, `{package}`).
+ */
+function fallsBackToFull(suite, mode, fallback, tier) {
+  if (!fallback || mode !== 'package' || !declaresSelector(suite, tier)) return false;
+  if (fallback.fallback === SELECTOR_FULL_NARROWED) return true;
+  return !/\{(?:dir|stem|package)\}/.test((suite.scoped || {}).command || '');
 }
 
 /**
@@ -852,7 +1105,7 @@ function selectedRun(suite, result, changedFiles, platform, tier = 'scoped') {
     return touched({ fallback: 'no-selector', report: tier === 'scoped' ? 'no scopedSelect or sweepSelect declared' : 'no sweepSelect declared' });
   }
 
-  const selection = resolveSelection(suite, result, changedFiles, tier);
+  const selection = withinSuitePattern(suite, resolveSelection(suite, result, changedFiles, tier), tier);
   if (selection.mode === 'none') {
     return { none: { suiteId: suite.id, report: selection.report, reason: selection.reason, verdict: 'selected none — ran nothing, not a pass' } };
   }
@@ -863,14 +1116,13 @@ function selectedRun(suite, result, changedFiles, platform, tier = 'scoped') {
     // scopedInvocations finishes it once the command is known
     // (selectorFullReport).
     const why = selection.report.replace(/^full — the selector chose the full suite/, '');
-    return touched({
-      fallback: SELECTOR_FULL_NARROWED,
-      report: `the selector answered full${why}`,
-    });
+    const { fallback } = touched({ fallback: SELECTOR_FULL_NARROWED, report: `the selector answered full${why}` });
+    const { everyPackage, reaches } = selection;
+    return { fallback: { ...fallback, ...(everyPackage ? { everyPackage } : {}), ...(reaches ? { reaches } : {}) } };
   }
   if (selection.mode !== 'selected') return touched(selection);
 
-  const template = selectedTemplate(suite, selection.tests);
+  const template = selectedTemplate(suite, selection.tests, tier);
   if (typeof template !== 'string') {
     const { reason } = pairedFileForm(suite, selection.tests);
     if (reason) return touched({ fallback: 'no-verified-form', report: reason });
@@ -878,6 +1130,8 @@ function selectedRun(suite, result, changedFiles, platform, tier = 'scoped') {
   if (typeof template !== 'string' || !template.includes('{files}')) {
     return touched({ fallback: 'no-files-placeholder', report: 'the scoped command has no {files} placeholder to carry every selected test' });
   }
+  const unscoped = packageless(template, selection.tests);
+  if (unscoped) return touched({ fallback: 'no-package', report: unscoped });
   let chunks;
   try {
     chunks = expandChunked(template, selection.tests, platform);
@@ -915,7 +1169,10 @@ function selectedRun(suite, result, changedFiles, platform, tier = 'scoped') {
  * `cannotNarrow` names the parallel suites a member's Tier 1 deferred because
  * their scoped command expands no placeholder (#3159). They run here, after
  * the exclusive ones, at the tracker — never in a worktree, never dropped: an
- * unmatched one is in `unmatchedCannotNarrow`, an unknown id in `warnings`.
+ * unmatched one is in `unmatchedCannotNarrow`, an unknown id in `warnings`. A
+ * `package`-mode suite with a `sweepSelect` runs in full even when unmatched
+ * (#4742): Tier 1 defers one on its selector's answer for every package — a
+ * `go.mod` change reaches no `match[]` glob — and that answer is not here.
  *
  * Whole-repo suites (#3856) a member's worktree deferred are among the
  * exclusive ones here, under the same `sparse` statement scopedInvocations
@@ -927,8 +1184,13 @@ function selectedRun(suite, result, changedFiles, platform, tier = 'scoped') {
  * a suite whose every matched file was deleted is in `selectedNone` and a
  * warning, never in the unmatched lists. Neither given, every file is present.
  *
+ * `notRun` (#4742) names each suite whose command could not be built, as
+ * scopedInvocations does: it did not run, so a caller that runs this plan must
+ * not report it as passed.
+ *
  * @returns {{runs: object[], collapsed: object[], serial: true, manualOnly: string[],
- *   invalid: object[], scopedSkipped: object[], selectedNone?: object[], unmatchedExclusive: string[],
+ *   invalid: object[], notRun: {suiteId: string, reason: string}[], scopedSkipped: object[],
+ *   selectedNone?: object[], unmatchedExclusive: string[],
  *   unmatchedCannotNarrow: string[], warnings: string[]}}
  */
 function deferredInvocations({ suites = [], changedFiles = [], cannotNarrow = [], sparse, exists, root } = {}) {
@@ -951,8 +1213,11 @@ function deferredInvocations({ suites = [], changedFiles = [], cannotNarrow = []
 
   // #4089: these run at the tracker root, where a kept .tmp-wt-* worktree
   // sits — an unnarrowed run carries its suite's declared worktreeExclude.
-  const scoped = scopedInvocations({ suites: exclusive, changedFiles, exists, excludeWorktrees: true });
-  const late = scopedInvocations({ suites: narrowSuites, changedFiles, exists, excludeWorktrees: true });
+  // #4795: this is the sweep tier, so a suite Tier 1 ran full stays full here.
+  const atSweep = { changedFiles, exists, excludeWorktrees: true, selectionTier: 'sweep', root };
+  const scoped = scopedInvocations({ suites: exclusive, ...atSweep });
+  const owed = narrowSuites.filter((s) => (s.scoped || {}).mode === 'package' && declaresSelector(s)).map((s) => s.id);
+  const late = scopedInvocations({ suites: narrowSuites, ...atSweep, owed });
   const ran = new Set([...scoped.runs, ...late.runs].flatMap((r) => r.suiteIds));
   // #3300: a suite its own `onScoped: 'skip'` declaration skipped matched —
   // reported as skipped, never as unmatched (every shipped e2e harness).
@@ -961,7 +1226,8 @@ function deferredInvocations({ suites = [], changedFiles = [], cannotNarrow = []
   // #4034: a suite whose every matched file was deleted matched — it selected
   // nothing, so it is named there, never as unmatched.
   const selectedNone = [...(scoped.selectedNone || []), ...(late.selectedNone || [])];
-  const accounted = new Set([...ran, ...scopedSkipped.map((s) => s.suiteId), ...selectedNone.map((s) => s.suiteId)]);
+  const notRun = [...scoped.notRun, ...late.notRun];
+  const accounted = new Set([...ran, ...notRun.map((n) => n.suiteId), ...scopedSkipped.map((s) => s.suiteId), ...selectedNone.map((s) => s.suiteId)]);
   for (const s of scopedSkipped) warnings.push(`Suite "${s.suiteId}" matched and was not run: ${s.reason}.`);
   for (const s of selectedNone) warnings.push(`Suite "${s.suiteId}" matched and was not run: ${s.reason} — ${s.verdict}.`);
   return {
@@ -970,6 +1236,7 @@ function deferredInvocations({ suites = [], changedFiles = [], cannotNarrow = []
     serial: true,
     manualOnly,
     invalid,
+    notRun,
     scopedSkipped,
     ...(selectedNone.length > 0 ? { selectedNone } : {}),
     unmatchedExclusive: exclusive.map((s) => s.id).filter((id) => !accounted.has(id)),
@@ -1213,6 +1480,27 @@ function sourceLanguage(file, languages) {
   return null;
 }
 
+/** The languages of the project's pairing conventions, or `problem` saying why there are none. */
+function pairingLanguages(root, fs = require('fs')) {
+  const path = require('path');
+  const none = (state) => ({ problem: `the paired selector's conventions file ${PAIRING_CONVENTIONS_REL} ${state}` });
+  let languages;
+  try {
+    const conventions = JSON.parse(fs.readFileSync(path.join(root, PAIRING_CONVENTIONS_REL), 'utf8'));
+    languages = conventions && conventions.languages;
+  } catch (err) {
+    return none(`is ${err && err.code === 'ENOENT' ? 'absent' : 'unreadable'}`);
+  }
+  if (!languages || typeof languages !== 'object' || Object.keys(languages).length === 0) return none('declares no languages');
+  return { languages };
+}
+
+/** Whether a file has a test's shape under any language of the conventions. */
+function testShape(languages) {
+  const defs = Object.values(languages).filter((d) => d && typeof d === 'object');
+  return (f) => defs.some((d) => looksLikeTest(f, d.testPatterns));
+}
+
 /**
  * The built-in per-AC selector a suite names as `scopedSelect: "paired"`
  * (#4164). Each changed source maps to the test files the coverage audit's
@@ -1239,20 +1527,10 @@ function sourceLanguage(file, languages) {
 function pairedSelection({ root = process.cwd(), suite, changedFiles = [], fs = require('fs') } = {}) {
   const path = require('path');
   const fallback = (kind, report) => ({ builtinFallback: { fallback: kind, report } });
-  let languages;
-  try {
-    const conventions = JSON.parse(fs.readFileSync(path.join(root, PAIRING_CONVENTIONS_REL), 'utf8'));
-    languages = conventions && conventions.languages;
-  } catch (err) {
-    const state = err && err.code === 'ENOENT' ? 'absent' : 'unreadable';
-    return fallback('no-conventions', `the paired selector's conventions file ${PAIRING_CONVENTIONS_REL} is ${state}`);
-  }
-  if (!languages || typeof languages !== 'object' || Object.keys(languages).length === 0) {
-    return fallback('no-conventions', `the paired selector's conventions file ${PAIRING_CONVENTIONS_REL} declares no languages`);
-  }
+  const { languages, problem } = pairingLanguages(root, fs);
+  if (problem) return fallback('no-conventions', problem);
 
-  const defs = Object.values(languages).filter((d) => d && typeof d === 'object');
-  const isTest = (f) => defs.some((d) => looksLikeTest(f, d.testPatterns));
+  const isTest = testShape(languages);
   const inSuite = (f) => (Array.isArray(suite.match) ? filesForSuite(suite, [f]).length > 0 : true);
   const candidates = listProjectFiles(root, fs, path).filter((f) => isTest(f) && inSuite(f));
 
@@ -1390,12 +1668,27 @@ function collectSelections(runs, answer) {
   return { selections, results };
 }
 
+/** Whether a selector part answered `full` saying the change reaches the suite (#4742). */
+function answersReach(part) {
+  if (part.builtinFallback || part.spawnError || part.exitCode !== 0) return false;
+  try {
+    const out = JSON.parse(String(part.stdout || ''));
+    return Boolean(out) && out.mode === 'full' && (out.reaches === true || out.everyPackage === true);
+  } catch {
+    return false;
+  }
+}
+
 /** The one result a split suite's part results stand for (#4271): see collectSelections. */
 function mergeSelectorParts(parts) {
   const tests = [];
   let total;
   let selected = false;
   const reasons = [];
+  // #4742: a part saying the change reaches the suite decides it, whatever an
+  // earlier part answered: its flag is what runs a suite no match glob names.
+  const reaching = parts.find(answersReach);
+  if (reaching) return reaching;
   for (const part of parts) {
     if (part.builtinFallback || part.spawnError || part.exitCode !== 0) return part;
     let out;
@@ -1455,7 +1748,13 @@ function resolveSelection(suite, result, changedFiles, tier = 'sweep') {
     return full('selector-unparseable', 'the selector output names no recognized mode');
   }
   if (out.mode === 'full') {
-    return full('selector-full', `the selector chose the full suite${out.reason ? `: ${out.reason}` : ''}`);
+    return {
+      ...full('selector-full', `the selector chose the full suite${out.reason ? `: ${out.reason}` : ''}`),
+      // #4742: the change reaches every package, whatever the suite's match says.
+      ...(out.everyPackage === true ? { everyPackage: true } : {}),
+      // #4742: the change reaches this suite though no match glob names the file.
+      ...(out.reaches === true ? { reaches: true } : {}),
+    };
   }
   const tests = Array.isArray(out.tests) ? out.tests.filter((t) => typeof t === 'string' && t !== '') : [];
   if (out.mode === 'none') {
@@ -1536,7 +1835,7 @@ function sweepInvocations({ suites = [], sweepScope = 'all', changedFiles = [], 
       continue;
     }
 
-    let selection = resolveSelection(suite, (selections || {})[suite.id], changedFiles);
+    let selection = withinSuitePattern(suite, resolveSelection(suite, (selections || {})[suite.id], changedFiles), 'sweep');
     if (selection.mode === 'none') {
       // #3273: it ran nothing, so it is never a pass — named as such in the
       // entry and in `notPassed`, which the Step 4f report reads.
@@ -1548,13 +1847,17 @@ function sweepInvocations({ suites = [], sweepScope = 'all', changedFiles = [], 
     // selected run names its tests and never collects a worktree's.
     let commands = [excludeWorktrees ? withWorktreeExclude(suite, suite.full) : suite.full];
     if (selection.mode === 'selected') {
-      const template = (suite.scoped || {}).command;
+      // #4742: a Go suite with no scoped command takes the selected packages in
+      // the package form of its full command.
+      const template = (suite.scoped || {}).command || goPackageForm(suite);
       if (typeof template !== 'string' || !PLACEHOLDER_RE.test(template)) {
         selection = { mode: 'full', fallback: 'no-scoped-command', report: 'full — no scoped command with a placeholder to narrow with' };
       } else if (!template.includes('{files}')) {
         // {dir}, {stem} and {package} expand from the FIRST file only, so they
         // would run one selected test's scope while reporting all of them.
         selection = { mode: 'full', fallback: 'no-files-placeholder', report: 'full — the scoped command has no {files} placeholder to carry every selected test' };
+      } else if (packageless(template, selection.tests)) {
+        selection = { mode: 'full', fallback: 'no-package', report: `full — ${packageless(template, selection.tests)}` };
       } else {
         try {
           commands = expandChunked(template, selection.tests, platform).map((c) => c.command);
@@ -1794,14 +2097,22 @@ function testSuiteAcVerdict(report = {}) {
  * (NOT A PASS) are named, never passes. An unreadable config runs nothing and
  * blocks.
  *
+ * `deferred` (#4742) adds the end-of-run deferred set — the exclusive suites
+ * and the `cannotNarrow` ones a member's Tier 1 named — to this one call, so a
+ * command in both sets runs once, on one tree, and `deferredSuites[]` shows its
+ * result for both; a deferred command the sweep does not hold runs after it.
+ * Nothing is cached, so no result, failing or passing, is ever reused.
+ * `deferredNotes` names what that set left unrun.
+ *
  * @param {{root?: string, changedFiles?: string[], platform?: string,
+ *   deferred?: {cannotNarrow?: string[]},
  *   runSelector: (run: {suiteId: string, command: string, cwd: string|null}) =>
  *     {exitCode: number|null, stdout: string, spawnError?: string},
  *   runPhase: (p: {phase: string, command: string, cwd: string|null, suiteIds: string[]}) =>
  *     {exitCode: number|null, spawnError?: string, output?: string}}} input
  * @returns {object} `blocksReview` true when any verdict carries it.
  */
-function sweepReport({ root = process.cwd(), changedFiles = [], runSelector, runPhase, platform = process.platform } = {}) {
+function sweepReport({ root = process.cwd(), changedFiles = [], deferred, runSelector, runPhase, platform = process.platform } = {}) {
   const resolved = resolveSuites(root);
   const files = changedFiles.map((f) => String(f).replace(/\\/g, '/'));
   if (resolved.source === 'unreadable') {
@@ -1828,7 +2139,7 @@ function sweepReport({ root = process.cwd(), changedFiles = [], runSelector, run
   const set = sweepInvocations({ suites: resolved.suites, sweepScope: resolved.sweepScope, changedFiles: files, selections, platform, excludeWorktrees: !isWorktreePath(path.resolve(root)) });
 
   const prepareFailed = new Set();
-  const runs = set.runs.map((run) => {
+  const execute = (run) => {
     const phases = runSweepPhases(run, runPhase, platform, prepareFailed);
     return {
       suiteIds: run.suiteIds,
@@ -1838,7 +2149,11 @@ function sweepReport({ root = process.cwd(), changedFiles = [], runSelector, run
       phases,
       blocksReview: phases.some((p) => p.blocksReview),
     };
-  });
+  };
+  const runs = set.runs.map(execute);
+  const late = deferred
+    ? runDeferredSet(deferredInvocations({ suites: resolved.suites, changedFiles: files, cannotNarrow: deferred.cannotNarrow, root }), runs, execute, resolved.suites)
+    : null;
 
   const warnings = [
     ...set.warnings,
@@ -1859,13 +2174,67 @@ function sweepReport({ root = process.cwd(), changedFiles = [], runSelector, run
     skipped: set.skipped.map((suiteId) => ({ suiteId, status: 'NOT SWEPT', ...(declaredOutside.has(suiteId) ? {} : { touchedScope: true }) })),
     selectedNone: set.selectedNone.map((s) => ({ ...s, status: 'NOT A PASS' })),
     warnings,
-    blocksReview: runs.some((r) => r.blocksReview),
+    blocksReview: runs.some((r) => r.blocksReview) || Boolean(late) && late.deferredSuites.some((d) => d.blocksReview),
     ...(resolved.source === 'none'
       ? { message: 'No verificationCommands or testCommand is declared in framework-config.json, so the verification sweep was NOT run.' }
       : {}),
   };
-  // #4493: the test-suite AC discharge verdict rule 08 Step 4 acts on.
-  return { ...report, testSuiteAc: testSuiteAcVerdict(report) };
+  // #4493: the test-suite AC discharge verdict rule 08 Step 4 acts on, read
+  // over the sweep's own runs: a deferred-only run is no part of the sweep.
+  const testSuiteAc = testSuiteAcVerdict(report);
+  if (!late) return { ...report, testSuiteAc };
+  return { ...report, runs: [...runs, ...late.runs], deferredSuites: late.deferredSuites, deferredNotes: late.notes, testSuiteAc };
+}
+
+/**
+ * The deferred set run against the sweep's finished runs (#4742): a command a
+ * sweep run already executed in the same directory is not run again; every
+ * other one runs through `execute`. Each deferred suite gets its command's
+ * verdict. A suite whose command could not be built, and which no sweep run
+ * holds, did not run at all and blocks, as it does Tier 1. A run of its own
+ * carries its suites' `prepare` as a sweep run does, less a prepare command
+ * that already passed in the same directory in this call.
+ */
+function runDeferredSet(plan, sweepRuns, execute, suites) {
+  const key = (command, cwd) => JSON.stringify([command, cwd]);
+  const swept = new Map();
+  const prepared = new Set();
+  const notePrepared = (run) => {
+    for (const p of run.phases.filter((phase) => phase.phase === 'prepare' && !phase.blocksReview)) prepared.add(key(p.command, run.cwd));
+  };
+  for (const run of sweepRuns) {
+    for (const p of run.phases.filter((phase) => phase.phase === 'full')) swept.set(key(p.command, run.cwd), run);
+    notePrepared(run);
+  }
+  const preparesFor = ({ suiteIds, cwd }) => [...new Set(suites
+    .filter((s) => suiteIds.includes(s.id) && typeof s.prepare === 'string' && s.prepare.trim() !== '')
+    .map((s) => s.prepare))]
+    .filter((command) => !prepared.has(key(command, cwd)));
+  const runs = [];
+  const deferredSuites = [];
+  for (const planned of plan.runs) {
+    let ran = swept.get(key(planned.command, planned.cwd));
+    const ranBy = ran ? 'sweep' : 'deferred-suites';
+    if (!ran) {
+      ran = execute({
+        suiteIds: planned.suiteIds, cwd: planned.cwd,
+        selection: { report: planned.narrowed ? 'touched tree — deferred suite' : 'full — deferred suite' },
+        phases: [...preparesFor(planned).map((command) => ({ phase: 'prepare', command })), { phase: 'full', command: planned.command }],
+      });
+      notePrepared(ran);
+      runs.push(ran);
+    }
+    const phase = ran.phases.find((p) => p.blocksReview) || ran.phases[ran.phases.length - 1];
+    for (const suiteId of planned.suiteIds) {
+      deferredSuites.push({ suiteId, command: planned.command, ranBy, verdict: phase.verdict, blocksReview: ran.blocksReview });
+    }
+  }
+  const sweptIds = new Set(sweepRuns.flatMap((r) => r.suiteIds));
+  for (const { suiteId, reason } of plan.notRun.filter((n) => !sweptIds.has(n.suiteId))) {
+    deferredSuites.push({ suiteId, ranBy: 'none', verdict: `not run — ${reason}`, blocksReview: true });
+  }
+  const { manualOnly, invalid, unmatchedExclusive, unmatchedCannotNarrow, warnings } = plan;
+  return { runs, deferredSuites, notes: { manualOnly, invalid, unmatchedExclusive, unmatchedCannotNarrow, warnings } };
 }
 
 /**
@@ -1952,7 +2321,7 @@ function tier1Report({ root = process.cwd(), changedFiles = [], runSelector, run
   const path = require('path');
   // A changed file absent from the worktree was deleted by the change (#4034).
   const exists = (f) => fs.existsSync(path.join(root, f));
-  const scoped = scopedInvocations({ suites, changedFiles: files, inWorktree: true, selections, selectionTier: 'sweep', platform, exists });
+  const scoped = scopedInvocations({ suites, changedFiles: files, inWorktree: true, selections, selectionTier: 'sweep', platform, exists, root });
   // #4577: the tests of a deferred file that stay in Tier 1, a run of their own each, as runTier1 runs them.
   scoped.runs.push(...deferrals.narrowedRuns);
 
@@ -2187,7 +2556,7 @@ function defaultPhaseRunner(root, write = (s) => process.stderr.write(s)) {
 
 const USAGE = [
   'node .claude/scripts/shared/lib/test-runner.js scoped --files <changed-file...> [--root <project-root>]',
-  'node .claude/scripts/shared/lib/test-runner.js sweep --files <changed-file...> [--root <project-root>]',
+  'node .claude/scripts/shared/lib/test-runner.js sweep --files <changed-file...> [--deferred [<cannot-narrow-suite-id...>]] [--root <project-root>]',
   'node .claude/scripts/shared/lib/test-runner.js tier1 --files <changed-file...> [--root <project-root>]',
 ].join('\n');
 
@@ -2215,11 +2584,20 @@ function cli(argv = process.argv.slice(2), seams = {}) {
     return 2;
   }
   let files = null;
+  let deferred = null;
   let root = process.cwd();
+  const values = (i) => {
+    const out = [];
+    while (i + 1 < rest.length && !rest[i + 1].startsWith('--')) out.push(rest[++i]);
+    return out;
+  };
   for (let i = 0; i < rest.length; i++) {
     if (rest[i] === '--files') {
-      files = [];
-      while (i + 1 < rest.length && !rest[i + 1].startsWith('--')) files.push(rest[++i]);
+      files = values(i);
+      i += files.length;
+    } else if (rest[i] === '--deferred') {
+      deferred = { cannotNarrow: values(i) };
+      i += deferred.cannotNarrow.length;
     } else if (rest[i] === '--root' && i + 1 < rest.length) {
       root = rest[++i];
     } else {
@@ -2231,10 +2609,14 @@ function cli(argv = process.argv.slice(2), seams = {}) {
     print({ ok: false, error: '--files takes at least one changed file', usage: USAGE });
     return 2;
   }
+  if (deferred && sub !== 'sweep') {
+    print({ ok: false, error: '--deferred applies to sweep alone', usage: USAGE });
+    return 2;
+  }
   const runSelector = seams.runSelector || defaultSelectorRunner(root);
   const platform = seams.platform || process.platform;
   if (sub === 'sweep') {
-    const report = sweepReport({ root, changedFiles: files, runSelector, runPhase: seams.runPhase || defaultPhaseRunner(root), platform });
+    const report = sweepReport({ root, changedFiles: files, ...(deferred ? { deferred } : {}), runSelector, runPhase: seams.runPhase || defaultPhaseRunner(root), platform });
     print(report);
     return report.blocksReview ? 1 : 0;
   }
@@ -2268,6 +2650,8 @@ module.exports = {
   PAIRED_SELECTOR,
   pairedFileForm,
   verifiedFileForm,
+  npmTestFileForm,
+  goPackageForm,
   PAIRING_CONVENTIONS_REL,
   PAIRING_SKIP_DIRS,
   resolveSuites,

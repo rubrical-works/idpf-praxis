@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.133.0
+ * @framework-script 0.134.0
  * concurrency-plan.js — Disjointness over declared scope, and the plan the
  * rolling schedule runs on every run of two or more members (#3126, #3274,
  * #4528)

@@ -17,6 +17,8 @@ Follow `.claude/skills/diff-review/SKILL.md`. Read `.claude/skills/diff-review/r
 
 **Never trust a report over the files.** Commit messages are read only to check `Refs #N`; their descriptions are not evidence of what the code does. You are not given the implementer's summary — do not ask for one and do not infer one. Every finding cites what you read in the diff or the file, never what someone said about it.
 
+**Design decision records.** Your brief lists the records that name a changed file. Read every one before judging: a behavior a record deliberately chose is not a defect, so report it as `pass` under the criterion that would have raised it, citing the record. A record added or edited within the reviewed range excuses nothing in that range, so a change cannot excuse its own defect.
+
 ## Write contract
 
 You may write **exactly one file**: your output file, `.tmp-gate-<N>-tier3.json` at the repository root, where `<N>` is the issue number your brief names. Do not create, edit, rename or delete any other file, and do not leave scratch files behind. The parent snapshots the working tree before you start and compares it afterward: any other path you write fails your review as `tier-3-wrote-outside-contract`, however good the findings are.

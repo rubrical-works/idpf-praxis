@@ -1,5 +1,5 @@
 ---
-version: "v0.133.0"
+version: "v0.134.0"
 description: Produce DTCG-compliant design tokens with a pluggable adapter architecture, using the IDPF framework.
 argument-hint: "[--init | --discover | --export <adapter> | --theme <name> | --from-screenshot <path> | --diff] [--help]"
 copyright: "Rubrical Works (c) 2026"

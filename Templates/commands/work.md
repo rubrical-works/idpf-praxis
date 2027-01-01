@@ -1,5 +1,5 @@
 ---
-version: "v0.133.0"
+version: "v0.134.0"
 description: Start working on issues with validation and automatic task extraction, using the IDPF framework.
 argument-hint: "#issue [#issue...] | --issues <N,N> | --status <status> [--assign] [--wait] [--reopen] [--no-review] [--unreviewed] [--agents N] [--help]"
 copyright: "Rubrical Works (c) 2026"

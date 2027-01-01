@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.133.0
+ * @framework-script 0.134.0
  * worktree-teardown.js — Non-destructive teardown of a framework worktree
  * (#3124, PRD Concurrent-Work Story 1.7)
  *

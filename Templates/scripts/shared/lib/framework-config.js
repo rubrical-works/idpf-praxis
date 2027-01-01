@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.133.0
+ * @framework-script 0.134.0
  * framework-config.js — Read/validate/write helper for framework-config.json
  *
  * Purpose: Single entry point for all writers of framework-config.json. Every
@@ -1029,19 +1029,24 @@ const AC_SCOPE_VALUES = Object.freeze(['paired', 'default']);
 /** The `scopedSelect` value naming test-runner.js's built-in per-AC selector (#4164). */
 const PAIRED_SCOPED_SELECT = 'paired';
 
-/** Harness ids whose merged-registry entry recommends `scopedSelect: "paired"`. */
-function pairingHarnessIds(registry) {
-  const ids = new Set();
+/** Every harness entry of a merged registry, languages and platforms alike. */
+function harnessEntries(registry) {
+  const out = [];
   for (const group of [registry && registry.languages, registry && registry.platforms]) {
     for (const roles of Object.values(group || {})) {
       for (const list of Object.values(roles || {})) {
         for (const h of Array.isArray(list) ? list : []) {
-          if (h && h.scopedSelect === PAIRED_SCOPED_SELECT && typeof h.id === 'string') ids.add(h.id);
+          if (h && typeof h.id === 'string') out.push(h);
         }
       }
     }
   }
-  return ids;
+  return out;
+}
+
+/** Harness ids whose merged-registry entry recommends `scopedSelect: "paired"`. */
+function pairingHarnessIds(registry) {
+  return new Set(harnessEntries(registry).filter((h) => h.scopedSelect === PAIRED_SCOPED_SELECT).map((h) => h.id));
 }
 
 /**
@@ -1185,21 +1190,24 @@ const SWEEP_SELECT_VALUES = Object.freeze(['recommended', 'default']);
  * since no question is asked. `default` removes a `sweepSelect` only where it
  * equals its harness's recommendation and names every other one in
  * `ownSelector`; `scoped.command` stays, since the per-AC paired selector uses
- * it too. A value-setter: a second run changes nothing.
+ * it too. A value-setter: a second run changes nothing. A Go suite given the
+ * Go selector gets no `scoped.command` — test-runner.js derives the package
+ * form of its `full` command (#4742, `goPackageForm`). `only` limits the
+ * change to the suite ids it names, the others not considered.
  *
  * Written through `updateKey` → `write`, as setAcScope() is. `dryRun` reports
  * the same result and writes nothing.
  *
  * @param {string} cwd - Project root
  * @param {string} value - `recommended` or `default`
- * @param {{dryRun?: boolean}} [options]
+ * @param {{dryRun?: boolean, only?: string[]}} [options]
  * @returns {{ok: true, value: string, dryRun: boolean, written: boolean,
  *   changed: {suiteId: string, from: string|null, to: string|null, scopedCommand?: string}[],
  *   unchanged: string[], ownSelector: string[], nonRootCwd: string[], manualOnly: string[],
  *   noRecommendation: string[], limits: {suiteIds: string[], limits: string}[],
  *   warnings: string[], message?: string}|{ok: false, error: string}}
  */
-function setSweepSelect(cwd, value, { dryRun = false } = {}) {
+function setSweepSelect(cwd, value, { dryRun = false, only } = {}) {
   if (!SWEEP_SELECT_VALUES.includes(value)) {
     const what = value === undefined ? 'A missing value' : `An unrecognized value ${JSON.stringify(value)}`;
     return { ok: false, error: `${what} for --sweep-select is rejected — the valid form is /charter --sweep-select recommended|default.` };
@@ -1218,6 +1226,7 @@ function setSweepSelect(cwd, value, { dryRun = false } = {}) {
     const suites = config && config.testing && Array.isArray(config.testing.suites) ? config.testing.suites : [];
     const next = suites.map((s) => {
       if (!s || typeof s !== 'object') return s;
+      if (Array.isArray(only) && !only.includes(s.id)) return s;
       if (s.execution === 'manual-only') {
         result.manualOnly.push(s.id);
         return s;
@@ -1251,9 +1260,15 @@ function setSweepSelect(cwd, value, { dryRun = false } = {}) {
       const copy = { ...s, sweepSelect: recommended.sweepSelect };
       const change = { suiteId: s.id, from: null, to: recommended.sweepSelect };
       const command = (s.scoped || {}).command;
-      if (!nonBlank(command)) {
-        // Required here: test-runner.js requires this module lazily.
-        const form = require('./test-runner.js').verifiedFileForm(s.full);
+      // Required here: test-runner.js requires this module lazily.
+      const runner = require('./test-runner.js');
+      const goSelector = recommended.sweepSelect.includes('select-go-packages.js');
+      if (!nonBlank(command) && goSelector) {
+        if (!runner.goPackageForm(copy)) {
+          result.warnings.push(`Suite "${s.id}" has no scoped.command and its full command "${s.full}" is no go test or go vet command over a ./... pattern, so the selected packages cannot be carried and the sweep runs it in full until it declares a scoped.command.`);
+        }
+      } else if (!nonBlank(command)) {
+        const form = runner.verifiedFileForm(s.full);
         if (form) {
           copy.scoped = { ...s.scoped, command: form };
           change.scopedCommand = form;
@@ -1277,8 +1292,155 @@ function setSweepSelect(cwd, value, { dryRun = false } = {}) {
   return applySuiteSetter(cwd, value, dryRun, plan);
 }
 
+/** The values `/charter --sweep-only <suite-id>` accepts (#4742). */
+const SWEEP_ONLY_VALUES = Object.freeze(['on', 'off']);
+
+/**
+ * `/charter --sweep-only <suite-id> on|off` (#4742): run one suite only in the
+ * Step 4f sweep, or give it back its harness's scoping. No other suite is
+ * touched.
+ *
+ * `on` writes `scoped.mode: "none"` with `onScoped: "skip"`, keeping the other
+ * `scoped` keys; a suite declaring `sweep: false` would then run nowhere, so it
+ * gets `sweep: true`, named in `warnings`. `off` restores `mode` and `onScoped`
+ * from the merged-registry entry with the suite's id — refused for a suite no
+ * entry describes — and leaves `sweep` as it is (`/charter --sweep-e2e` sets
+ * that). A value-setter: a second run changes nothing. Written through
+ * `updateKey` → `write`, as setAcScope() is.
+ *
+ * @param {string} cwd - Project root
+ * @param {string} suiteId - The suite's `id`
+ * @param {string} value - `on` or `off`
+ * @param {{dryRun?: boolean}} [options]
+ * @returns {{ok: true, value: string, dryRun: boolean, written: boolean,
+ *   changed: {suiteId: string, scoped: object}[], unchanged: string[],
+ *   warnings: string[], message?: string}|{ok: false, error: string}}
+ */
+function setSweepOnly(cwd, suiteId, value, { dryRun = false } = {}) {
+  if (!suiteId || !SWEEP_ONLY_VALUES.includes(value)) {
+    return { ok: false, error: 'The valid form is /charter --sweep-only <suite-id> on|off.' };
+  }
+  const config = read(cwd);
+  const declared = config && config.testing && Array.isArray(config.testing.suites) ? config.testing.suites : [];
+  const target = declared.find((s) => s && s.id === suiteId);
+  if (declared.length > 0 && !target) {
+    return { ok: false, error: `No suite "${suiteId}" is declared in testing.suites[] — the declared ids are ${declared.map((s) => s.id).join(', ')}.` };
+  }
+  if (target && target.execution === 'manual-only') {
+    return { ok: false, error: `Suite "${suiteId}" is manual-only, so no run of /work includes it and there is nothing to set.` };
+  }
+  const isSweepOnly = (s) => Boolean(s.scoped) && s.scoped.mode === 'none' && s.scoped.onScoped === 'skip';
+  let restore = null;
+  if (value === 'off' && target && isSweepOnly(target)) {
+    const { merged } = require('./harness-registry.js').loadMergedRegistry(cwd);
+    const harness = harnessEntries(merged).find((h) => h.id === suiteId);
+    if (!harness || !harness.scoped) {
+      return { ok: false, error: `Suite "${suiteId}" matches no harness in the registry, so its earlier scoping is unknown: set its scoped block in framework-config.json.` };
+    }
+    restore = harness.scoped;
+  }
+
+  const plan = (current) => {
+    const result = { changed: [], unchanged: [], warnings: [] };
+    const suites = current && current.testing && Array.isArray(current.testing.suites) ? current.testing.suites : [];
+    const next = suites.map((s) => {
+      if (!s || s.id !== suiteId) return s;
+      const done = value === 'on' ? isSweepOnly(s) && s.sweep !== false : !restore || (restore.mode === 'none' && restore.onScoped === 'skip');
+      if (done) {
+        result.unchanged.push(s.id);
+        return s;
+      }
+      let scoped;
+      if (value === 'on') {
+        scoped = { ...s.scoped, mode: 'none', onScoped: 'skip' };
+      } else {
+        scoped = { ...s.scoped, mode: restore.mode };
+        delete scoped.onScoped;
+        if (restore.onScoped) scoped.onScoped = restore.onScoped;
+      }
+      const copy = { ...s, scoped };
+      if (value === 'on' && s.sweep === false) {
+        copy.sweep = true;
+        result.warnings.push(`Suite "${s.id}" declared sweep: false, which would leave a sweep-only suite never run, so it now declares sweep: true.`);
+      }
+      result.changed.push({ suiteId: s.id, scoped });
+      return copy;
+    });
+    return { result, suites, next };
+  };
+
+  return applySuiteSetter(cwd, value, dryRun, plan);
+}
+
+/**
+ * The suites /charter can offer a `scoped.command` for (#4742): a gate suite
+ * running paired selection, in the project root, with no `scoped.command`, not
+ * sweep-only, whose `full` command runs a package.json `test` script that is a
+ * verified harness command (test-runner.js `npmTestFileForm`). Without it the
+ * paired tests are never carried: the touched files are appended to `npm test`
+ * unverified. Reads only.
+ *
+ * @param {string} cwd - Project root
+ * @returns {{suiteId: string, full: string, script: string, scopedCommand: string}[]}
+ */
+function npmTestFileForms(cwd) {
+  let scripts;
+  try {
+    scripts = JSON.parse(fs.readFileSync(path.join(cwd, 'package.json'), 'utf8')).scripts;
+  } catch {
+    return []; // no readable package.json, so there is no test script to verify
+  }
+  const config = read(cwd);
+  const suites = config && config.testing && Array.isArray(config.testing.suites) ? config.testing.suites : [];
+  // Required here: test-runner.js requires this module lazily.
+  const { npmTestFileForm } = require('./test-runner.js');
+  return suites.flatMap((s) => {
+    if (!s || s.execution === 'manual-only' || s.scopedSelect !== PAIRED_SCOPED_SELECT) return [];
+    const scoped = s.scoped || {};
+    if (scoped.command || scoped.onScoped === 'skip') return [];
+    if (typeof s.cwd === 'string' && s.cwd.trim() && path.resolve(cwd, s.cwd.trim()) !== path.resolve(cwd)) return [];
+    const scopedCommand = npmTestFileForm(s.full, scripts);
+    return scopedCommand ? [{ suiteId: s.id, full: s.full, script: scripts.test.trim(), scopedCommand }] : [];
+  });
+}
+
+/**
+ * Accept one suite's `npmTestFileForms` offer (#4742): write its
+ * `scoped.command`, with `mode: "path"`, through `updateKey` → `write`. No
+ * other suite changes. A suite with no offer is refused. At the sweep tier,
+ * where no selector chose the files, the written command is handed test files
+ * alone, else the suite runs `full` — with or without the paired setting, so
+ * `--ac-scope default` may leave it (#4795, #4797, test-runner.js
+ * `testCommandNonTest`).
+ *
+ * @param {string} cwd - Project root
+ * @param {string} suiteId
+ * @param {{dryRun?: boolean}} [options]
+ * @returns {{ok: true, dryRun: boolean, written: boolean,
+ *   changed: {suiteId: string, scopedCommand: string}[]}|{ok: false, error: string}}
+ */
+function setNpmTestFileForm(cwd, suiteId, { dryRun = false } = {}) {
+  const offer = npmTestFileForms(cwd).find((o) => o.suiteId === suiteId);
+  if (!offer) return { ok: false, error: `Suite "${suiteId}" has no npm test file-form offer.` };
+  const plan = (current) => {
+    const suites = current && current.testing && Array.isArray(current.testing.suites) ? current.testing.suites : [];
+    const result = { changed: [] };
+    const next = suites.map((s) => {
+      if (!s || s.id !== suiteId || (s.scoped || {}).command) return s;
+      result.changed.push({ suiteId, scopedCommand: offer.scopedCommand });
+      return { ...s, scoped: { ...s.scoped, mode: 'path', command: offer.scopedCommand } };
+    });
+    return { result, suites, next };
+  };
+  return applySuiteSetter(cwd, offer.scopedCommand, dryRun, plan);
+}
+
 module.exports = {
   read,
+  npmTestFileForms,
+  setNpmTestFileForm,
+  setSweepOnly,
+  SWEEP_ONLY_VALUES,
   setAcScope,
   AC_SCOPE_VALUES,
   setSweepSelect,

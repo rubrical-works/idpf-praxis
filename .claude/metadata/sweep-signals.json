@@ -1,0 +1,18 @@
+{
+  "$schema": "./sweep-signals-schema.json",
+  "version": 1,
+  "_meta": {
+    "description": "Thresholds that say when the startup hook's `Sweep:` row is due (#4753). Consumed by .claude/scripts/shared/lib/construction-sweep-due.js, which re-reads this file from disk at every use.",
+    "issue": 4753
+  },
+  "minUnswept": 10,
+  "maxAgeDays": 90,
+  "categories": {
+    "code-reviews": { "minUnswept": 50 }
+  },
+  "rationale": {
+    "minUnswept": "Ten, one default /sweep budget, so a run that the row asks for always has a full batch.",
+    "categories": "Code-Reviews/ takes 50: the /work review gate writes about seven work-review logs a day, so the default of ten would make a sweep due nearly all the time.",
+    "maxAgeDays": "Ninety days. A category that fills slowly would otherwise never reach minUnswept, and its oldest source would never be looked at."
+  }
+}

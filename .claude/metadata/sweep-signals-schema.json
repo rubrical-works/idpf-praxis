@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "sweep-signals-schema.json",
+  "title": "Construction Sweep Signals",
+  "description": "Contract for .claude/metadata/sweep-signals.json: when the startup hook's `Sweep:` row is due (#4753). construction-sweep-due.js applies the same constraints by hand, so session start loads no validator; a file it rejects is replaced by the defaults and the row says so.",
+  "type": "object",
+  "required": ["version", "minUnswept", "maxAgeDays"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "version": { "type": "integer", "minimum": 1 },
+    "_meta": {
+      "type": "object",
+      "description": "Provenance. Not read at runtime.",
+      "additionalProperties": true
+    },
+    "minUnswept": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 10,
+      "description": "A sweep is due when a category holds at least this many unswept sources."
+    },
+    "maxAgeDays": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 90,
+      "description": "A sweep is due when an unswept source is more than this many days old, by the date in its file name. A source with no date never counts here."
+    },
+    "categories": {
+      "type": "object",
+      "description": "A minUnswept of a category's own, keyed by the names /sweep accepts. A category not named uses the top-level value.",
+      "additionalProperties": false,
+      "properties": {
+        "design-decisions": { "$ref": "#/$defs/override" },
+        "tech-debt": { "$ref": "#/$defs/override" },
+        "code-reviews": { "$ref": "#/$defs/override" },
+        "test-plans": { "$ref": "#/$defs/override" }
+      }
+    },
+    "rationale": {
+      "type": "object",
+      "description": "Why each threshold holds the value it does. Not read at runtime.",
+      "additionalProperties": { "type": "string" }
+    }
+  },
+  "$defs": {
+    "override": {
+      "type": "object",
+      "required": ["minUnswept"],
+      "additionalProperties": false,
+      "properties": {
+        "minUnswept": { "type": "integer", "minimum": 1 }
+      }
+    }
+  }
+}

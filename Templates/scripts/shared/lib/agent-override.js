@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.133.0
+ * @framework-script 0.134.0
  * @description Read the project's per-agent model and effort override and apply it to an idpf-* spawn request (#4553)
  *
  * Each `.claude/agents/idpf/*.md` definition declares a role default `model`

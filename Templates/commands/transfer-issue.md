@@ -1,5 +1,5 @@
 ---
-version: "v0.133.0"
+version: "v0.134.0"
 allowed-tools: Bash
 description: Transfer an issue between branches, using the IDPF framework.
 argument-hint: "<issue-number> [--branch <name>] [--remove-branch] [--help]"

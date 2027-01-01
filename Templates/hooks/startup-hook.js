@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.133.0
+ * @framework-script 0.134.0
  * Startup Hook — SessionStart:startup
  *
  * Deterministic session initialization. Runs in a real Node.js process before
@@ -209,6 +209,8 @@ function gatherSessionInfo(cwd) {
     specialistPath,
     // #4041. One stat and one read, no spawn — same footing as overwatch.
     orgExpectations: readOrgExpectations(cwd),
+    // #4753. Directory listings only — no spawn.
+    sweepDue: gatherSweepDue(cwd, config),
   };
 }
 
@@ -358,6 +360,54 @@ function formatLedgerRow(result) {
   const n = Number(result.purged);
   if (!Number.isInteger(n) || n <= 0) return '';
   return `purged ${n} ${n === 1 ? 'record' : 'records'} older than 7 days`;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Construction sweep reminder (#4753)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Whether a `/sweep` run is due. Directory listings only, so it runs in this
+ * process with the rest of the gather rather than on the check ladder.
+ *
+ * Registered only where there is a `/sweep` command to run and a Construction/
+ * to sweep. Absent means enabled: only the literal `sweep.suggest: false` turns
+ * the reminder off, as for tmpCleanup, so a mistyped value cannot silence it.
+ *
+ * @param {string} cwd - Project root
+ * @param {object} config - Parsed framework-config.json
+ * @returns {object|null} construction-sweep-due.js `checkSweepDue`'s result;
+ *   `{status: 'failed'}` when the helper cannot be loaded or throws; null when
+ *   not registered or turned off, and then nothing is checked
+ */
+function gatherSweepDue(cwd, config) {
+  if (config.sweep?.suggest === false) return null;
+  const registered = ['.claude/commands/sweep.md', 'Construction']
+    .every((required) => fs.existsSync(path.join(cwd, required)));
+  if (!registered) return null;
+  try {
+    return require('../scripts/shared/lib/construction-sweep-due.js').checkSweepDue(cwd);
+  } catch {
+    return { status: 'failed' };
+  }
+}
+
+/**
+ * The Sweep row text, or '' when no sweep is due and the check ran.
+ *
+ * @param {object|null|undefined} result - gatherSweepDue's result
+ * @returns {string}
+ */
+function formatSweepRow(result) {
+  if (result && result.status === 'failed') return '⚠️ check failed to run';
+  if (!result || result.status !== 'due') return '';
+  const counts = result.categories.map((c) => `${c.directory} ${c.count}`).join(', ');
+  const days = result.oldestAgeDays;
+  const age = days === null ? 'no source is dated' : `oldest source ${days} ${days === 1 ? 'day' : 'days'} old`;
+  const invalid = result.invalidSignals
+    ? ' — ⚠️ .claude/metadata/sweep-signals.json is invalid, so the default thresholds apply'
+    : '';
+  return `unswept ${counts}; ${age} — run \`/sweep --dry-run\`${invalid}`;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1017,6 +1067,11 @@ function renderBlock(info, checkResults, opts = { color: true }) {
   // null renders nothing.
   const checkoutRow = formatWorktreeCheckoutRow(info.worktreeOffer);
   if (checkoutRow) lines.push(`- Worktree Checkout: ${w(checkoutRow)}`);
+
+  // Construction sweep due (#4753). Read off `info` like Trash: absent or not
+  // due renders nothing.
+  const sweepRow = formatSweepRow(info.sweepDue);
+  if (sweepRow) lines.push(`- Sweep: ${(info.sweepDue.status === 'failed' ? e : w)(sweepRow)}`);
 
   // Charter status
   if (info.charterStatus === 'Active') {

@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.133.0
+ * @framework-script 0.134.0
  * @description Check branch sync status with upstream. Detects behind, ahead,
  *   diverged, and no-upstream states, and reports the post-fetch upstream tip.
+ *   `--assess` adds what /sync-branch may offer: whether the upstream already
+ *   holds all local work, a trial merge, and the planned move (#4758).
  *   On diverged, derives the analysis a person needs to pick a recovery path
  *   (fork point, each side's commits with issue refs and board status, the
  *   paths both sides touched, dirty paths the remote also changes, last pull)
@@ -15,10 +17,15 @@
  * Do not modify directly — changes will be overwritten on hub update.
  */
 
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
 // Spawns bounded via lib/exec.js (#2469) — aliased to the original names
 // so call sites are unchanged. execFileTimed is the shell-free form: anything
 // derived from a ref name or read back from git config goes through it (#3042).
 const { execTimed: execSync, execFileTimed } = require('./lib/exec.js');
+const { planMoveToUpstream } = require('./lib/rebase-guard.js');
 
 // gh.js ships only with enableGitHubWorkflow and this script may ship without it,
 // so the implementer guard (#4090, #4109) is loaded at call time and skipped
@@ -114,6 +121,27 @@ function parseSyncStatus(output) {
   return { status, ahead, behind };
 }
 
+/** The byte each letter escape in a C-quoted path stands for. */
+const C_ESCAPES = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 };
+
+/**
+ * A path as git prints it outside `-z`, decoded (#4758). A name with non-ASCII
+ * or control characters is quoted, its bytes escaped in octal
+ * (`core.quotePath`). `status` also quotes a name holding a space, where
+ * `diff --name-only` does not, so the two only compare once both are decoded.
+ */
+function unquotePath(value) {
+  const quoted = /^"(.*)"$/.exec(value);
+  if (!quoted) return value;
+  const bytes = [];
+  for (const [, octal, escape, plain] of quoted[1].matchAll(/\\([0-7]{3})|\\(.)|([^\\]+)/g)) {
+    if (octal) bytes.push(parseInt(octal, 8));
+    else if (escape) bytes.push(C_ESCAPES[escape] ?? escape.charCodeAt(0));
+    else bytes.push(...Buffer.from(plain));
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
 /**
  * Extract file paths from `git status --porcelain` output.
  *
@@ -135,7 +163,7 @@ function parsePorcelainPaths(output) {
       const arrow = rest.indexOf(' -> ');
       // A rename conflicts on where it lands, not where it came from.
       const target = arrow === -1 ? rest : rest.slice(arrow + 4);
-      return target.replace(/^"(.*)"$/, '$1');
+      return unquotePath(target);
     })
     .filter(Boolean);
 }
@@ -159,17 +187,48 @@ function parsePorcelainPaths(output) {
  */
 function detectConflictingPaths(range = 'HEAD..@{upstream}') {
   try {
-    const dirty = parsePorcelainPaths(execSync('git status --porcelain', EXEC_OPTS));
+    // No optional locks: a status must not rewrite the index to refresh it (#4758).
+    const dirty = parsePorcelainPaths(execSync('git status --porcelain',
+      { ...EXEC_OPTS, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } }));
     if (dirty.length === 0) return [];
 
     // nosemgrep: child-process-exec-interpolated -- range is one of the two literal ranges its callers pass
-    const incoming = new Set(splitLines(execSync(`git diff --name-only ${range}`, EXEC_OPTS)));
+    const incoming = new Set(splitLines(execSync(`git diff --name-only ${range}`, EXEC_OPTS)).map(unquotePath));
 
-    return dirty.filter((p) => incoming.has(p));
+    const conflicting = dirty.filter((p) => incoming.has(p));
+    // `git status` reports a new folder as one entry, ending in a slash.
+    if (!dirty.some((p) => p.endsWith('/'))) return conflicting;
+    return [...new Set([...conflicting, ...untrackedIncoming(range)])];
   } catch {
     // An unknown intersection must not fail the check. Reporting no conflicts
     // is the safe direction: the offer proceeds, and a ff-only pull that would
     // clobber something aborts on its own with git's own error.
+    return [];
+  }
+}
+
+/** Paths per `git ls-files` call. */
+const LOOKUP_BATCH = 200;
+
+/**
+ * The incoming paths that are untracked files here, the ones inside an untracked
+ * folder included (#4758). Asked about the incoming paths alone, so a large
+ * untracked folder costs nothing, and in batches, so an upstream adding
+ * thousands of files stays within a command line. NUL-terminated throughout: a
+ * quoted name would match nothing. A failed lookup returns none rather than
+ * losing the tracked conflicts.
+ */
+function untrackedIncoming(range) {
+  try {
+    const incoming = nulList(execFileTimed('git', ['diff', '--name-only', '-z', range], EXEC_OPTS));
+    const found = [];
+    for (let i = 0; i < incoming.length; i += LOOKUP_BATCH) {
+      const paths = incoming.slice(i, i + LOOKUP_BATCH).map((p) => `:(top,literal)${p}`);
+      found.push(...nulList(execFileTimed('git',
+        ['ls-files', '-z', '--others', '--exclude-standard', '--full-name', '--', ...paths], EXEC_OPTS)));
+    }
+    return found;
+  } catch {
     return [];
   }
 }
@@ -187,9 +246,9 @@ function splitLines(output) {
 // ======================================
 //
 // Everything below is read-only git. The hook renders these fields; it never
-// re-derives them, and nothing here chooses a strategy — picking rebase over
-// merge is /done Step 2's and /sync-branch's decision, taken when the user is
-// looking at the change (#2518, #2668).
+// re-derives them, and nothing in this section chooses a strategy — picking
+// rebase over merge is /done Step 2's and /sync-branch's decision, taken when
+// the user is looking at the change (#2518, #2668).
 
 /**
  * Upper bound on board-status lookups per run (#3014).
@@ -365,8 +424,529 @@ function resolveUpstreamSha() {
   }
 }
 
+// ======================================
+//  Resolution assessment (#4758)
+// ======================================
+//
+// Run by /sync-branch (`--assess`), not at session start. Everything here is
+// read-only for the working tree, the index and refs. It answers one question:
+// does this checkout hold anything the upstream does not already have?
+
+/** Ceiling for one git listing: a whole tree of a large repository. */
+const ASSESS_MAX_BUFFER = 64 * 1024 * 1024;
+
+/** A path that does not exist on one side, and one whose content cannot be read. */
+const ABSENT = 'absent';
+const UNREADABLE = 'unreadable';
+
+/** git, shell-free, at the repository root. */
+function gitRead(top, args, opts = {}) {
+  return String(execFileTimed('git', ['-C', top, ...args],
+    { ...EXEC_OPTS, maxBuffer: ASSESS_MAX_BUFFER, ...opts }) || '');
+}
+
+/** The entries of a NUL-terminated listing. */
+function nulList(output) {
+  return String(output || '').split('\0').filter(Boolean);
+}
+
+/**
+ * Every file of a commit's tree as `path -> "mode oid"`. A fetched tree is
+ * outside input and the paths are read from disk, so one that climbs out of the
+ * repository fails the assessment. Both separators are split on: to git a
+ * backslash is part of a name, to Windows it starts a new segment.
+ */
+function treeEntries(top, rev) {
+  const entries = new Map();
+  for (const record of nulList(gitRead(top, ['ls-tree', '-r', '-z', '--full-tree', rev]))) {
+    const tab = record.indexOf('\t');
+    const [mode, , oid] = record.slice(0, tab).split(' ');
+    const file = record.slice(tab + 1);
+    if (file.split(/[/\\]/).includes('..')) throw new Error(`unsafe path in the tree of ${rev}: ${file}`);
+    entries.set(file, `${mode} ${oid}`);
+  }
+  return entries;
+}
+
+const entryOf = (entries, p) => entries.get(p) || ABSENT;
+
+/** `--raw -z --no-renames` output as records. */
+function parseRawDiff(output) {
+  const tokens = String(output || '').split('\0');
+  const records = [];
+  for (let i = 0; i < tokens.length - 1; i++) {
+    const head = tokens[i].replace(/^\n+/, '');
+    if (!head.startsWith(':')) continue;
+    const [, newMode, , newOid, status] = head.slice(1).split(' ');
+    records.push({ newMode, newOid, status, path: tokens[++i] });
+  }
+  return records;
+}
+
+/** The "mode oid" a raw-diff record leaves at its path. */
+const recordEntry = (record) => (record.status === 'D' ? ABSENT : `${record.newMode} ${record.newOid}`);
+
+/**
+ * A raw diff from a plumbing command. `diff-index`, not
+ * `diff`: porcelain `diff` rewrites the index to refresh its stat cache, and
+ * the analysis leaves the index as it found it.
+ */
+const rawDiff = (top, command, ...args) => parseRawDiff(gitRead(top, [command, '-r', '-z', '--raw', '--no-renames', '--no-abbrev', ...args]));
+
+const stagedChanges = (top) => rawDiff(top, 'diff-index', '--cached', '--ita-invisible-in-index', 'HEAD');
+
+/**
+ * The tracked paths `git status` finds changed. It refreshes the stat cache in
+ * memory and, with optional locks off, writes nothing back.
+ */
+function changedPaths(top) {
+  const output = gitRead(top, ['status', '--porcelain', '-z', '--no-renames', '--untracked-files=no'],
+    { env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } });
+  return new Set(nulList(output).map((entry) => entry.slice(3)));
+}
+
+/**
+ * The records whose file really differs from the old side, each with the entry
+ * the disk holds. Plumbing also lists files whose timestamp alone moved, so
+ * only paths in `changed` are read.
+ */
+function changedOnDisk(top, records, changed, oldEntry) {
+  return records
+    .filter((r) => changed.has(r.path))
+    .map((r) => ({ ...r, entry: r.status === 'D' ? ABSENT : worktreeEntry(top, r.path, r.newMode) }))
+    .filter((r) => r.status === 'D' || r.entry !== oldEntry(r));
+}
+
+/**
+ * Every version each path has held on the upstream's own line (first parent)
+ * since the fork point.
+ */
+function upstreamVersions(top, forkSha, upstreamSha) {
+  const versions = new Map();
+  if (!forkSha) return versions;
+  const output = gitRead(top, ['log', '--first-parent', '-m', '--raw', '--no-renames', '--no-abbrev', '-z',
+    '--format=', `${forkSha}..${upstreamSha}`]);
+  for (const record of parseRawDiff(output)) {
+    if (!versions.has(record.path)) versions.set(record.path, new Set());
+    versions.get(record.path).add(recordEntry(record));
+  }
+  return versions;
+}
+
+/** The "mode oid" the file on disk would be stored as, filters applied. */
+function worktreeEntry(top, p, mode) {
+  // A name that is not UTF-8 decodes to U+FFFD and no longer finds its file,
+  // which would read as deleted — and so, perhaps, as what the upstream holds.
+  if (p.includes('\uFFFD')) return UNREADABLE;
+  const full = path.join(top, p);
+  try {
+    const stat = fs.lstatSync(full);
+    if (stat.isSymbolicLink()) {
+      return `120000 ${gitRead(top, ['hash-object', '--stdin'], { input: fs.readlinkSync(full) }).trim()}`;
+    }
+    if (!stat.isFile()) return UNREADABLE;
+    const oid = gitRead(top, ['hash-object', `--path=${p}`, '--', full]).trim();
+    return `${mode || (stat.mode & 0o111 ? '100755' : '100644')} ${oid}`;
+  } catch (err) {
+    return err.code === 'ENOENT' ? ABSENT : UNREADABLE;
+  }
+}
+
+/**
+ * How one version of a path stands against the upstream:
+ *   identical  what the upstream tip holds
+ *   earlier    what the upstream held at some point since the fork, or the
+ *              fork's own version where the local commits leave it unchanged
+ *   differs    anything else
+ */
+function classifyEntry(p, entry, ctx) {
+  if (entry === entryOf(ctx.upstream, p)) return 'identical';
+  if (!ctx.forkSha) return 'differs';
+  const fork = entryOf(ctx.fork, p);
+  // Going back to the fork's version is a revert unless HEAD never left it.
+  if (entry === fork) return entryOf(ctx.head, p) === fork ? 'earlier' : 'differs';
+  return ctx.versions.get(p)?.has(entry) ? 'earlier' : 'differs';
+}
+
+const STATE_RANK = { identical: 0, earlier: 1, differs: 2 };
+const worseState = (a, b) => (STATE_RANK[a] >= STATE_RANK[b] ? a : b);
+
+/** Staged and unstaged changes to tracked files, each path classified once. */
+function assessTracked(top, ctx) {
+  const files = new Map();
+  const add = (p, entry) => {
+    const state = classifyEntry(p, entry, ctx);
+    const known = files.get(p);
+    files.set(p, {
+      path: p,
+      state: known ? worseState(known.state, state) : state,
+      tracked: true,
+      upstreamChanges: entryOf(ctx.head, p) !== entryOf(ctx.upstream, p),
+    });
+  };
+  for (const r of stagedChanges(top)) {
+    ctx.staged.set(r.path, recordEntry(r));
+    add(r.path, recordEntry(r));
+  }
+  for (const r of changedOnDisk(top, rawDiff(top, 'diff-index', 'HEAD'), changedPaths(top), (d) => entryOf(ctx.head, d.path))) {
+    ctx.disk.set(r.path, r.entry);
+    add(r.path, r.entry);
+  }
+  return [...files.values()];
+}
+
+/**
+ * The untracked parent that stands where the upstream needs a directory, '' when
+ * a tracked one does (the tracked changes cover it), or null when nothing does.
+ */
+function blockingParent(top, p, indexPaths) {
+  const parts = p.split('/');
+  for (let i = 1; i < parts.length; i++) {
+    const prefix = parts.slice(0, i).join('/');
+    let stat;
+    try { stat = fs.lstatSync(path.join(top, prefix)); } catch { return null; }
+    if (!stat.isDirectory()) return indexPaths.has(prefix) ? '' : prefix;
+  }
+  return null;
+}
+
+/** The paths among `paths` that git ignores. */
+function ignoredAmong(top, paths) {
+  if (paths.length === 0) return new Set();
+  try {
+    return new Set(nulList(gitRead(top, ['check-ignore', '-z', '--stdin'], { input: paths.join('\0') })));
+  } catch (err) {
+    if (err.status === 1) return new Set(); // nothing ignored
+    throw err;
+  }
+}
+
+/**
+ * Files on disk, untracked or ignored, where the upstream adds a path. Read from
+ * the two trees, not from `git status`, so a new folder is not reported as one
+ * entry and an ignored file — which git overwrites without asking — is not missed.
+ */
+function assessUntracked(top, ctx, indexPaths) {
+  const found = new Map();
+  for (const p of ctx.upstream.keys()) {
+    if (ctx.head.has(p) || indexPaths.has(p)) continue;
+    const parent = blockingParent(top, p, indexPaths);
+    if (parent === '') continue;
+    if (parent !== null) {
+      found.set(parent, 'differs');
+      continue;
+    }
+    let stat;
+    try { stat = fs.lstatSync(path.join(top, p)); } catch { continue; }
+    if (stat.isDirectory()) {
+      if (nulList(gitRead(top, ['ls-files', '-o', '-z', '--', `:(literal)${p}`])).length > 0) found.set(p, 'differs');
+      continue;
+    }
+    const entry = worktreeEntry(top, p);
+    ctx.untracked.set(p, entry);
+    found.set(p, classifyEntry(p, entry, ctx));
+  }
+  const ignored = ignoredAmong(top, [...found.keys()]);
+  return [...found].map(([p, state]) => ({
+    path: p, state, tracked: false, upstreamChanges: true, ...(ignored.has(p) ? { ignored: true } : {}),
+  }));
+}
+
+/**
+ * Every file the local commits changed, each classified by what HEAD holds now
+ * — a file of a commit that turns out unique included.
+ */
+function assessCommitted(top, ctx, upstreamSha) {
+  const paths = new Set(parseRawDiff(gitRead(top, ['log', '--raw', '--no-renames', '--no-abbrev', '-z',
+    '--format=', `${upstreamSha}..HEAD`])).map((r) => r.path));
+  // A merge commit lists no files of its own; the net change since the fork does.
+  if (ctx.forkSha) for (const r of rawDiff(top, 'diff-tree', ctx.forkSha, 'HEAD')) paths.add(r.path);
+  return [...paths].sort((a, b) => a.localeCompare(b))
+    .map((p) => ({ path: p, state: classifyEntry(p, entryOf(ctx.head, p), ctx) }));
+}
+
+/**
+ * The local commits, each superseded or unique. The rule (#4758):
+ *
+ *   A commit is superseded when it is not a merge, it changes at least one
+ *   file, and every file it changes ends — in HEAD — identical to the upstream
+ *   or at an earlier upstream version. Everything else is unique: a merge can
+ *   carry a resolution of its own, and a commit with no file has nothing that
+ *   could show the upstream holds it.
+ *
+ * HEAD's version is what counts, not the commit's own: an intermediate version
+ * the branch itself replaced is not work the branch still holds.
+ */
+function classifyCommits(top, ctx, upstreamSha) {
+  const log = gitRead(top, ['log', '--format=%H%x1f%P%x1f%s', `${upstreamSha}..HEAD`]);
+  return splitLines(log).map((line) => {
+    const [sha, parents, ...subject] = line.split(US);
+    const commit = { sha, subject: subject.join(US), verdict: 'unique', reason: null, files: [], uniqueFiles: [] };
+    if (parents.split(' ').length > 1) return { ...commit, reason: 'merge commit' };
+
+    const changed = parseRawDiff(gitRead(top, ['diff-tree', '-r', '-z', '--raw', '--no-renames', '--no-abbrev', '--root', '--no-commit-id', sha]));
+    const files = changed.map((r) => ({ path: r.path, state: classifyEntry(r.path, entryOf(ctx.head, r.path), ctx) }));
+    if (files.length === 0) return { ...commit, reason: 'changes no file' };
+
+    const uniqueFiles = files.filter((f) => f.state === 'differs').map((f) => f.path);
+    return uniqueFiles.length > 0
+      ? { ...commit, files, uniqueFiles, reason: 'holds content the upstream does not have' }
+      : { ...commit, files, verdict: 'superseded' };
+  });
+}
+
+/**
+ * The paths a trial merge of the upstream into HEAD would conflict in, `[]`
+ * when it is clean, or null when it could not be run (git older than 2.38,
+ * unrelated histories). `merge-tree --write-tree` writes loose objects only:
+ * no working file, index entry or ref.
+ *
+ * It is one three-way merge of the two tips, while a rebase replays commit by
+ * commit, so a rebase can still conflict where this is clean; the rebase guard
+ * aborts in that case.
+ */
+function predictConflicts(top, upstreamSha) {
+  try {
+    gitRead(top, ['merge-tree', '--write-tree', '--name-only', '--no-messages', '-z', 'HEAD', upstreamSha]);
+    return [];
+  } catch (err) {
+    if (err.status !== 1) return null;
+    // The first record is the tree the trial merge wrote.
+    return [...new Set(nulList(err.stdout).slice(1))];
+  }
+}
+
+/**
+ * Tracked files whose changes git hides from every diff and status —
+ * assume-unchanged and skip-worktree — but that differ on disk from the index.
+ */
+function assessHidden(top, ctx) {
+  const hidden = [];
+  for (const record of nulList(gitRead(top, ['ls-files', '-v', '-s', '-z']))) {
+    const tab = record.indexOf('\t');
+    const [tag, mode, oid] = record.slice(0, tab).split(' ');
+    if (tag !== 'S' && tag === tag.toUpperCase()) continue;
+    const p = record.slice(tab + 1);
+    const entry = worktreeEntry(top, p, mode);
+    if (entry === ABSENT || entry === `${mode} ${oid}`) continue;
+    hidden.push({
+      path: p, state: 'differs', tracked: true, hidden: true,
+      upstreamChanges: entryOf(ctx.head, p) !== entryOf(ctx.upstream, p),
+    });
+  }
+  return hidden;
+}
+
+const OPERATIONS = [
+  ['rebase-merge', 'a rebase'], ['rebase-apply', 'a rebase or patch apply'], ['MERGE_HEAD', 'a merge'],
+  ['CHERRY_PICK_HEAD', 'a cherry-pick'], ['REVERT_HEAD', 'a revert'],
+];
+
+/** The git operation the checkout is in the middle of, or null. */
+function operationInProgress(top) {
+  const gitDir = path.resolve(top, gitRead(top, ['rev-parse', '--git-dir']).trim());
+  const found = OPERATIONS.find(([state]) => fs.existsSync(path.join(gitDir, state)));
+  if (found) return found[1];
+  return gitRead(top, ['ls-files', '-u', '-z']) ? 'a conflict resolution' : null;
+}
+
+/** The paths of the files a predicate keeps. */
+const pathsWhere = (files, keep) => files.filter(keep).map((f) => f.path);
+
+/**
+ * A change the move would lose or could not save: content the upstream never
+ * had, or an ignored file that only forcing git could put in the backup.
+ */
+const holdsUniqueContent = (f) => f.state === 'differs' || Boolean(f.ignored && f.state !== 'identical');
+
+/**
+ * Whether a rebase may be offered, and whether to recommend it.
+ *
+ * @returns {{ offered: boolean, recommended: boolean, reasons: string[] }}
+ */
+function assessRebase({ uncommittedFiles, predictedConflicts }) {
+  const tracked = pathsWhere(uncommittedFiles, (f) => f.tracked && !(f.hidden && !f.upstreamChanges));
+  if (tracked.length > 0) {
+    return { offered: false, recommended: false, reasons: [`Rebase not offered: uncommitted tracked changes (${tracked.join(', ')}). Commit them first.`] };
+  }
+  // git overwrites an ignored file without asking, so it never gets the chance to refuse.
+  const ignored = pathsWhere(uncommittedFiles, (f) => f.ignored && f.state !== 'identical');
+  if (ignored.length > 0) {
+    return { offered: false, recommended: false, reasons: [`Rebase not offered: it would overwrite the ignored ${ignored.join(', ')}.`] };
+  }
+
+  const reasons = [];
+  const untracked = pathsWhere(uncommittedFiles, (f) => !f.tracked && !f.ignored);
+  if (untracked.length > 0) reasons.push(`Rebase not recommended: git will not overwrite untracked ${untracked.join(', ')}.`);
+  if (predictedConflicts === null) {
+    reasons.push('Rebase not recommended: the trial merge could not run, so conflicts cannot be predicted.');
+  } else if (predictedConflicts.length > 0) {
+    reasons.push(`Rebase not recommended: a trial merge predicts conflicts in ${predictedConflicts.join(', ')}.`);
+  }
+  return { offered: true, recommended: reasons.length === 0, reasons };
+}
+
+/**
+ * The one verdict /sync-branch acts on: what it may offer, which of those it
+ * recommends, and why anything is withheld.
+ *
+ * @returns {{ recommended: 'move'|'rebase'|'fast-forward'|'leave', offered: string[], reasons: string[] }}
+ */
+function recommend(status, facts) {
+  const { uncommittedFiles, uniqueCommits, uniqueFiles, operationInProgress: operation } = facts;
+  if (operation) {
+    return { recommended: 'leave', offered: [], reasons: [`Nothing offered: ${operation} is in progress. Finish or abort it first.`] };
+  }
+
+  // git overwrites an identical ignored file with the same bytes; anything else
+  // the upstream also changes stands in the way of an integration.
+  const obstructed = uncommittedFiles.some((f) => f.upstreamChanges && !(f.ignored && f.state === 'identical'));
+  if (status === 'behind' && !obstructed) {
+    return { recommended: 'fast-forward', offered: ['fast-forward'], reasons: [] };
+  }
+
+  const unique = [];
+  if (uniqueCommits.length > 0) unique.push(`unique commit(s) ${uniqueCommits.map((c) => c.sha.slice(0, 7)).join(', ')}`);
+  if (uniqueFiles.length > 0) unique.push(`unique file(s) ${uniqueFiles.join(', ')}`);
+  if (unique.length === 0) return { recommended: 'move', offered: ['move'], reasons: [] };
+  const reasons = [`Move not offered: ${unique.join('; ')}.`];
+
+  if (status === 'behind') {
+    const blocking = pathsWhere(uncommittedFiles, (f) => f.upstreamChanges);
+    return { recommended: 'leave', offered: [], reasons: [...reasons, `Fast-forward not offered: the upstream also changes ${blocking.join(', ')}.`] };
+  }
+
+  const rebase = assessRebase(facts);
+  return {
+    recommended: rebase.recommended ? 'rebase' : 'leave',
+    offered: rebase.offered ? ['rebase'] : [],
+    reasons: [...reasons, ...rebase.reasons],
+  };
+}
+
+/**
+ * The trees the saving commits must produce, built from what was judged and
+ * nothing read since: HEAD with the judged index applied, then with the judged
+ * disk versions applied on top. A scratch index holds them, so the real one is
+ * not written.
+ *
+ * @param {Map<string, string>} staged - judged index entries
+ * @param {Map<string, string>} onDisk - judged entries of the files to be added
+ */
+function judgedTrees(top, headSha, staged, onDisk) {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-branch-index-'));
+  const env = { ...process.env, GIT_INDEX_FILE: path.join(scratch, 'index') };
+  const apply = (entries) => {
+    const info = [...entries].map(([p, entry]) => {
+      // Mode 0 removes the path.
+      const [mode, oid] = entry === ABSENT ? ['0', '0'.repeat(headSha.length)] : entry.split(' ');
+      return `${mode} ${oid}\t${p}\0`;
+    }).join('');
+    gitRead(top, ['update-index', '-z', '--index-info'], { env, input: info });
+    // --missing-ok: a disk version has a blob id and, until it is added, no blob.
+    return gitRead(top, ['write-tree', '--missing-ok'], { env }).trim();
+  };
+  try {
+    gitRead(top, ['read-tree', headSha], { env });
+    return { staged: apply(staged), edits: apply(onDisk) };
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+/** The move for a checkout whose every change the upstream already holds. */
+function planMove(top, branch, upstreamSha, ctx, uncommittedFiles) {
+  const headSha = gitRead(top, ['rev-parse', 'HEAD']).trim();
+  // An ignored file reaching here is identical to the upstream's: nothing to save.
+  const untrackedPaths = pathsWhere(uncommittedFiles, (f) => !f.tracked && !f.ignored);
+  const inIndex = (p) => ctx.staged.get(p) ?? entryOf(ctx.head, p);
+  const tracked = [...new Set([...ctx.staged.keys(), ...ctx.disk.keys()])];
+  const trackedPaths = tracked.filter((p) => (ctx.disk.get(p) ?? entryOf(ctx.head, p)) !== inIndex(p));
+  const hasStaged = ctx.staged.size > 0;
+  const toAdd = new Map([
+    ...trackedPaths.map((p) => [p, ctx.disk.get(p) ?? entryOf(ctx.head, p)]),
+    ...untrackedPaths.map((p) => [p, ctx.untracked.get(p)]),
+  ]);
+  const trees = judgedTrees(top, headSha, ctx.staged, toAdd);
+  const { pathspec, ...move } = planMoveToUpstream({
+    branch, headSha, upstreamSha, hasStaged, trackedPaths, untrackedPaths,
+    stagedTree: trees.staged, editsTree: trees.edits,
+    pathspecDir: path.join(path.resolve(top, gitRead(top, ['rev-parse', '--git-dir']).trim()), 'sync-branch'),
+  });
+  // The one file the assessment writes: a list under the git directory, no
+  // part of the working tree, index or refs.
+  if (pathspec) {
+    fs.mkdirSync(path.dirname(pathspec.file), { recursive: true });
+    fs.writeFileSync(pathspec.file, pathspec.content);
+  }
+  return move;
+}
+
+/**
+ * Assess a behind or diverged branch against the pinned upstream commit.
+ *
+ * @param {'behind'|'diverged'} status
+ * @param {string} upstreamSha
+ * @returns {object} `data.resolution`
+ */
+function assessResolution(status, upstreamSha, branch) {
+  const top = String(execFileTimed('git', ['rev-parse', '--show-toplevel'], EXEC_OPTS)).trim();
+  let forkSha = null;
+  try { forkSha = gitRead(top, ['merge-base', 'HEAD', upstreamSha]).trim() || null; } catch { /* unrelated histories */ }
+  const ctx = {
+    forkSha,
+    head: treeEntries(top, 'HEAD'),
+    upstream: treeEntries(top, upstreamSha),
+    fork: forkSha ? treeEntries(top, forkSha) : new Map(),
+    versions: upstreamVersions(top, forkSha, upstreamSha),
+    // What was judged, by path: the index, the tracked files on disk, the untracked ones.
+    staged: new Map(),
+    disk: new Map(),
+    untracked: new Map(),
+  };
+  const indexPaths = new Set(nulList(gitRead(top, ['ls-files', '-z'])));
+  const tracked = assessTracked(top, ctx);
+  const listed = new Set(tracked.map((f) => f.path));
+  const uncommittedFiles = [
+    ...tracked,
+    ...assessHidden(top, ctx).filter((f) => !listed.has(f.path)),
+    ...assessUntracked(top, ctx, indexPaths),
+  ].sort((a, b) => a.path.localeCompare(b.path));
+  const commits = classifyCommits(top, ctx, upstreamSha);
+  const committedFiles = assessCommitted(top, ctx, upstreamSha);
+  const facts = {
+    commits,
+    committedFiles,
+    uncommittedFiles,
+    uniqueCommits: commits.filter((c) => c.verdict === 'unique').map(({ sha, subject, reason }) => ({ sha, subject, reason })),
+    uniqueFiles: [...new Set([
+      ...pathsWhere(committedFiles, (f) => f.state === 'differs'),
+      ...pathsWhere(uncommittedFiles, holdsUniqueContent),
+    ])].sort((a, b) => a.localeCompare(b)),
+    operationInProgress: operationInProgress(top),
+    predictedConflicts: status === 'diverged' ? predictConflicts(top, upstreamSha) : null,
+  };
+  const verdict = recommend(status, facts);
+  return { ...facts, ...verdict, move: verdict.recommended === 'move' ? planMove(top, branch, upstreamSha, ctx, uncommittedFiles) : null };
+}
+
+/**
+ * assessResolution(), degrading to a verdict that offers nothing: a resolution
+ * that could not be established is never one to act on.
+ */
+function assessOrLeave(status, upstreamSha, branch) {
+  try {
+    return assessResolution(status, upstreamSha, branch);
+  } catch (err) {
+    const error = String(err.stderr || '').trim() || err.message;
+    return { recommended: 'leave', offered: [], reasons: [`The assessment failed: ${error}`], move: null, error };
+  }
+}
+
 /**
  * Detect the sync status of the current branch with its upstream.
+ * @param {{ assess?: boolean }} [options] - `assess` adds `resolution` on a
+ *   behind or diverged branch (#4758); the session-start callers leave it off
  * @returns {{ branch: string, status: string, ahead: number, behind: number,
  *   fetched: boolean, conflictingPaths: string[], upstreamSha: string|null,
  *   forkPoint: {sha: string, subject: string}|null,
@@ -375,7 +955,7 @@ function resolveUpstreamSha() {
  *   issueStatuses: {number: number, status: string|null}[],
  *   issueStatusesTruncated: boolean } | null}
  */
-function detectBranchSync() {
+function detectBranchSync({ assess = false } = {}) {
   let branch;
   try {
     branch = execSync('git branch --show-current', EXEC_OPTS).trim();
@@ -384,7 +964,7 @@ function detectBranchSync() {
   }
 
   const fetched = fetchUpstream(branch);
-  const base = { branch, fetched, conflictingPaths: [], upstreamSha: null, ...emptyAnalysis() };
+  const base = { branch, fetched, conflictingPaths: [], upstreamSha: null, resolution: null, ...emptyAnalysis() };
   const noUpstream = { ...base, status: 'no-upstream', ahead: 0, behind: 0 };
 
   let parsed;
@@ -419,7 +999,12 @@ function detectBranchSync() {
     analysis = analyzeDivergence();
   }
 
-  return { ...base, ...parsed, conflictingPaths, upstreamSha: resolveUpstreamSha(), ...analysis };
+  const upstreamSha = resolveUpstreamSha();
+  const resolution = assess && (parsed.status === 'behind' || parsed.status === 'diverged')
+    ? assessOrLeave(parsed.status, upstreamSha, branch)
+    : null;
+
+  return { ...base, ...parsed, conflictingPaths, upstreamSha, resolution, ...analysis };
 }
 
 // ======================================
@@ -461,7 +1046,7 @@ function buildEnvelope(result) {
 }
 
 if (require.main === module) {
-  console.log(JSON.stringify(buildEnvelope(detectBranchSync())));
+  console.log(JSON.stringify(buildEnvelope(detectBranchSync({ assess: process.argv.includes('--assess') }))));
 }
 
 /**

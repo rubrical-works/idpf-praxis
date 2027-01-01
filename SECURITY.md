@@ -49,7 +49,7 @@ If you discover a security vulnerability in this project, please report it respo
 
 This policy covers the IDPF framework ecosystem including:
 
-- Framework files (IDPF-Agile, IDPF-Vibe, and related frameworks)
+- Framework files (IDPF-Agile)
 - Slash command specifications and templates
 - JavaScript/Node.js scripts (installers, utilities, CI helpers)
 - GitHub Actions workflows
@@ -95,4 +95,3 @@ We will not pursue legal action against researchers who follow this policy and r
 ## Contact
 
 - **Security reports:** security@rubrical.works
-- **General questions:** Open a [discussion](https://github.com/rubrical-works/idpf-praxis/discussions)

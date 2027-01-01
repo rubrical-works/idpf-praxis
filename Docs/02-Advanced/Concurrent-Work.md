@@ -1,6 +1,6 @@
 # Concurrent Work Within One Epic
 
-**Version:** v0.133.0
+**Version:** v0.134.0
 **Topic:** How `/work` runs several sub-issues of one epic or branch tracker at the same time without giving up the gates, the attribution or the audit trail an issue worked alone leaves behind.
 
 ---

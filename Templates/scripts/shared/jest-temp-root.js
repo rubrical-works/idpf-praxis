@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.133.0
+ * @framework-script 0.134.0
  *
  * Jest per-run temp root (#4224): a test run leaves the OS temp directory as
  * it found it.

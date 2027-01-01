@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.133.0
+ * @framework-script 0.134.0
  * concurrent-orchestration.js — The parent's step sequence for
  * `/work --concurrent` (#3129, PRD Concurrent-Work Story 1.12)
  *
@@ -273,7 +273,7 @@ function runSweepStep({ members, slots = null, resume, stateFile = null }) {
   return {
     kind: 'step', step: '4f', owner: 'parent', scope: 'run', cwd: 'tracker', members: [...members],
     failureClass: 'fix', ...(slots ? { fixSlots: slots } : {}),
-    instruction: `One full sweep over the changed files of these members and any context.unswept one, on the tracker. Pass or fail, post on the tracker buildSweepVerdictMarker({ verdict, issues: [${members.join(', ')}], failing, tree, suites }) (work-preamble.js); once it passes, also post \`${buildUnsweptMarker([])}\` if an earlier halt left an unswept marker.`,
+    instruction: `One full sweep over the changed files of these members and any context.unswept one, on the tracker: \`test-runner.js sweep --files <those files and regenerated paths> --deferred <the deferred-suites step's cannotNarrow ids>\`. Pass or fail, post on the tracker buildSweepVerdictMarker({ verdict, issues: [${members.join(', ')}], failing, tree, suites }) (work-preamble.js); once it passes, also post \`${buildUnsweptMarker([])}\` if an earlier halt left an unswept marker.`,
     onFailure: `${sweepFixOnFailure({ slots })} A halt from this loop (unattributable, or its attempts exhausted) leaves these members in_review and unswept: report Not swept, post onHalt.marker on the tracker, and resume with onHalt.resume once a Refs #N fix makes the sweep pass.${stateFile ? ` Record the halt first: run \`${ORCH_CLI} next-steps --state ${stateFile} --halted\`, so add #N to work does not read the halted run as finished (#4537).` : ''} On that halt also run \`${GATE_CLI} clear-run --run-record\`.`,
     onHalt: { unswept: [...members], marker, resume },
   };
@@ -755,6 +755,9 @@ function buildMemberBrief({ issue, title, acceptanceCriteria = [], tddChecklist,
     + 'then run every command in its `runs[]` — each carries a `selection` line saying how its tests were chosen. All must pass before you commit. '
     + 'A suite listed in `selectedNone` ran nothing: that is not a pass — say so in `acVerification`. '
     + 'Do not run a whole test directory instead; the parent runs the full sweep after merge-back.');
+  // #4742: members added whole-tree runs and reran commands after small edits.
+  lines.push('Add no whole-tree test, lint or build run beyond the commands this brief and those plans name, and rerun none on an unchanged tree. '
+    + 'After a comment-only edit, rerun only the formatting and lint checks among them; the run before return below still runs last.');
   lines.push('');
 
   // #4134: the merge-back gate's Tier 1 selection, run by the member first, so
@@ -1473,7 +1476,7 @@ function nextSteps(input = {}) {
       steps.push({
         kind: 'deferred-suites', step: 'deferred-suites', owner: 'parent', serial: true,
         members: [...order, ...tail], scope: 'run-union', deferredReasons: ['exclusive', 'cannot-narrow'],
-        instruction: 'Now that no member worktree exists, run deferredInvocations({suites, changedFiles, cannotNarrow}) (test-runner.js) with changedFiles = the union of every member\'s changed files plus every reconcile step\'s regenerated paths, and cannotNarrow = every suiteId a member\'s Tier 1 deferredSuites lists with reason cannot-narrow (#3159). Run each returned run once, serially, on the tracker branch: the exclusive suites, then the cannot-narrow ones. Name manualOnly, invalid, unmatchedExclusive, unmatchedCannotNarrow and every warning.',
+        instruction: 'Run no suite here: the run-level 4f runs the deferred set (deferredInvocations) and the sweep in one `test-runner.js sweep --files <changed> --deferred <cannotNarrow ids>` call, serially on the tracker, each command once (#4742). <changed> = the union of every member\'s changed files plus every reconcile step\'s regenerated paths; cannotNarrow = every suiteId a member\'s Tier 1 deferredSuites lists with reason cannot-narrow (#3159). Report that call\'s deferredSuites verdicts as this step\'s result, and name its deferredNotes: manualOnly, invalid, unmatchedExclusive, unmatchedCannotNarrow and every warning.',
       });
       steps.push(runSweepStep({ members: [...passed], slots: maxAgents, stateFile: runState.stateFile || null, resume: resumeCommand({ selection: resumeSelection, added: addedAll, restored: addedRestored }) }));
     }

@@ -1,5 +1,5 @@
 ---
-version: "v0.133.0"
+version: "v0.134.0"
 description: Analyze paths collaboratively for proposals and enhancements, using the IDPF framework.
 argument-hint: "#issue [--quick] [--dry-run] [--auto] [--categories IDs] [--from-code [path]] [--help]"
 copyright: "Rubrical Works (c) 2026"

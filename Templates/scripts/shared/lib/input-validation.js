@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.133.0
+ * @framework-script 0.134.0
  * @description Input validation utilities to prevent command injection, path traversal, and ReDoS from externally-sourced inputs. Exports validateIssueNumber(), validateBranchName(), validatePath(), and related guards. Used by all preamble scripts accepting user input.
  * @checksum sha256:placeholder
  *
@@ -418,6 +418,7 @@ function openNoFollow(target, flags, userPath, noFollow = fs.constants.O_NOFOLLO
   else if (st && !st.isFile() && !st.isDirectory()) throw notRegular(userPath);
   // O_NONBLOCK: an object swapped for a FIFO after the lstat fails or returns
   // at once and verifyOpenedInside refuses it, rather than blocking.
+  // nosemgrep: fs-exists-then-use -- noFollow is O_NOFOLLOW where that exists, so a link put there after the lstat fails the open; both callers then verify the descriptor
   try { return fs.openSync(target, flags | noFollow | (fs.constants.O_NONBLOCK || 0), 0o666); } catch (e) {
     if (e.code === 'ELOOP') throw becameLink();
     throw e;

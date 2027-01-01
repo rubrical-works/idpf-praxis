@@ -431,6 +431,23 @@
       "description": "Whether the startup hook sweeps stale `.tmp-*` scratch files from the project root (#2771). ABSENT MEANS ENABLED, matching crossSessionMessaging's absence rule: a config only ever records what was turned OFF, so the sweep arrives switched on in every project already on disk without a config edit. Set `false` to skip it entirely — no directory is scanned, nothing is deleted, and NO ROW is emitted, because a disabled sweep is the user's own choice and restating it every startup is the noise the setting removes. THIS IS THE ONE STARTUP STEP THAT MUTATES THE TREE. Every other check is advisory, per 06-runtime-triggers.md's `offer, don't force`; the exception is deliberate and bounded by what the helper refuses to delete rather than by a prompt — direct children of the project root only, name-matched against .claude/metadata/tmp-cleanup-signals.json patterns, never a directory, never git-tracked, never younger than the configured age, and nothing at all when git cannot confirm tracked status. An offer at every session start for files nobody wants is exactly the noise a hook should remove, not add. Read through .claude/scripts/shared/lib/framework-config.js resolveTmpCleanup(); no consumer re-derives the absence rule inline. It lives at the TOP LEVEL rather than inside crossSessionMessaging because the two govern unrelated subsystems — nesting it would make `crossSessionMessaging.enabled: false` silently stop a cleanup that has nothing to do with peer messaging. It lives here rather than in .claude/metadata/ for the reason #2702 recorded: that directory is a read-only hub junction in PHM-deployed projects, so a deployed project could not otherwise disable something running inside it.",
       "default": true
     },
+    "sweep": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Project settings for /sweep, which consolidates Construction/ artifacts.",
+      "properties": {
+        "suggest": {
+          "type": "boolean",
+          "description": "Whether session startup shows the `Sweep:` row when a sweep is due (#4753). ABSENT MEANS ENABLED, following tmpCleanup (#2771): only the literal `false` turns the row off, and then nothing is counted. The row appears only where .claude/commands/sweep.md and Construction/ exist; its thresholds are .claude/metadata/sweep-signals.json, a read-only hub junction in deployed projects, which is why the opt-out lives here.",
+          "default": true
+        },
+        "period": {
+          "type": "string",
+          "description": "How /sweep groups swept entries into period files under Construction/<Category>/Swept/ (#4756): `month` (YYYY-MM.md) or `quarter` (YYYY-Qn.md). ABSENT MEANS quarter. Any string is accepted here on purpose: framework-config.js validates the whole config before writing, so a fixed list would let a mistyped value block every unrelated write. /sweep reports a value that is neither and treats it as quarter (.claude/scripts/shared/lib/construction-sweep.js resolvePeriod). A change applies to new entries only; existing period files stay as written.",
+          "default": "quarter"
+        }
+      }
+    },
     "supplyChainRows": {
       "type": "object",
       "additionalProperties": false,

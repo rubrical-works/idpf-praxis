@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.133.0
+ * @framework-script 0.134.0
  * @description Post-run audit for /work: rule 08 Step 6a, run at the end of every epic and
  *   branch tracker run, flag or not (#4529). Performs these audits:
  *   (1) Commit density — warning if commit count < (AC count / 3) across sub-issues

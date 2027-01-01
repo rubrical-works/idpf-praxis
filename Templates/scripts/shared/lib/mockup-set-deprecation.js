@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.133.0
+ * @framework-script 0.134.0
  * @description The set-level Deprecated mark /mockups reads and writes: list and view the mockup sets, mark and unmark one, filter the screen catalog (#4706)
  *
  * The mark is an empty regular file, `Mockups/{Name}/.deprecated`, shared with

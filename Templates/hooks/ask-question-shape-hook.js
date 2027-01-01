@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.133.0
+ * @framework-script 0.134.0
  * ask-question-shape-hook.js
  *
  * PreToolUse hook (matcher: AskUserQuestion) for a call over the tool's own

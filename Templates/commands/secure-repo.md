@@ -1,5 +1,5 @@
 ---
-version: "v0.133.0"
+version: "v0.134.0"
 allowed-tools: Bash, AskUserQuestion
 description: Audit the security settings of a GitHub repository you administer and offer to fix each finding, using the IDPF framework.
 argument-hint: "[<owner/name>] [--report-only] [--no-save] [--threats] [--help]"

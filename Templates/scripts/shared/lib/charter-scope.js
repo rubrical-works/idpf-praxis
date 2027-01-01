@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.133.0
+ * @framework-script 0.134.0
  * @description Charter scope inputs shared by the commands that create work (#3001, #3645).
  * @checksum sha256:placeholder
  *

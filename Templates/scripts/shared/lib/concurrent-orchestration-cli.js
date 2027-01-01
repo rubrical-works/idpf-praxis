@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.133.0
+ * @framework-script 0.134.0
  * concurrent-orchestration-cli.js — the CLI runners of `/work --concurrent`
  * (#4434, split out of concurrent-orchestration.js).
  *

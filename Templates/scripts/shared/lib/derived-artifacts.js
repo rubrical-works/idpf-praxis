@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.133.0
+ * @framework-script 0.134.0
  * derived-artifacts.js — Read and validate the `concurrency` block of
  * framework-config.json (#3118, PRD Concurrent-Work Story 1.1)
  *

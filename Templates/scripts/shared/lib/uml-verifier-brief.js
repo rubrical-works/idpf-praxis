@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.133.0
+ * @framework-script 0.134.0
  * @description The /uml diagram store under Construction/UML-Diagrams/ and the idpf-uml-verifier spawn request: resolve a diagram, build its brief, check staleness, record a verification (#4310)
  *
  * `/uml` keeps one diagram per `<Type>/<short-description>.md` (a split

@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.133.0
+ * @framework-script 0.134.0
  *
  * Sender-side record of peer announcements, and the opener/closer
  * reconciliation over it (#2790).

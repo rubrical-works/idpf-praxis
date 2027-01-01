@@ -17,7 +17,7 @@
       "severity": "high",
       "issueType": "bug",
       "categories": ["correctness"],
-      "description": "Data is lost, corrupted or silently overwritten.",
+      "description": "Data is lost, corrupted or silently overwritten. A defect that depends on an input matches only when what produces that input is named: a real file, a documented format or a tool's documented output. An item a parser fails to read is not data loss: it is still where it was.",
       "signals": ["data loss", "corruption", "overwrites another issue's body", "irreversible"]
     },
     {
@@ -53,7 +53,7 @@
       "severity": "high",
       "issueType": "bug",
       "categories": ["correctness", "error-handling"],
-      "description": "Behavior on a supported path that reaches user projects is wrong, and the workaround is costly.",
+      "description": "Behavior on a supported path that reaches user projects is wrong, and the workaround is costly. A defect that depends on an input matches only when what produces that input is named: a real file, a documented format or a tool's documented output.",
       "signals": ["Deployment Impact: deployed", "wrong result on a normal run", "gate passes when it should fail", "manual workaround every time"]
     },
     {

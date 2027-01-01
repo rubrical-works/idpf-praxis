@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.133.0
+ * @framework-script 0.134.0
  * @description Security audit of one GitHub repository (#4645, epic #4642). The
  * audit is read-only: it reads the settings each check of .claude/metadata/secure-repo-checks.json
  * names with `gh api`, evaluates the check's finding condition and prints one JSON

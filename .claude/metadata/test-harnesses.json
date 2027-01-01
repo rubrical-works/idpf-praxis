@@ -56,16 +56,16 @@
     },
     "go": {
       "unit": [
-        { "id": "go-test", "role": "unit", "name": "go test", "kind": "framework", "full": "go test ./...", "scoped": { "mode": "package" } }
+        { "id": "go-test", "role": "unit", "name": "go test", "kind": "framework", "full": "go test ./...", "scoped": { "mode": "package" }, "sweepSelect": "node .claude/scripts/shared/select-go-packages.js --files {files}", "sweepSelectLimits": "A test that reads another package's file at run time without importing that package is not related to it, so it is not selected." }
       ],
       "e2e": [
-        { "id": "go-subprocess-e2e", "role": "e2e", "name": "go test (subprocess invocation)", "kind": "framework", "full": "go test ./e2e/...", "sweep": false, "scoped": { "mode": "package" } }
+        { "id": "go-subprocess-e2e", "role": "e2e", "name": "go test (subprocess invocation)", "kind": "framework", "full": "go test ./e2e/...", "sweep": false, "scoped": { "mode": "package" }, "sweepSelect": "node .claude/scripts/shared/select-go-packages.js --under=e2e --files {files}", "sweepSelectLimits": "These tests run the built program, so only a change wholly under e2e/ is narrowed; any other change the suite matches, any go.mod, go.sum or go.work change, and any testdata, embedded, C or assembly file change runs the full e2e suite." }
       ],
       "integration": [
-        { "id": "go-test-integration", "role": "integration", "name": "go test -tags=integration", "kind": "framework", "full": "go test -tags=integration ./...", "scoped": { "mode": "package" } }
+        { "id": "go-test-integration", "role": "integration", "name": "go test -tags=integration", "kind": "framework", "full": "go test -tags=integration ./...", "scoped": { "mode": "package" }, "sweepSelect": "node .claude/scripts/shared/select-go-packages.js --tags=integration --files {files}", "sweepSelectLimits": "A test that reads another package's file at run time without importing that package is not related to it, so it is not selected." }
       ],
       "compile-check": [
-        { "id": "go-vet", "role": "compile-check", "name": "go vet", "kind": "script", "full": "go vet ./...", "scoped": { "mode": "package" } }
+        { "id": "go-vet", "role": "compile-check", "name": "go vet", "kind": "script", "full": "go vet ./...", "scoped": { "mode": "package" }, "sweepSelect": "node .claude/scripts/shared/select-go-packages.js --files {files}", "sweepSelectLimits": "Vet runs over the changed packages and their importers; a go.mod, go.sum, go.work, testdata, embedded, C or assembly file change, or a non-Go file changed beside a Go file, runs it in full." }
       ]
     },
     "rust": {

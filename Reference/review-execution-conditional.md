@@ -1,5 +1,5 @@
 # Review Execution Rule — Conditional Sections
-**Version:** v0.133.0
+**Version:** v0.134.0
 **Source:** Reference/review-execution-conditional.md
 On-demand companion to `Reference/review-execution.md` (#3009), on the `work-execution-conditional.md` pattern (#2765). The bodies below execute only on an epic, a prior-art sweep, a test-plan/PRD review, `--accept` or a run of two or more issues; rule 09 keeps each heading as a stub naming the trigger and this file, and its Step 1d runs `.claude/scripts/shared/lib/review-conditional-sections.js`, which emits only the sections a run shape needs (#4512). Each `###` under a command's `##` is one section, id `<command>:<local>` (the `Step <id>`, else the heading slugged without `(#N)`); the loader's test fails on a heading without an entry or an entry without a heading.
 **This is not a rule.** Never auto-loaded; must never be registered under `deploymentFiles.rules`. Ships as every `Reference/` document does — minimized into `.min-mirror/Reference/`. Defines no peer-announcement event (no fire site, no command): those are in the rule. It says only when, in a multi-issue run, each issue's turn begins.

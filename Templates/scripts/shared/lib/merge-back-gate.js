@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.133.0
+ * @framework-script 0.134.0
  * merge-back-gate.js — The Merge-Back Review Gate for concurrent `/work`
  * (#3130, PRD Concurrent-Work Story 1.13)
  *
@@ -321,16 +321,16 @@ function selectionsHolding(selections, test) {
 
 /**
  * `selections` with `test` taken out of each suite in `parsed`. A suite left
- * with no test selects none, saying Tier 1 made the check itself (`ref` is
- * the issue that moved it).
+ * with no test selects none, saying `why` (by default, that Tier 1 made the
+ * check itself; `ref` is the issue that moved it).
  */
-function selectionsWithout(selections, parsed, test, ref) {
+function selectionsWithout(selections, parsed, test, ref, why = 'Tier 1 made its check itself') {
   const next = { ...selections };
   for (const [suiteId, out] of Object.entries(parsed)) {
     const tests = out.tests.filter((t) => t !== test);
     const replaced = tests.length > 0
       ? { ...out, tests }
-      : { mode: 'none', reason: `only ${test} was selected, and Tier 1 made its check itself (${ref})` };
+      : { mode: 'none', reason: `only ${test} was selected, and ${why} (${ref})` };
     next[suiteId] = { ...selections[suiteId], stdout: JSON.stringify(replaced) };
   }
   return next;
@@ -668,36 +668,37 @@ function entryGaps(parity, baseline) {
 }
 
 /**
- * The runs that keep a parity file's other tests in Tier 1 (#4577): one per
+ * The runs that keep a held file's other tests in Tier 1 (#4577): one per
  * held file and suite, over the file alone, whose command is the suite's own
  * scoped Jest command with a `--testNamePattern` that skips only the deferred
- * tests (STEP_PARITY_DEFERRED_NAMES). The pattern is a negative lookahead on
+ * tests (`deferredNames`, keyed by file). The pattern is a negative lookahead on
  * the full test name, so it needs a Jest command: a suite whose scoped command
  * is another harness's, or has no `{files}`, makes no such run and the whole
  * file stays deferred, as before #4577. Never selects a test no run covers.
  *
- * @param {{suites: object[], held: Array<{test: string, parsed: object}>}} input
+ * @param {{suites: object[], held: Array<{test: string, parsed: object}>,
+ *   deferredNames: Object<string, string[]>}} input
  * @returns {{runs: object[], names: Map<string, string[]>}} the runs, and the
  *   deferred test names per `suiteId\0test` that have one
  */
-function narrowedParityRuns({ suites, held }) {
+function narrowedTestRuns({ suites, held, deferredNames }) {
   const runs = [];
   const names = new Map();
   for (const { test, parsed } of held) {
-    const deferredNames = STEP_PARITY_DEFERRED_NAMES[test];
+    const skipped = deferredNames[test];
     for (const suiteId of Object.keys(parsed)) {
       const suite = suites.find((s) => s.id === suiteId);
       const scoped = (suite && suite.scoped) || {};
       const template = scoped.mode === 'path' ? scoped.command : null;
-      if (!deferredNames || typeof template !== 'string' || !template.includes('{files}') || !/\bjest\b/.test(template)) continue;
-      const pattern = `^(?!.*(${deferredNames.join('|')}))`;
+      if (!skipped || typeof template !== 'string' || !template.includes('{files}') || !/\bjest\b/.test(template)) continue;
+      const pattern = `^(?!.*(${skipped.join('|')}))`;
       const cwd = typeof suite.cwd === 'string' ? suite.cwd.trim() : '';
       runs.push({
         suiteId, mode: 'path', narrowed: true, files: [test], kind: suite.kind,
         command: template.replace('{files}', () => `${test} --testNamePattern "${pattern}"`),
         cwd: cwd === '' || cwd === '.' || cwd === './' ? null : cwd,
       });
-      names.set(`${suiteId}\0${test}`, deferredNames);
+      names.set(`${suiteId}\0${test}`, skipped);
     }
   }
   return { runs, names };
@@ -714,7 +715,7 @@ function narrowedParityRuns({ suites, held }) {
  * of the selection and Tier 1 makes their repo-state step comparisons itself:
  * the source against rule 08's headings, and those headings against the task
  * definitions (entryGaps). Their other tests stay in Tier 1 as a run of their
- * own (narrowedParityRuns, #4577): only the tests in STEP_PARITY_DEFERRED_NAMES
+ * own (narrowedTestRuns, #4577): only the tests in STEP_PARITY_DEFERRED_NAMES
  * wait for the post-merge pass.
  * With no copy behind the selection is left alone, so the tests' verdict
  * stands as before.
@@ -737,7 +738,7 @@ function deferOwnStepParity({ selections, touched, root, readBaseFile, stepListD
   // suite (reusableRun).
   let next = selections;
   for (const { test } of held) next = selectionsWithout(next, selectionsHolding(next, test), test, '#4563');
-  const { runs, names } = narrowedParityRuns({ suites, held });
+  const { runs, names } = narrowedTestRuns({ suites, held, deferredNames: STEP_PARITY_DEFERRED_NAMES });
   return {
     selections: next,
     deferred: drift.staleOutputs.map((s) => ({ source: STEP_PARITY_SOURCE, output: s.output, mismatch: s.text })),
@@ -773,6 +774,278 @@ function stepParityDeferrals({ deferred, deferredTests }) {
   }));
 }
 
+// The test requiring a command's post-compaction `TaskList` line in its
+// copies, deferred for a new command (#4759) and an edited one (#4761).
+const RESUME_PARITY_TEST = 'tests/commands/post-compaction-tasklist-parity.test.js';
+const RESUME_PARITY_NAMES = ['every source post-compaction TaskList call survives into Stage 1'];
+
+/** Whether a post-compaction line names `TaskList`, as the resume-parity test reads it. */
+function resumesWithTaskList(text) {
+  return text.split(/\r?\n/).some((l) => /post-compaction/i.test(l) && l.includes('TaskList'));
+}
+
+// #4759: the tests comparing the command set with its generated copies, which
+// a new command does not have yet. Of each file, only the tests named here are
+// deferred, by a plain substring of the full name, as STEP_PARITY_DEFERRED_NAMES
+// does; `needs` says whether a new command makes them need the missing copies
+// (none: any new command does, by its missing Stage 1 copy). The command-help,
+// review-extensions and manifest tests read the Stage 2 set, which a command
+// Stage 2 excludes never joins; the doc-parity tests compare pages with that
+// set; the extension registry is built from the Stage 1 copies of the
+// extensible commands. The resume-parity test requires the Stage 1 copy of a
+// top-level source whose post-compaction line names TaskList (#4760).
+const NEW_COMMAND_DEFERRED = [
+  { test: 'tests/commands/command-help-argument.test.js', names: ['the Stage 2 set is the deployed command set'], needs: (c) => c.stage2 },
+  { test: 'tests/commands/review-extensions.test.js', names: ['deployed total is', 'the Stage 2 split agrees with the manifest'], needs: (c) => c.stage2 },
+  { test: 'tests/commands/validate-manifest.test.js', names: ['this repository reconciles cleanly'], needs: (c) => c.stage2 },
+  { test: 'tests/framework/commandssrc-migration.test.js', names: ['file sets match between', 'every CommandsSrc/ file has a matching'] },
+  { test: 'tests/installers/docs-commands-parity.test.js', names: ['every doc has a deployed command behind it', 'the two sets are identical', 'removing the probe restores parity'], needs: (c) => c.stage2 && c.documented },
+  { test: 'tests/commands/extensions-registry.test.js', names: ['all extensible commands from manifest are in registry', 'registry command count matches the extensible entries'], needs: (c) => c.extensible },
+  { test: RESUME_PARITY_TEST, names: RESUME_PARITY_NAMES, needs: (c) => c.resumesTaskList },
+];
+
+/**
+ * The command outputs Stage 2 is configured to skip: minimize-config.json
+ * `excludedCommands`, as minimize-helper.js reads it. None where the config
+ * cannot be read.
+ */
+function stage2ExcludedCommands(root) {
+  try {
+    const config = JSON.parse(require('fs').readFileSync(path.join(root, '.claude', 'scripts', 'framework', 'minimize-config.json'), 'utf8'));
+    return Array.isArray(config && config.excludedCommands) ? config.excludedCommands : [];
+  } catch (_e) {
+    return [];
+  }
+}
+
+/**
+ * The member's new commands with no Stage 1 copy (#4759): each touched
+ * `CommandsSrc/**.md` that is in the worktree, has no `.claude/commands/`
+ * copy there and is absent at the member's merge base. None where commands are
+ * not minimized, or where the merge-base reader is missing or throws. A path
+ * with a `..` segment is never read. `stage2` is false for a command Stage 2
+ * skips: listed in `excludedCommands`, or marked `<!-- FRAMEWORK-ONLY -->`
+ * as a whole file in the head minimize-helper.js scans. `resumesTaskList` is
+ * true for a top-level source with a post-compaction line naming `TaskList`,
+ * as the resume-parity test reads it.
+ *
+ * @param {{root: string, touched: string[], readBaseFile?: (rel: string) => string|null}} input
+ * @returns {Array<{source: string, output: string, stage2: boolean, documented: boolean, extensible: boolean, resumesTaskList: boolean}>}
+ */
+function newCommandsWithoutOutputs({ root, touched, readBaseFile }) {
+  const fs = require('fs');
+  if (typeof readBaseFile !== 'function' || !scopeDrift.hasCommandMinimizeChain(root)) return [];
+  const excluded = stage2ExcludedCommands(root);
+  return touched.map((p) => String(p).replace(/\\/g, '/')).filter((p) => isCommandSource(p) && !p.split('/').includes('..')).flatMap((source) => {
+    const rel = source.slice('CommandsSrc/'.length);
+    const output = `.claude/commands/${rel}`;
+    const file = path.join(root, source);
+    if (!fs.existsSync(file) || fs.existsSync(path.join(root, output))) return [];
+    try {
+      const atBase = readBaseFile(source);
+      if (atBase !== null && atBase !== undefined) return [];
+    } catch (_e) {
+      return [];
+    }
+    const text = fs.readFileSync(file, 'utf8');
+    // `<[!]--`, not `<!--`: Semgrep reads the latter here as an HTML comment,
+    // and its strict scan fails on the parse error (#4762).
+    return [{
+      source, output,
+      stage2: !excluded.includes(output) && !/<[!]--\s*FRAMEWORK-ONLY\s*-->/.test(text.slice(0, 4000)),
+      documented: fs.existsSync(path.join(root, 'Docs', 'Commands', rel)),
+      extensible: /^<!-- EXTENSIBLE -->/m.test(text),
+      resumesTaskList: !rel.includes('/') && resumesWithTaskList(text),
+    }];
+  });
+}
+
+/**
+ * `selections` without the lint suites'. Only test runs need a command's
+ * generated copies: a lint suite's selection of the same file is left alone,
+ * so a member's edit to it is still linted before merge.
+ */
+function testRunSelections(selections, suites) {
+  const linters = new Set(suites.filter((s) => s.role === 'lint').map((s) => s.id));
+  return Object.fromEntries(Object.entries(selections).filter(([id]) => !linters.has(id)));
+}
+
+/**
+ * Takes each held file out of the test suites' selections and plans the run of
+ * its other tests (narrowedTestRuns): only the tests in its `names` wait.
+ *
+ * @param {{selections: object, suites: object[], ref: string, why: string,
+ *   held: Array<{test: string, names: string[], parsed: object}>}} input - `ref`
+ *   and `why` are what selectionsWithout says of a suite left with no test
+ * @returns {{selections: object, deferredTests: Array<{suiteId: string, test: string, names: string[]|null}>, narrowedRuns: object[]}}
+ */
+function postponeNamedTests({ selections, suites, held, ref, why }) {
+  let next = selections;
+  for (const { test } of held) next = selectionsWithout(next, selectionsHolding(testRunSelections(next, suites), test), test, ref, why);
+  const { runs, names } = narrowedTestRuns({ suites, held, deferredNames: Object.fromEntries(held.map((h) => [h.test, h.names])) });
+  return {
+    selections: next,
+    deferredTests: held.flatMap(({ test, parsed }) => Object.keys(parsed).map((suiteId) => ({ suiteId, test, names: names.get(`${suiteId}\0${test}`) || null }))),
+    narrowedRuns: runs,
+  };
+}
+
+/**
+ * The deferredSuites entries for tests postponeNamedTests took out, one per
+ * suite and file, each note giving `because` as the reason.
+ *
+ * @returns {Array<{suiteId: string, concurrency: string, reason: 'minimized-commands', test: string, names?: string[], sources: string[], note: string}>}
+ */
+function namedTestDeferrals({ deferredTests, sources, because }) {
+  return deferredTests.map(({ suiteId, test, names }) => ({
+    suiteId, concurrency: 'parallel', reason: 'minimized-commands', test, ...(names ? { names } : {}), sources,
+    note: `${names ? `${test} (${suiteId}): only its tests matching ${names.map((n) => `"${n}"`).join(', ')} were` : `${test} (${suiteId}) was`} not run before merge: ${because}.${names ? ' Its other tests ran here. They run' : ' It runs'} at the post-merge pass, where a failure is a real failure.`,
+  }));
+}
+
+/**
+ * The command-set tests for a member's new command (#4759). Its Stage 1 and
+ * Stage 2 copies are the parent's to generate at rule 08 Step 4d after
+ * merge-back, so no fix cycle could make these tests pass before it. When one
+ * of their files is selected and the member adds such a command, the named
+ * tests wait for the post-merge pass and the file's other tests stay in Tier 1
+ * as a run of their own (narrowedTestRuns). Tier 1 makes no check in their
+ * place: the post-merge pass runs the whole files over the generated copies.
+ *
+ * @returns {{selections: object|undefined, deferred: object[]|null, deferredTests?: Array<{suiteId: string, test: string, names: string[]|null}>, narrowedRuns?: object[], failure: null}}
+ */
+function deferOwnNewCommand({ selections, touched, root, readBaseFile, suites = [] }) {
+  const none = { selections, deferred: null, failure: null };
+  if (!selections) return none;
+  const testRuns = testRunSelections(selections, suites);
+  const selected = NEW_COMMAND_DEFERRED.map((d) => ({ ...d, parsed: selectionsHolding(testRuns, d.test) }))
+    .filter((d) => Object.keys(d.parsed).length > 0);
+  if (selected.length === 0) return none;
+  const added = newCommandsWithoutOutputs({ root, touched, readBaseFile });
+  const held = selected.filter((d) => added.some(d.needs || (() => true)));
+  if (held.length === 0) return none;
+
+  return {
+    ...postponeNamedTests({ selections, suites, held, ref: '#4759', why: 'its new-command tests wait for the post-merge pass' }),
+    deferred: added.map(({ source, output }) => ({ source, output })),
+    failure: null,
+  };
+}
+
+/**
+ * The deferredSuites entries for a command-set test Tier 1 postponed for a new
+ * command (#4759), one per suite and file.
+ *
+ * @param {{deferred: Array<{source: string}>, deferredTests: Array<{suiteId: string, test: string, names?: string[]|null}>}} added
+ * @returns {Array<{suiteId: string, concurrency: string, reason: 'minimized-commands', test: string, names?: string[], sources: string[], note: string}>}
+ */
+function newCommandDeferrals({ deferred, deferredTests }) {
+  const sources = deferred.map((d) => d.source);
+  return namedTestDeferrals({
+    deferredTests, sources,
+    because: `the member adds the command source(s) ${sources.join(', ')}, whose generated copies the parent writes at rule 08 Step 4d after merge-back, and a member never touches them`,
+  });
+}
+
+/** runTier1's `newCommands.note`. */
+function newCommandNote({ deferred, deferredTests }) {
+  return `The command-set tests needing the outputs of the member's new command source(s) ${deferred.map((d) => d.source).join(', ')} are deferred to the post-merge pass: the parent generates ${deferred.map((d) => d.output).join(', ')}, and any Stage 2 copy, at rule 08 Step 4d after merge-back. Postponed in: ${[...new Set(deferredTests.map((d) => d.test))].join(', ')}.`;
+}
+
+/**
+ * The copies that lost a `TaskList` resume line the member added to an existing
+ * top-level command (#4761): each touched `CommandsSrc/*.md` whose
+ * post-compaction line names `TaskList`, while the source at the member's merge
+ * base had no such line, with its Stage 1 copy (missing counts) or a shipped
+ * Stage 2 copy naming none. A source that is absent or unreadable at the merge
+ * base is not reported: a new one is newCommandsWithoutOutputs', and a loss
+ * that may predate the member is left to fail.
+ *
+ * @param {{root: string, touched: string[], readBaseFile?: (rel: string) => string|null}} input
+ * @returns {Array<{source: string, output: string}>}
+ */
+function editedCommandsLosingResume({ root, touched, readBaseFile }) {
+  const fs = require('fs');
+  if (typeof readBaseFile !== 'function' || !scopeDrift.hasCommandMinimizeChain(root)) return [];
+  return touched.map((p) => String(p).replace(/\\/g, '/')).filter((p) => /^CommandsSrc\/[^/]+\.md$/.test(p)).flatMap((source) => {
+    const file = path.join(root, source);
+    if (!fs.existsSync(file) || !resumesWithTaskList(fs.readFileSync(file, 'utf8'))) return [];
+    try {
+      const atBase = readBaseFile(source);
+      if (typeof atBase !== 'string' || resumesWithTaskList(atBase)) return [];
+    } catch (_e) {
+      return [];
+    }
+    const name = source.slice('CommandsSrc/'.length);
+    return [
+      { output: `.claude/commands/${name}`, required: true },
+      { output: `.min-mirror/Templates/commands/${name}`, required: false },
+    ].filter(({ output, required }) => {
+      try {
+        return !resumesWithTaskList(fs.readFileSync(path.join(root, output), 'utf8'));
+      } catch (e) {
+        // A path that leads to no file is an absent copy. Any other error
+        // leaves it unknown whether the copy names TaskList, so it is thrown
+        // and Tier 1 fails rather than guessing (#4762).
+        if (!['ENOENT', 'ENOTDIR', 'ELOOP'].includes(e.code)) throw e;
+        return required;
+      }
+    }).map(({ output }) => ({ source, output }));
+  });
+}
+
+/**
+ * The resume-parity test for a member that adds a post-compaction `TaskList`
+ * line to an existing command (#4761), as deferOwnNewCommand does for a new
+ * one: the copies are the parent's to regenerate at rule 08 Step 4d, so only
+ * the source-to-copy test waits for the post-merge pass, and the file's other
+ * tests stay in Tier 1.
+ *
+ * @returns {{selections: object|undefined, deferred: object[]|null, deferredTests?: Array<{suiteId: string, test: string, names: string[]|null}>, narrowedRuns?: object[], failure: {check: string, message: string}|null}}
+ *   `failure` when a source or copy could not be read; nothing is deferred then.
+ */
+function deferOwnEditedCommand({ selections, touched, root, readBaseFile, suites = [] }) {
+  const none = { selections, deferred: null, failure: null };
+  if (!selections) return none;
+  const parsed = selectionsHolding(testRunSelections(selections, suites), RESUME_PARITY_TEST);
+  if (Object.keys(parsed).length === 0) return none;
+  let lost;
+  try {
+    lost = editedCommandsLosingResume({ root, touched, readBaseFile });
+  } catch (e) {
+    // Reported as a Tier 1 failure: `test-runner.js tier1` catches no throw (#4762).
+    return { ...none, failure: { check: 'edited-commands', message: `The resume-line check of the edited command(s) could not read a file: ${e.message}` } };
+  }
+  if (lost.length === 0) return none;
+
+  const held = [{ test: RESUME_PARITY_TEST, names: RESUME_PARITY_NAMES, parsed }];
+  return {
+    ...postponeNamedTests({ selections, suites, held, ref: '#4761', why: 'its source-to-copy test waits for the post-merge pass' }),
+    deferred: lost,
+    failure: null,
+  };
+}
+
+/**
+ * The deferredSuites entries for the resume-parity test Tier 1 postponed for an
+ * edited command (#4761), one per suite.
+ *
+ * @param {{deferred: Array<{source: string}>, deferredTests: Array<{suiteId: string, test: string, names?: string[]|null}>}} edited
+ * @returns {Array<{suiteId: string, concurrency: string, reason: 'minimized-commands', test: string, names?: string[], sources: string[], note: string}>}
+ */
+function editedCommandDeferrals({ deferred, deferredTests }) {
+  const sources = [...new Set(deferred.map((d) => d.source))];
+  return namedTestDeferrals({
+    deferredTests, sources,
+    because: `the member edits the command source(s) ${sources.join(', ')}, adding a post-compaction \`TaskList\` line that the generated copies do not carry yet; the parent regenerates them at rule 08 Step 4d after merge-back, and a member never touches them`,
+  });
+}
+
+/** runTier1's `editedCommands.note`. */
+function editedCommandNote({ deferred, deferredTests }) {
+  return `The resume-parity test is deferred to the post-merge pass: the member edits the command source(s) ${[...new Set(deferred.map((d) => d.source))].join(', ')}, adding a post-compaction \`TaskList\` line that ${deferred.map((d) => d.output).join(', ')} do not carry yet, and the parent regenerates them at rule 08 Step 4d after merge-back. Postponed in: ${[...new Set(deferredTests.map((d) => d.test))].join(', ')}.`;
+}
+
 /** runTier1's `minimizeStaleness.note`. */
 function stalenessNote({ deferred }) {
   return `Minimize-staleness for the member's own source(s) ${deferred.map((d) => d.source).join(', ')} is deferred to the post-merge pass: \`record\` refuses in a worktree (#3999), so the parent runs \`node .claude/scripts/framework/minimize-helper.js record\` on the tracker and commits the stamp. ${STALENESS_TEST} was taken out of the member's selection and did not run here: Tier 1 checked only its repo-state drift, history-cap and output-unverified verdicts itself, failing any not the member's own; the whole file runs at the post-merge pass.`;
@@ -800,6 +1073,10 @@ const TIER1_DEFERRALS = [
   { field: 'minimizedCommands', apply: deferOwnCommandValidation, entries: commandValidationDeferrals, note: commandValidationNote },
   // #4563: the /work step-parity tests.
   { field: 'stepParity', apply: deferOwnStepParity, entries: stepParityDeferrals, note: stepParityNote },
+  // #4759: the command-set tests a new command cannot pass before its copies exist.
+  { field: 'newCommands', apply: deferOwnNewCommand, entries: newCommandDeferrals, note: newCommandNote },
+  // #4761: the resume-parity test, for a resume line added to an existing command.
+  { field: 'editedCommands', apply: deferOwnEditedCommand, entries: editedCommandDeferrals, note: editedCommandNote },
 ];
 
 /**
@@ -1517,7 +1794,7 @@ function runTier1({
     suitesAdvisory: notRunAdvisory(scoped),
     ghRefusals,
     ...(scoped.selectedNone ? { selectedNone: scoped.selectedNone } : {}),
-    // minimizeStaleness, minimizedCommands, stepParity: one per deferral made.
+    // minimizeStaleness, minimizedCommands, stepParity, newCommands: one per deferral made.
     ...deferrals.reports,
   };
 }
@@ -1613,6 +1890,30 @@ function splitRecordFailFindings(tier3) {
 }
 
 /**
+ * A `fail` the reviewer itself rated `low` on a correctness criterion (#4790):
+ * no fix cycle takes it and it is never filed, as for a low `warn`. A process
+ * finding is not one, and neither is anything while the criterion classes are
+ * unreadable, when a process finding cannot be told apart.
+ */
+const isLowCorrectnessFail = (f, classes) => !!(f && f.status === 'fail' && f.impact === 'low'
+  && classes && classes.ok !== false && !classes.process.has(f.criterion));
+
+/**
+ * A `fail` review whose every fail-status finding is a low correctness one
+ * (#4790), as the `warn` its disposition is: the findings keep their status,
+ * and the reviewer's verdict is kept as `reviewerVerdict`. Any other review is
+ * unchanged.
+ */
+function demoteLowFailVerdict(tier3, classes, root) {
+  if (!tier3 || tier3.skipped || tier3.ok === false || tier3.verdict !== 'fail') return tier3;
+  const fails = (tier3.findings || []).filter((f) => f && f.status === 'fail');
+  if (!fails.length || fails.some((f) => f.impact !== 'low')) return tier3;
+  const cls = classes || loadCriterionClasses(root);
+  if (!fails.every((f) => isLowCorrectnessFail(f, cls))) return tier3;
+  return { ...tier3, verdict: 'warn', reviewerVerdict: tier3.reviewerVerdict || tier3.verdict };
+}
+
+/**
  * The member's derived-output sources and their outputs (#4117): each
  * `CommandsSrc/*.md` file and each rule source (a source whose byproducts
  * include a `.claude/rules/` file) among `files`, with the outputs
@@ -1679,6 +1980,35 @@ function withPlanRestamp(tier3, { files = [], root = process.cwd() } = {}) {
   return restamp ? { ...tier3, restamp } : tier3;
 }
 
+const DECISIONS_DIR = 'Construction/Design-Decisions';
+
+/**
+ * The design decision records under `root`, `Swept/` included, that name one
+ * of `files` by its repository path (#4790), root-relative and sorted. A path
+ * counts only whole: not as the tail of a longer path or the head of a longer
+ * name. No record directory names none; any other read failure throws.
+ */
+function decisionRecordsNaming({ files = [], root = process.cwd() } = {}) {
+  const fs = require('fs');
+  const named = [...new Set(files.map((f) => unquoteGitPath(String(f)).replace(/\\/g, '/')).filter(Boolean))]
+    .map((f) => new RegExp(`(?<![\\w./-])(?:\\./)?${f.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w/-]|\\.\\w)`));
+  if (!named.length) return [];
+  let entries;
+  try {
+    entries = fs.readdirSync(path.join(root, DECISIONS_DIR), { recursive: true });
+  } catch (e) {
+    if (e.code === 'ENOENT') return [];
+    throw e;
+  }
+  return entries.map((e) => `${DECISIONS_DIR}/${String(e).replace(/\\/g, '/')}`)
+    .filter((record) => record.endsWith('.md'))
+    .filter((record) => {
+      const text = fs.readFileSync(path.join(root, record), 'utf8');
+      return named.some((n) => n.test(text));
+    })
+    .sort();
+}
+
 /**
  * Tier 3 — the reviewer request, or the reported skip.
  *
@@ -1687,7 +2017,10 @@ function withPlanRestamp(tier3, { files = [], root = process.cwd() } = {}) {
  *
  * @param {{issue: number, acceptanceCriteria?: string[], filesToModify?: string[],
  *   range: string, commits?: string[], charterPath?: string, noReview?: boolean,
- *   workReview?: string, skillPresent?: boolean, domains?: string[], frameworkPath?: string}} input
+ *   workReview?: string, skillPresent?: boolean, domains?: string[], frameworkPath?: string, gateLogs?: string[]}} input
+ *   `gateLogs` (#4792) are the review logs of this issue that the commits left
+ *   after Tier 3 touch: the prompt names them as the gate's own, so the reviewer raises no
+ *   scope finding for one inside the range.
  *   `workReview` is the resolved mode (`always` | `off`, #4340): `off` is a
  *   reported skip ahead of every other check.
  *   `commits` are the issue's own commit SHAs inside `range`, oldest first
@@ -1707,13 +2040,16 @@ function withPlanRestamp(tier3, { files = [], root = process.cwd() } = {}) {
  *   `touched`, among `filesToModify` — adds a line saying its derived outputs
  *   are produced by the parent after merge-back, so their absence raises no
  *   hunk-maps-to-ac or cross-site-inconsistency finding.
+ *   `changedFiles` (string[]) is the files whose design decision records the
+ *   prompt lists (#4790, decisionRecordsNaming() under `root`): default
+ *   `touched`, else `filesToModify`.
  *   `tier3Covered` ({reviewedBase, reviewedHead, verdict, branchBase}) is
  *   Step 4g's partial review after a Tier 3 review (#4548): the prompt names
  *   the range Tier 3 covered and its verdict, and has the reviewer judge each
  *   acceptance criterion against every Refs #N commit since `branchBase`, so
  *   an AC met only by a Tier 3-covered commit is not reported missing.
  */
-function planTier3({ issue, acceptanceCriteria = [], filesToModify = [], expandedScope = [], touched, range, commits = [], charterPath = 'CHARTER.md', noReview = false, workReview = 'always', skillPresent, domains = [], frameworkPath, root = process.cwd(), tier3Covered = null }) {
+function planTier3({ issue, acceptanceCriteria = [], filesToModify = [], expandedScope = [], touched, range, commits = [], charterPath = 'CHARTER.md', noReview = false, workReview = 'always', skillPresent, domains = [], frameworkPath, root = process.cwd(), tier3Covered = null, gateLogs = [], changedFiles }) {
   // #4340: workReview governs the --concurrent Tier 3 as it governs Step 4g's
   // review-plan — one setting, every mode, the skip reported.
   if (workReview === 'off') {
@@ -1735,7 +2071,9 @@ function planTier3({ issue, acceptanceCriteria = [], filesToModify = [], expande
   const outputPath = `.tmp-gate-${issue}-tier3.json`;
   const treeBeforePath = `.tmp-gate-${issue}-tree-before.txt`;
   // #4117: the files the member changed, or — none given — the declared ones.
-  const derived = derivedOutputSources({ files: Array.isArray(touched) && touched.length ? touched : filesToModify, root });
+  const changed = Array.isArray(touched) && touched.length ? touched : filesToModify;
+  const derived = derivedOutputSources({ files: changed, root });
+  const records = decisionRecordsNaming({ files: Array.isArray(changedFiles) && changedFiles.length ? changedFiles : changed, root });
   const prompt = [
     `You are a code reviewer. Review ONLY the commit range ${range}.`,
     // Sequential /work (#3457): other issues' commits can sit inside the range.
@@ -1752,16 +2090,23 @@ function planTier3({ issue, acceptanceCriteria = [], filesToModify = [], expande
     ...(acceptanceCriteria.length ? acceptanceCriteria.map((ac) => `  - [ ] ${ac}`) : ['  (none declared)']),
     `  Files to modify: ${filesToModify.length ? filesToModify.join(', ') : '(none declared)'}`,
     ...(expandedScope.length ? [`  Expanded by the fix cycle (#4021): ${expandedScope.join(', ')} — declared for this review`] : []),
+    ...(gateLogs.length ? [`  Review log (#4792): ${gateLogs.join(', ')} — the review gate writes this file, outside Files to modify by design: raise no scope-declared or hunk-maps-to-ac finding for it.`] : []),
     ...(derived.sources.length ? [
       `  Derived outputs (#4117): this change edits ${derived.sources.join(', ')}. Their derived outputs${derived.outputs.length ? ` (${derived.outputs.join(', ')})` : ''} — Stage 1/2 command outputs, minimize records, generated rules — are produced by the parent after merge-back (rule 08 Step 4d), never by this change. Their absence from the range, or an output not yet matching its source, is expected: raise no hunk-maps-to-ac or cross-site-inconsistency finding for it.`,
     ] : []),
     `- Charter: ${charterPath}`,
     `- Domain ids: ${domains.length ? domains.join(', ') : 'none'}`,
     ...(frameworkPath ? [`- frameworkPath: ${frameworkPath}`] : []),
+    `- Design decision records that name a changed file: ${records.length ? records.join(', ') : 'none'}`,
     '',
     "Not inputs: you have not been given the implementer's summary, and you must not",
     'ask for it or infer one from commit messages. Judge the diff against the',
-    'acceptance criteria and the charter only.',
+    ...(records.length ? [
+      'acceptance criteria and the charter only, with one exception: the design decision records listed above.',
+      'Read every one before judging. A behavior a record deliberately chose is not a defect: report it',
+      'as pass under the criterion that would have raised it, with evidence citing the record.',
+      'A record added or edited within the reviewed range excuses nothing in that range.',
+    ] : ['acceptance criteria and the charter only.']),
     '',
     'Procedure: follow .claude/skills/diff-review/SKILL.md — read',
     '.claude/skills/diff-review/review-criteria.json from disk, count first (git diff --numstat',
@@ -2052,14 +2397,25 @@ function holdsOnly(root, dir, allowed) {
   }
 }
 
-/** The sha256 of a regular file under `root`, else null. */
+/**
+ * The sha256 of a regular file under `root`, else null. Opened without
+ * following a symlink or blocking on a FIFO, and checked on the open
+ * descriptor, so what is checked is what is read (#4762).
+ */
 function fileSha(root, file) {
   const fs = require('fs');
+  const { O_RDONLY, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = fs.constants;
+  let fd;
   try {
     const abs = path.join(root, file);
-    return fs.lstatSync(abs).isFile() ? sha256(fs.readFileSync(abs, 'utf8')) : null;
+    // Where there is no O_NOFOLLOW (Windows), a symlink is refused by lstat.
+    if (!O_NOFOLLOW && fs.lstatSync(abs).isSymbolicLink()) return null;
+    fd = fs.openSync(abs, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    return fs.fstatSync(fd).isFile() ? sha256(fs.readFileSync(fd, 'utf8')) : null;
   } catch (_e) {
     return null;
+  } finally {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch (_e) { /* already closed */ } }
   }
 }
 
@@ -2079,13 +2435,12 @@ function fileSha(root, file) {
  * the option the gate's new files fail a strict check like any other.
  */
 function gateWritesTrust(root, issue, entries = []) {
-  const log = new RegExp(`^Construction/Code-Reviews/\\d{4}-\\d{2}-\\d{2}-work-review-${issue}\\.md$`);
   const vouched = [];
   const altered = [];
   for (const entry of entries) {
     const at = entry.lastIndexOf('=');
     const file = entry.slice(0, at);
-    if (at < 1 || (file !== fixRecordFile(issue) && !log.test(file))) continue;
+    if (at < 1 || (file !== fixRecordFile(issue) && !isReviewLogOf(issue, file))) continue;
     (fileSha(root, file) === entry.slice(at + 1).toLowerCase() ? vouched : altered).push(file);
   }
   return { vouched, altered };
@@ -2838,16 +3193,18 @@ function correctnessDisposition({ tier3, classes, fixCycles = 0, reviewCycles = 
  * The findings a review that does not admit files or logs at once (#4729):
  * those no fix cycle takes — outside the acceptance criteria, outside the
  * scope the cycle can reach, or low impact, flagged `outsideScope` or not
- * (#4731) — as `{ toFile, notFiled }`. Read from the warn findings whatever
- * the verdict: a `fail` finding is always fixed, so it is never one of them.
- * `options` are correctnessDisposition()'s.
+ * (#4731) — as `{ toFile, notFiled }`. Read from the warn findings and the low
+ * correctness fails (#4790) whatever the verdict: any other `fail` finding is
+ * always fixed, so it is never one of them. `options` are
+ * correctnessDisposition()'s.
  */
 function heldAtReview({ tier3, classes, root = process.cwd(), ...options } = {}) {
   const none = { toFile: [], notFiled: [] };
   if (!tier3 || tier3.skipped || tier3.ok === false) return none;
-  const warns = (tier3.findings || []).filter((f) => f && f.status === 'warn');
-  if (!warns.length) return none;
-  const disp = correctnessDisposition({ ...options, root, classes: classes || loadCriterionClasses(root), tier3: { ...tier3, verdict: 'warn', findings: warns }, fixCycles: 0 });
+  const cls = classes || loadCriterionClasses(root);
+  const candidates = (tier3.findings || []).filter((f) => f && (f.status === 'warn' || isLowCorrectnessFail(f, cls)));
+  if (!candidates.length) return none;
+  const disp = correctnessDisposition({ ...options, root, classes: cls, tier3: { ...tier3, verdict: 'warn', findings: candidates }, fixCycles: 0 });
   return { toFile: disp.toFile, notFiled: disp.notFiled };
 }
 
@@ -2934,10 +3291,12 @@ function formatFindingsComment({ issue, tier1, tier3, fixCycles = 0, notFiled = 
  * correctness disposition (#3907) must not be `fix` — `admit` and the filing
  * fallback `file` both merge. `cycles` is the fix-cycle count after the
  * compaction adjustment. A fail review's minimize-record findings are split
- * off first (#4233, `recordSplit`), so both callers judge the same review.
+ * off first (#4233, `recordSplit`), and a fail left with only low correctness
+ * fails is judged as a warn (#4790), so both callers judge the same review.
  */
 function admission({ tier1, tier3: reviewed, cycles = 0, reviewCycles = 1, classes, root = process.cwd(), protectedPaths, peerScopes = [], fileLines, lineRoot } = {}) {
-  const recordSplit = splitRecordFailFindings(reviewed);
+  const split = splitRecordFailFindings(reviewed);
+  const recordSplit = { ...split, tier3: demoteLowFailVerdict(split.tier3, classes, root) };
   const tier3 = recordSplit.tier3;
   // #3907: a warn is classified before it is admitted — a correctness finding
   // gets the fix cycle, or the filing fallback once that cycle is spent.
@@ -3035,7 +3394,7 @@ function decideOutcome({ member = {}, tier1, tier3, fixCycles = 0, reviewCycles 
   }
   // #4117: a scope-declared fail the member's own fix needed is bookkeeping,
   // not a code defect — re-reviewed with the paths declared, no cycle spent.
-  const recovered = scopeRecoveryPaths({ tier1, tier3, protectedPaths, peerScopes, recordedScope, root });
+  const recovered = scopeRecoveryPaths({ tier1, tier3, protectedPaths, peerScopes, recordedScope, classes, root });
   if (recovered.length) {
     return withHeld({ action: 're-review', issue, fixCycles: cycles, scopeRecovery: true, expandedScope: recovered, findings }, held);
   }
@@ -3069,7 +3428,8 @@ function decideOutcome({ member = {}, tier1, tier3, fixCycles = 0, reviewCycles 
  * The paths a `scope-declared` fail can be recovered for (#4117), or `[]`.
  *
  * Recoverable only when Tier 1 passed, the review's verdict is `fail`, every
- * `fail`-status finding is on `scope-declared`, and each one names a file
+ * `fail`-status finding (a low correctness one aside, #4790) is on
+ * `scope-declared`, and each one names a file
  * that (a) the member's own commits changed (`tier1.scope.touched`), (b) is
  * not always-protected, (c) no other running member declares, and (d) was
  * not already carried to a re-review (`recordedScope`, the fix record's
@@ -3077,9 +3437,10 @@ function decideOutcome({ member = {}, tier1, tier3, fixCycles = 0, reviewCycles 
  * fail, never a loop. An unreadable protected list or peer set (null)
  * recovers nothing: unknown means strict, as for #4021's expansion. Pure.
  */
-function scopeRecoveryPaths({ tier1, tier3, protectedPaths, peerScopes = [], recordedScope = [], root = process.cwd() } = {}) {
+function scopeRecoveryPaths({ tier1, tier3, protectedPaths, peerScopes = [], recordedScope = [], classes, root = process.cwd() } = {}) {
   if (!tier1 || !tier1.ok || !tier3 || tier3.skipped || tier3.ok === false || tier3.verdict !== 'fail') return [];
-  const failing = (tier3.findings || []).filter((f) => f && f.status === 'fail');
+  const cls = classes || loadCriterionClasses(root);
+  const failing = (tier3.findings || []).filter((f) => f && f.status === 'fail' && !isLowCorrectnessFail(f, cls));
   if (!failing.length || failing.some((f) => f.criterion !== 'scope-declared' || !f.file)) return [];
   const prot = protectedPathsOf(protectedPaths, root);
   if (!prot || peerScopes === null) return [];
@@ -3121,13 +3482,33 @@ function hasParent(git, sha) {
 }
 
 /**
+ * What commit `sha` did to issue N's own review log (#4792): `logs`, the log
+ * paths it added or changed, and `only`, whether it did nothing else. A commit
+ * git cannot list, a merge commit (no paths listed) and a deleted log are
+ * never `only`, so each is reviewed. `files` is every path it changed (#4790).
+ */
+function reviewLogChanges(git, sha, issue) {
+  let raw;
+  try {
+    raw = String(git(['diff-tree', '--no-commit-id', '--name-status', '--no-renames', '-r', '--root', sha]) || '');
+  } catch (_e) {
+    return { logs: [], only: false, files: [] };
+  }
+  const entries = raw.split(/\r?\n/).filter(Boolean).map((l) => l.split('\t'));
+  const logs = entries.filter(([status, file]) => (status === 'A' || status === 'M') && isReviewLogOf(issue, file)).map(([, file]) => file);
+  return { logs, only: logs.length > 0 && logs.length === entries.length, files: entries.map(([, file]) => file) };
+}
+
+/**
  * Sequential /work's independent review (#3457) — Tier 3 without a worktree.
  * The range is the issue's own `Refs #N` commits since `base` (the branch's
  * merge-base), oldest first; other issues' commits can fall inside it, so the
  * commits are named to the reviewer too. Skips are reported, never passes:
  * `--no-review`, `workReview` off, no commits to review, and an absent
  * diff-review skill. `workReview` is the resolved mode (`always` | `off`);
- * the same in every /work mode (#4340).
+ * the same in every /work mode (#4340). A commit that only adds or changes
+ * the issue's own review log is not reviewed (#4792): the gate wrote the file
+ * and has it committed, and it is in no issue's Files to modify.
  *
  * @param {{issue: number, body: string, base: string, git: Function,
  *   workReview?: string, noReview?: boolean,
@@ -3143,34 +3524,41 @@ function planSequentialReview({ issue, body = '', base, git, workReview = 'alway
   const { issueRefGrepPattern } = require('./issue-ref-match.js');
   const refsSince = (from) => String(git(['log', '--reverse', `--grep=${issueRefGrepPattern(issue)}`, '--format=%H', `${from}..HEAD`]) || '')
     .split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  let commits = refsSince(base);
-  if (!commits.length) return skip('no-commits', `Review skipped for #${issue}: no Refs #${issue} commits since ${base}, so there is nothing to review.`);
+  const all = refsSince(base);
+  if (!all.length) return skip('no-commits', `Review skipped for #${issue}: no Refs #${issue} commits since ${base}, so there is nothing to review.`);
   // #4539: the Merge-Back Review Gate's Tier 3 already reviewed the Refs #N
   // commits in its recorded range (memberBase..member tip) in this /work
   // invocation. Every other Refs #N commit is left to review: one added after
   // it (a Step 4c/4f fix after merge-back), and one already on the branch
   // before the worktree was cut, which is an ancestor of the tip but outside
   // Tier 3's range.
+  const record = tier3Reviewed && tier3Reviewed.reviewedHead && tier3Reviewed.reviewedBase ? tier3Reviewed : null;
+  const covered = new Set(record ? String(git(['log', '--reverse', `--grep=${issueRefGrepPattern(issue)}`, '--format=%H', `${record.reviewedBase}..${record.reviewedHead}`]) || '')
+    .split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : []);
+  // #4792: nor is one that only adds or changes the gate's own review log.
+  const uncovered = all.filter((c) => !covered.has(c)).map((sha) => ({ sha, ...reviewLogChanges(git, sha, issue) }));
+  const commits = uncovered.filter((c) => !c.only).map((c) => c.sha);
+  const gateLogs = [...new Set(uncovered.flatMap((c) => c.logs))];
+  const logOnly = commits.length < uncovered.length ? `only adds the review gate's own work-review log (${gateLogs.join(', ')})` : null;
   let tier3Covered = null;
-  if (tier3Reviewed && tier3Reviewed.reviewedHead && tier3Reviewed.reviewedBase) {
-    const covered = new Set(String(git(['log', '--reverse', `--grep=${issueRefGrepPattern(issue)}`, '--format=%H', `${tier3Reviewed.reviewedBase}..${tier3Reviewed.reviewedHead}`]) || '')
-      .split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
-    const remaining = commits.filter((c) => !covered.has(c));
-    const head = String(tier3Reviewed.reviewedHead).slice(0, 12);
-    const base0 = String(tier3Reviewed.reviewedBase).slice(0, 12);
-    if (!remaining.length) {
-      return skip('tier3-reviewed', `Review skipped for #${issue}: the Merge-Back Review Gate's Tier 3 reviewed its Refs #${issue} commits in ${base0}..${head} in this /work invocation (verdict ${tier3Reviewed.verdict || 'unknown'}), and every Refs #${issue} commit since ${base} is in that range, so Step 4g does not review them again.`);
+  if (record) {
+    const head = String(record.reviewedHead).slice(0, 12);
+    const base0 = String(record.reviewedBase).slice(0, 12);
+    if (!commits.length) {
+      return skip('tier3-reviewed', `Review skipped for #${issue}: the Merge-Back Review Gate's Tier 3 reviewed its Refs #${issue} commits in ${base0}..${head} in this /work invocation (verdict ${record.verdict || 'unknown'}), and every Refs #${issue} commit since ${base} is in that range${logOnly ? ` or ${logOnly}` : ''}, so Step 4g does not review them again.`);
     }
-    commits = remaining;
-    tier3Covered = { reviewedBase: tier3Reviewed.reviewedBase, reviewedHead: tier3Reviewed.reviewedHead, verdict: tier3Reviewed.verdict || null, note: `The commits in ${base0}..${head} were reviewed at Tier 3 (verdict ${tier3Reviewed.verdict || 'unknown'}); Step 4g reviews only the ${remaining.length} Refs #${issue} commit${remaining.length === 1 ? '' : 's'} outside that range.` };
+    tier3Covered = { reviewedBase: record.reviewedBase, reviewedHead: record.reviewedHead, verdict: record.verdict || null, note: `The commits in ${base0}..${head} were reviewed at Tier 3 (verdict ${record.verdict || 'unknown'}); Step 4g reviews only the ${commits.length} Refs #${issue} commit${commits.length === 1 ? '' : 's'} outside that range.` };
   }
+  if (!commits.length) return skip('no-commits', `Review skipped for #${issue}: every Refs #${issue} commit since ${base} ${logOnly}, so there is nothing to review.`);
   const filesToModify = scopeDrift.parseDeclaredScope(body).paths;
   const range = `${hasParent(git, commits[0]) ? `${commits[0]}~1` : base}..${commits[commits.length - 1]}`;
   const tier3 = planTier3({
     issue, acceptanceCriteria: extractAcceptanceCriteria(body).items.map((i) => i.text), filesToModify,
     // #4083: a sequential re-review after a scope-expanding fix cycle names the expansion too.
     expandedScope: recordedExpandedScope(root, issue),
-    range, commits, charterPath, skillPresent, ...briefOf(briefContext, root), root,
+    range, commits, charterPath, skillPresent, ...briefOf(briefContext, root), root, gateLogs,
+    // #4790: the records are matched against what the commits changed.
+    changedFiles: uncovered.filter((c) => !c.only).flatMap((c) => c.files),
     // #4548: the reviewer judges the ACs against the branch, not the partial range.
     tier3Covered: tier3Covered ? { ...tier3Covered, branchBase: base } : null,
   });
@@ -3326,7 +3714,8 @@ function decideReviewOutcome({ issue, tier3, fixCycles = 0, reviewCycles = 1, re
   const limit = cycleLimit(reviewCycles);
   // #4233: a record finding never reaches a fix cycle on a fail verdict either.
   const recordSplit = splitRecordFailFindings(tier3);
-  tier3 = recordSplit.tier3;
+  // #4790: a fail on low correctness findings alone takes the warn path.
+  tier3 = demoteLowFailVerdict(recordSplit.tier3, classes, root);
   // #3907: a correctness warn is fixed first, and filed only when the fix
   // cycle cannot reach it or did not clear it. #4021: the same disposition as
   // the Merge-Back Review Gate — scope expansion and the impact floor.
@@ -4241,6 +4630,9 @@ function decideFiling({ toFile = [], notFiled = [], classifications, rubric, isD
 
 /** The below-threshold log of one reviewed issue (#4340), relative to the project root. */
 const reviewLogPath = (issue, today) => `Construction/Code-Reviews/${today}-work-review-${issue}.md`;
+
+/** Whether `file` (root-relative, forward slashes) is issue N's log, as reviewLogPath() names it for any day. */
+const isReviewLogOf = (issue, file) => new RegExp(`^Construction/Code-Reviews/\\d{4}-\\d{2}-\\d{2}-work-review-${issue}\\.md$`).test(file);
 
 // #4362: scope-drift-check's escapeTableCell escapes `\` before `|`, so a value ending in `\` cannot split the row.
 const cellOf = (v) => scopeDrift.escapeTableCell(v === null || v === undefined || v === '' ? '—' : v);
@@ -7406,6 +7798,7 @@ module.exports = {
   scopeRecoveryPaths,
   parseReview,
   checkReviewerTree,
+  fileSha,
   readLedgerWorktrees,
   HOST_WRITTEN_PATHS,
   isHostWritten,

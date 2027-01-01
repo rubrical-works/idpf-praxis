@@ -1,7 +1,7 @@
 {
   "$schema": "./.claude/scripts/framework/manifest-schema.json",
   "name": "IDPF Framework",
-  "version": "0.133.0",
+  "version": "0.134.0",
   "description": "Interactive Development Process Frameworks for AI-assisted software development",
   "consumerCompatibility": {
     "praxisHubManager": {
@@ -511,6 +511,12 @@
           "env": "both"
         },
         {
+          "id": "sweep",
+          "file": "sweep.md",
+          "marker": "managed",
+          "env": "both"
+        },
+        {
           "id": "switch-branch",
           "file": "switch-branch.md",
           "marker": "managed",
@@ -624,6 +630,7 @@
           "review-state.js",
           "scope-drift-check.js",
           "secure-repo.js",
+          "select-go-packages.js",
           "select-related-tests.js",
           "stats-collect.js",
           "statusline-check.js",
@@ -671,6 +678,12 @@
           "concurrency-plan.js",
           "concurrent-orchestration-cli.js",
           "concurrent-orchestration.js",
+          "construction-sweep-args.js",
+          "construction-sweep-due.js",
+          "construction-sweep-findings.js",
+          "construction-sweep-issues.js",
+          "construction-sweep-test-plans.js",
+          "construction-sweep.js",
           "create-backlog-review-gate.js",
           "cross-session-config.js",
           "debug.js",
@@ -1420,6 +1433,16 @@
           "name": "stats-config-schema",
           "source": ".claude/metadata/stats-config-schema.json",
           "description": "JSON Schema for stats-config.json"
+        },
+        {
+          "name": "sweep-signals",
+          "source": ".claude/metadata/sweep-signals.json",
+          "description": "Thresholds that say when the startup hook Sweep: row is due, read by construction-sweep-due.js (#4753)"
+        },
+        {
+          "name": "sweep-signals-schema",
+          "source": ".claude/metadata/sweep-signals-schema.json",
+          "description": "JSON schema (Draft 2020-12) for sweep-signals.json (#4753)"
         },
         {
           "name": "test-harnesses",

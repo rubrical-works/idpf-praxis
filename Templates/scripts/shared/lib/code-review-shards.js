@@ -1,6 +1,6 @@
 // Rubrical Works (c) 2026
 /**
- * @framework-script 0.133.0
+ * @framework-script 0.134.0
  * @description The /code-review reviewer split (#3167). Exports partitionQueue(), shardReport(), mergeShardResults() and validateShardResult(): shard the Step 4 queue for at most N reviewer Agents, each shard held to SHARD_LINE_CAP lines where a split can do it and every shard still over it reported before spawning (#4323), then validate and merge their results with the parent assigning every --diff tag. Under --refactor (#3797) the briefs carry the refactor criteria and wideScanCandidates() lists the merged findings the parent scans all files for.
  * @checksum sha256:placeholder
  *

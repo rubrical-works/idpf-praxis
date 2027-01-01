@@ -1,7 +1,7 @@
 {
   "$schema": "./imported-skills-schema.json",
-  "lastUpdated": "2026-12-27T04:05:14.918Z",
-  "count": 18,
+  "lastUpdated": "2027-01-01T14:28:03.936Z",
+  "count": 19,
   "skills": [
     "ci-cd-pipeline-design",
     "code-path-discovery",
@@ -13,6 +13,7 @@
     "electron-development",
     "engage-exocortex",
     "error-handling-patterns",
+    "mermaid-cli-setup",
     "mermaid-uml",
     "tdd-failure-recovery",
     "tdd-green-phase",
@@ -40,7 +41,8 @@
     "engage-exocortex": "88831a2310d9f9209468a425e7afbf7e9f3f7c8d",
     "tdd-refactor-coverage-audit": "36fbb39b336e23d50bde08308544fc631aff3f13",
     "codebase-analysis": "f7147abe140109d86e848399b7b9dc2b6fe90f88",
-    "diff-review": "5acb8147d4549f31b6d39ec0a06dc09606035401",
-    "mermaid-uml": "0fb4038445fd5edc00010281df03aa7854897b40"
+    "diff-review": "12cff1ea481de8dcd07a56d6d4e24a95b9f6c6dd",
+    "mermaid-uml": "0fb4038445fd5edc00010281df03aa7854897b40",
+    "mermaid-cli-setup": "d1a1822223e5090e7c721677db024b08e5045222"
   }
 }
